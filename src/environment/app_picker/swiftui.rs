@@ -42,6 +42,10 @@ pub unsafe extern "C" fn idared_picker_performance_event(
         return;
     }
     let event = unsafe { CStr::from_ptr(event) }.to_string_lossy();
+    #[cfg(target_os = "ios")]
+    if event == "visible picker idle sample" {
+        crate::mem::picker_memory_snapshot();
+    }
     echo!(
         "Picker Performance scan #{} Swift: {} = {:.3} ms",
         scan_id,

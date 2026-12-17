@@ -35,6 +35,12 @@ pub(crate) fn finish_guest_memory_lifecycle() {
 /// Each app attempt may leave by a normal return, a constructor error or
 /// unwinding. Take the boundary outside catch_unwind, after field destruction.
 /// A failed reservation must never be reported as a successful release.
+#[cfg(target_os = "ios")]
+pub(crate) fn picker_memory_snapshot() {
+    echo_no_panic!("Guest lifecycle picker idle: live_mapping_count={} {}",
+        host::live_mapping_count(), host::host_virtual_memory_state());
+}
+
 pub(crate) fn guest_attempt_start() -> u64 {
     host::next_generation()
 }

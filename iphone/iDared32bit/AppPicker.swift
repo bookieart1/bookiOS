@@ -173,6 +173,7 @@ public func idaredSwiftUIAppPicker(
         return nil
     }
     let jsonDecoded = performanceNow()
+    SceneTrace.shared.enterPicker(input.performanceScanID)
     var imageCreationUs: UInt64 = 0
     var iconProcessingUs: UInt64 = 0
     var appIcons: [UIImage] = []
@@ -261,6 +262,7 @@ public func idaredSwiftUIAppPicker(
         "selection observed through picker hidden",
         performanceMicroseconds(selectionObserved)
     )
+    SceneTrace.shared.leavePicker()
     return strdup(model.result!)
 }
 
@@ -378,6 +380,74 @@ private func activeWindowScene() -> UIWindowScene? {
         ?? scenes.first
 }
 
+/// The bridge updates immediately on UIKit's thread. Only superseded work
+/// still waiting in the main queue can be discarded, never a submitted rotation.
+private final class SceneTrace: @unchecked Sendable {
+    static let shared = SceneTrace()
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var request: UInt64 = 0
+    private var picker = false
+    // Accessed on the UIKit thread only.
+    private var scan: UInt64 = 0
+    private var remaining = 0
+    private var observers: [NSObjectProtocol] = []
+
+    func ticket() -> (UInt64, UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        request &+= 1
+        return (generation, request)
+    }
+
+    func accepts(_ token: (UInt64, UInt64)) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !picker && generation == token.0 && request == token.1
+    }
+
+    func enterPicker(_ id: UInt64) {
+        lock.lock()
+        generation &+= 1
+        picker = true
+        lock.unlock()
+        remaining = 48
+        scan = id
+        record("acquire-picker")
+        if observers.isEmpty {
+            for name in [UIResponder.keyboardWillShowNotification, UIResponder.keyboardDidShowNotification,
+                         UIResponder.keyboardWillHideNotification, UIResponder.keyboardDidHideNotification] {
+                observers.append(NotificationCenter.default.addObserver(
+                    forName: name, object: nil, queue: .main
+                ) { [weak self] note in self?.record(note.name.rawValue) })
+            }
+        }
+    }
+
+    func leavePicker() {
+        lock.lock()
+        generation &+= 1
+        picker = false
+        lock.unlock()
+        remaining = 64
+        record("release-picker")
+    }
+
+    func record(_ label: String) {
+        guard Thread.isMainThread, remaining > 0 else { return }
+        remaining -= 1
+        let scene = activeWindowScene()
+        let key = scene?.windows.first { $0.isKeyWindow }
+        let root = key?.rootViewController
+        let owner = root.map { String(describing: type(of: $0)) } ?? "none"
+        let size = key?.bounds.size ?? .zero
+        let attached = root?.viewIfLoaded?.window != nil
+        let current = scene?.interfaceOrientation.rawValue ?? 0
+        let event = "scene-trace \(label) orientation=\(current) size=\(size) root=\(owner) attached=\(attached) uptime"
+        event.withCString { idaredPickerPerformanceEvent(scan, $0, performanceMicroseconds(0)) }
+    }
+}
+
 /// SDL's orientation hint controls the SDL view controller, but after the
 /// portrait-only SwiftUI picker has owned the scene, recent iOS versions also
 /// require an explicit scene geometry request. Keeping the host scene aligned
@@ -393,7 +463,13 @@ public func idaredRequestHostOrientation(_ rawOrientation: Int32) {
     default: return
     }
 
+    let token = SceneTrace.shared.ticket()
     let update = {
+        guard SceneTrace.shared.accepts(token) else {
+            SceneTrace.shared.record("obsolete ticket=\(token) target=\(rawOrientation)")
+            return
+        }
+        SceneTrace.shared.record("request ticket=\(token) target=\(rawOrientation)")
         guard let scene = activeWindowScene() else {
             NSLog("iDared host orientation deferred without an active window scene: %d", rawOrientation)
             return
@@ -415,12 +491,14 @@ public func idaredRequestHostOrientation(_ rawOrientation: Int32) {
                 interfaceOrientations: mask
             )
             scene.requestGeometryUpdate(preferences) { error in
+                SceneTrace.shared.record("rejected ticket=\(token) code=\((error as NSError).code)")
                 NSLog("iDared host orientation request failed: %@", error.localizedDescription)
             }
         } else {
             UIViewController.attemptRotationToDeviceOrientation()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            SceneTrace.shared.record("sample ticket=\(token) currentRequest=\(SceneTrace.shared.accepts(token))")
             NSLog(
                 "iDared host orientation result raw=%d current=%ld",
                 rawOrientation,
@@ -929,7 +1007,7 @@ final class PickerHostingController: UIHostingController<PickerView> {
     private let performanceStartUptime: TimeInterval
     private var reportedFirstLayout = false
     private var reportedFirstVisibleFrame = false
-    private var reportedInitialOrientationStable = false
+    private var reportedNextPickerTurn = false
 
     init(model: PickerModel, performanceStartUptime: TimeInterval) {
         self.model = model
@@ -967,6 +1045,13 @@ final class PickerHostingController: UIHostingController<PickerView> {
         super.viewDidAppear(animated)
         guard !reportedFirstVisibleFrame else { return }
         reportedFirstVisibleFrame = true
+        SceneTrace.shared.record("picker-visible")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self, self.viewIfLoaded?.window?.isHidden == false, self.model.result == nil else { return }
+            SceneTrace.shared.record("picker-idle")
+            reportPickerPerformance(self.model.input, "visible picker idle sample",
+                                    performanceMicroseconds(self.performanceStartUptime))
+        }
         let swiftElapsed = performanceMicroseconds(performanceStartUptime)
         reportPickerPerformance(
             model.input,
@@ -979,11 +1064,11 @@ final class PickerHostingController: UIHostingController<PickerView> {
             model.input.rustElapsedBeforeBridgeUs + swiftElapsed
         )
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.reportedInitialOrientationStable else { return }
-            self.reportedInitialOrientationStable = true
+            guard let self, !self.reportedNextPickerTurn else { return }
+            self.reportedNextPickerTurn = true
             reportPickerPerformance(
                 self.model.input,
-                "initial visible orientation stable on next main-loop turn",
+                "picker next main-loop turn",
                 performanceMicroseconds(self.performanceStartUptime)
             )
         }
@@ -994,7 +1079,9 @@ final class PickerHostingController: UIHostingController<PickerView> {
         with coordinator: UIViewControllerTransitionCoordinator
     ) {
         super.viewWillTransition(to: size, with: coordinator)
-        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+        SceneTrace.shared.record("picker-transition-start target=\(size) transform=\(coordinator.targetTransform)")
+        coordinator.animate(alongsideTransition: nil) { [weak self] context in
+            SceneTrace.shared.record("picker-transition-end cancelled=\(context.isCancelled)")
             guard let self else { return }
             reportPickerPerformance(
                 self.model.input,
