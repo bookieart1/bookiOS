@@ -519,7 +519,7 @@ type Components = Vec<f32>;
 
 /// A transform's 2D part as translation, rotation, scale and shear, which
 /// interpolate more naturally than the matrix itself.
-fn transform_components(t: CGAffineTransform) -> Components {
+pub(super) fn transform_components(t: CGAffineTransform) -> Components {
     let angle = t.b.atan2(t.a);
     let (sin, cos) = angle.sin_cos();
     // The y axis, with the rotation undone: (shear, scale y).
@@ -528,7 +528,7 @@ fn transform_components(t: CGAffineTransform) -> Components {
     vec![t.tx, t.ty, angle, t.a.hypot(t.b), shear, scale_y]
 }
 
-fn transform_from_components(value: &[f32]) -> CGAffineTransform {
+pub(super) fn transform_from_components(value: &[f32]) -> CGAffineTransform {
     let &[tx, ty, angle, scale_x, shear, scale_y] = value else {
         unreachable!();
     };

@@ -444,6 +444,42 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 // The host type encoding cannot describe these struct returns. Keep
 // their typed calls here, where the property and its ABI are known.
+// Core Animation exposes these paths on the layer. Generic KVC would
+// split them at the dot and ask an opaque NSValue for "scale".
+- (id)valueForKeyPath:(id)key_path {
+    let path = to_rust_string(env, key_path).into_owned();
+    let component = match path.as_str() {
+        "transform.rotation" | "transform.rotation.z" => 2,
+        "transform.scale" | "transform.scale.x" => 3,
+        "transform.scale.y" => 5,
+        _ => return msg_super![env; this valueForKeyPath:key_path],
+    };
+    let t: CGAffineTransform = msg![env; this affineTransform];
+    let scalar = super::animation::transform_components(t)[component];
+    msg_class![env; NSNumber numberWithFloat:scalar]
+}
+- (())setValue:(id)value forKeyPath:(id)key_path {
+    let path = to_rust_string(env, key_path).into_owned();
+    let indices: &[usize] = match path.as_str() {
+        "transform.rotation" | "transform.rotation.z" => &[2],
+        "transform.scale" => &[3, 5],
+        "transform.scale.x" => &[3],
+        "transform.scale.y" => &[5],
+        _ => {
+            () = msg_super![env; this setValue:value forKeyPath:key_path];
+            return;
+        }
+    };
+    let scalar: CGFloat = msg![env; value floatValue];
+    let t: CGAffineTransform = msg![env; this affineTransform];
+    let mut parts = super::animation::transform_components(t);
+    for &i in indices {
+        parts[i] = scalar;
+    }
+    let result = super::animation::transform_from_components(&parts);
+    () = msg![env; this setAffineTransform:result];
+}
+
 - (id)valueForKey:(id)key {
     match to_rust_string(env, key).as_ref() {
         "transform" => {
@@ -1280,6 +1316,35 @@ mod tests {
         let got: id = msg![env; layer valueForKey:key];
         let opacity: CGFloat = msg![env; got floatValue];
         assert_eq!(opacity, 1.0);
+        release(env, layer);
+        release(env, pool);
+        env.mem.free(stack);
+    }
+
+    #[test]
+    fn phase24_layer_transform_paths_roundtrip() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let layer: id = msg_class![env; CALayer new];
+        let initial = CGAffineTransform::make_translation(8.0, -5.0);
+        () = msg![env; layer setAffineTransform:initial];
+        for (name, v) in [("transform.rotation", 0.25f32), ("transform.scale", 2.0),
+                          ("transform.scale.y", 3.0)] {
+            let key = get_static_str(env, name);
+            let value: id = msg_class![env; NSNumber numberWithFloat:v];
+            () = msg![env; layer setValue:value forKeyPath:key];
+        }
+        for (name, want) in [("transform.rotation.z", 0.25f32), ("transform.scale", 2.0),
+                             ("transform.scale.x", 2.0), ("transform.scale.y", 3.0), ("opacity", 1.0)] {
+            let key = get_static_str(env, name);
+            let number: id = msg![env; layer valueForKeyPath:key];
+            let got: CGFloat = msg![env; number floatValue];
+            assert!((got - want).abs() < 1e-5, "{name}: {got}");
+        }
+        let t: CGAffineTransform = msg![env; layer affineTransform];
+        assert_eq!((t.tx, t.ty), (8.0, -5.0));
         release(env, layer);
         release(env, pool);
         env.mem.free(stack);
