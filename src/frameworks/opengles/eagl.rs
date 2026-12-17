@@ -1188,6 +1188,10 @@ mod tests {
 
 #[cfg(test)]
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Live SDL window needs the macOS main thread. Covered by the Windows graphics suite."
+)]
 fn phase4_readback_restores_guest_packing_and_framebuffer() {
     use crate::gles::gles11_raw::*;
     let mut env = Environment::new_fake_for_test_with_thread();

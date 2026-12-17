@@ -503,6 +503,10 @@ fn phase3_file_url_binary_writes() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Live SDL window needs the macOS main thread. Covered by the Windows graphics suite."
+)]
 fn phase4_limited_npot_rgba4444_renders_non_square_sheet() {
     use crate::gles::gles11_raw::*;
     let mut env = guest();
