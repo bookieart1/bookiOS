@@ -27,6 +27,11 @@ pub struct UIScrollViewHostObject {
     bounces: bool,
     scroll_enabled: bool,
     dragging: bool,
+    zoom: CGFloat,
+    minimum_zoom: CGFloat,
+    maximum_zoom: CGFloat,
+    bounces_zoom: bool,
+    zooming: bool,
     content_offset: CGPoint,
     content_size: CGSize,
 }
@@ -41,6 +46,11 @@ impl Default for UIScrollViewHostObject {
             bounces: true,
             scroll_enabled: true,
             dragging: false,
+            zoom: 1.0,
+            minimum_zoom: 1.0,
+            maximum_zoom: 1.0,
+            bounces_zoom: true,
+            zooming: false,
             content_offset: CGPoint { x: 0.0, y: 0.0 },
             content_size: CGSize {
                 width: 0.0,
@@ -87,6 +97,61 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())setBounces:(bool)bounces {
     env.objc.borrow_mut::<UIScrollViewHostObject>(this).bounces = bounces;
+}
+
+- (bool)isScrollEnabled {
+    env.objc.borrow::<UIScrollViewHostObject>(this).scroll_enabled
+}
+- (bool)bouncesZoom {
+    env.objc.borrow::<UIScrollViewHostObject>(this).bounces_zoom
+}
+- (())setBouncesZoom:(bool)value {
+    env.objc.borrow_mut::<UIScrollViewHostObject>(this).bounces_zoom = value;
+}
+- (bool)isZooming {
+    env.objc.borrow::<UIScrollViewHostObject>(this).zooming
+}
+- (CGFloat)minimumZoomScale {
+    env.objc.borrow::<UIScrollViewHostObject>(this).minimum_zoom
+}
+- (CGFloat)maximumZoomScale {
+    env.objc.borrow::<UIScrollViewHostObject>(this).maximum_zoom
+}
+- (CGFloat)zoomScale {
+    env.objc.borrow::<UIScrollViewHostObject>(this).zoom
+}
+- (())setMinimumZoomScale:(CGFloat)scale {
+    if scale.is_finite() && scale > 0.0 {
+        let obj = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+        obj.minimum_zoom = scale;
+        obj.maximum_zoom = obj.maximum_zoom.max(scale);
+        if obj.zoom < scale { zoom(env, this, scale, None, false); }
+    }
+}
+- (())setMaximumZoomScale:(CGFloat)scale {
+    if scale.is_finite() && scale > 0.0 {
+        let obj = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+        obj.maximum_zoom = scale;
+        obj.minimum_zoom = obj.minimum_zoom.min(scale);
+        if obj.zoom > scale { zoom(env, this, scale, None, false); }
+    }
+}
+- (())setZoomScale:(CGFloat)scale {
+    zoom(env, this, scale, None, false);
+}
+- (())setZoomScale:(CGFloat)scale animated:(bool)animated {
+    zoom(env, this, scale, None, animated);
+}
+- (())zoomToRect:(CGRect)rect animated:(bool)animated {
+    if rect.size.width > 0.0 && rect.size.height > 0.0 {
+        let bounds: CGRect = msg![env; this bounds];
+        let scale = (bounds.size.width / rect.size.width).min(bounds.size.height / rect.size.height);
+        let center = CGPoint {
+            x: rect.origin.x + rect.size.width * 0.5,
+            y: rect.origin.y + rect.size.height * 0.5,
+        };
+        zoom(env, this, scale, Some(center), animated);
+    }
 }
 
 - (bool)scrollEnabled {
@@ -282,4 +347,92 @@ fn tell_delegate(env: &mut Environment, this: id, selector: &str) {
     if responds {
         () = msg_send(env, (delegate, sel, this));
     }
+}
+
+fn responds(env: &mut Environment, delegate: id, name: &str) -> bool {
+    if delegate == nil { return false; }
+    let sel = env.objc.register_host_selector(name.to_string(), &mut env.mem);
+    msg![env; delegate respondsToSelector:sel]
+}
+
+// Programmatic zoom uses the same synchronous completion model as animated scrolling.
+fn zoom(env: &mut Environment, this: id, scale: CGFloat, center: Option<CGPoint>, animated: bool) {
+    use crate::objc::{release, retain};
+    let obj = env.objc.borrow::<UIScrollViewHostObject>(this);
+    if obj.zooming || !scale.is_finite() || scale <= 0.0 { return; }
+    let scale = scale.clamp(obj.minimum_zoom, obj.maximum_zoom);
+    let old = obj.zoom;
+    let delegate = obj.delegate;
+    if scale == old && center.is_none() { return; }
+    if !responds(env, delegate, "viewForZoomingInScrollView:") { return; }
+    retain(env, delegate);
+    env.objc.borrow_mut::<UIScrollViewHostObject>(this).zooming = true;
+    let view: id = msg![env; delegate viewForZoomingInScrollView:this];
+    if view != nil && view != this {
+        retain(env, view);
+        if animated && responds(env, delegate, "scrollViewWillBeginZooming:withView:") {
+            () = msg![env; delegate scrollViewWillBeginZooming:this withView:view];
+        }
+        apply_zoom(env, this, view, old, scale, center);
+        env.objc.borrow_mut::<UIScrollViewHostObject>(this).zooming = false;
+        if animated && responds(env, delegate, "scrollViewDidEndZooming:withView:atScale:") {
+            () = msg![env; delegate scrollViewDidEndZooming:this withView:view atScale:scale];
+        }
+        release(env, view);
+    } else {
+        env.objc.borrow_mut::<UIScrollViewHostObject>(this).zooming = false;
+    }
+    release(env, delegate);
+}
+
+fn apply_zoom(env: &mut Environment, this: id, view: id, old: CGFloat, scale: CGFloat, center: Option<CGPoint>) {
+    use crate::frameworks::core_graphics::cg_affine_transform::CGAffineTransform;
+    let viewport: CGRect = msg![env; this bounds];
+    let child: CGRect = msg![env; view bounds];
+    let half = CGPoint { x: viewport.size.width * 0.5, y: viewport.size.height * 0.5 };
+    let center = center.unwrap_or(CGPoint {
+        x: (viewport.origin.x + half.x) / old,
+        y: (viewport.origin.y + half.y) / old,
+    });
+    let size = CGSize { width: child.size.width * scale, height: child.size.height * scale };
+    let offset = CGPoint {
+        x: (center.x * scale - half.x).max(0.0).min((size.width - viewport.size.width).max(0.0)),
+        y: (center.y * scale - half.y).max(0.0).min((size.height - viewport.size.height).max(0.0)),
+    };
+    let position = CGPoint { x: size.width * 0.5, y: size.height * 0.5 };
+    env.objc.borrow_mut::<UIScrollViewHostObject>(this).zoom = scale;
+    let transform = CGAffineTransform::make_scale(scale, scale);
+    () = msg![env; view setTransform:transform];
+    () = msg![env; view setCenter:position];
+    () = msg![env; this setContentSize:size];
+    () = msg![env; this setContentOffset:offset];
+    if scale != old { tell_delegate(env, this, "scrollViewDidZoom:"); }
+    if offset != viewport.origin { tell_delegate(env, this, "scrollViewDidScroll:"); }
+}
+
+#[test]
+fn phase24_zoom_positions_content_and_clamps_edges() {
+    use crate::objc::{msg_class, release};
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let frame = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 100.0, height: 80.0 } };
+    let scroll: id = msg_class![env; UIScrollView alloc];
+    let scroll: id = msg![env; scroll initWithFrame:frame];
+    let child: id = msg_class![env; UIView alloc];
+    let child: id = msg![env; child initWithFrame:frame];
+    () = msg![env; scroll addSubview:child];
+    apply_zoom(env, scroll, child, 1.0, 2.0, None);
+    let offset: CGPoint = msg![env; scroll contentOffset];
+    assert_eq!(offset, CGPoint { x: 50.0, y: 40.0 });
+    let size: CGSize = msg![env; scroll contentSize];
+    assert_eq!(size, CGSize { width: 200.0, height: 160.0 });
+    apply_zoom(env, scroll, child, 2.0, 2.0, Some(CGPoint { x: 999.0, y: -10.0 }));
+    let offset: CGPoint = msg![env; scroll contentOffset];
+    assert_eq!(offset, CGPoint { x: 100.0, y: 0.0 });
+    release(env, child);
+    release(env, scroll);
+    release(env, pool);
+    env.mem.free(stack);
 }
