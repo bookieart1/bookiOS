@@ -82,6 +82,36 @@ fn post_did_change_notification(env: &mut Environment, this: id) {
     () = msg![env; center postNotificationName:name object:this];
 }
 
+// Hold the owner and key, never the array. A live key-value proxy must
+// observe external replacements and must never be inserted into its owner.
+struct DefaultsArray {
+    owner: id,
+    key: id,
+}
+impl HostObject for DefaultsArray {}
+
+fn current_array(env: &mut Environment, this: id) -> id {
+    let &DefaultsArray { owner, key } = env.objc.borrow(this);
+    let value: id = msg![env; owner objectForKey:key];
+    if value == nil {
+        return msg_class![env; NSArray array];
+    }
+    let class: Class = msg_class![env; NSArray class];
+    assert!(msg![env; value isKindOfClass:class], "Defaults value is not an array");
+    value
+}
+
+fn update_array(env: &mut Environment, this: id, edit: impl FnOnce(&mut Environment, id)) {
+    let &DefaultsArray { owner, key } = env.objc.borrow(this);
+    let current = current_array(env, this);
+    let next: id = msg![env; current mutableCopy];
+    edit(env, next);
+    let snapshot: id = msg![env; next copy];
+    release(env, next);
+    () = msg![env; owner setObject:snapshot forKey:key];
+    release(env, snapshot);
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -349,6 +379,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setObject:(id)object
          forKey:(id)key { // NSString*
+    // Clients may write a KVC proxy back to the key it represents.
+    if object != nil {
+        let class: Class = msg![env; object class];
+        if class == env.objc.get_known_class("_touchHLE_DefaultsArray", &mut env.mem) {
+            let value = current_array(env, object);
+            return msg![env; this setObject:value forKey:key];
+        }
+    }
     // In defaults, nil removes the application-domain value. It is not a
     // dictionary insertion; lower-priority domains remain available.
     if object == nil {
@@ -470,6 +508,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     nil
 }
 
+- (id)mutableArrayValueForKey:(id)key {
+    assert_ne!(key, nil);
+    let class = env.objc.get_known_class("_touchHLE_DefaultsArray", &mut env.mem);
+    let owner = crate::objc::retain(env, this);
+    let key: id = msg![env; key copy];
+    let proxy = env.objc.alloc_object(class, Box::new(DefaultsArray { owner, key }), &mut env.mem);
+    autorelease(env, proxy)
+}
+
 - (id)arrayForKey:(id)key {
     log_dbg!("NSUserDefaults arrayForKey:{}", to_rust_string(env, key));
     let val: id = msg![env; this objectForKey:key];
@@ -528,12 +575,93 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 @end
 
+@implementation _touchHLE_DefaultsArray: NSMutableArray
+- (())dealloc {
+    let &DefaultsArray { owner, key } = env.objc.borrow(this);
+    release(env, key);
+    release(env, owner);
+    env.objc.dealloc_object(this, &mut env.mem)
+}
+- (NSUInteger)count {
+    let a = current_array(env, this);
+    msg![env; a count]
+}
+- (id)objectAtIndex:(NSUInteger)i {
+    let a = current_array(env, this);
+    msg![env; a objectAtIndex:i]
+}
+- (id)objectEnumerator {
+    let a = current_array(env, this);
+    msg![env; a objectEnumerator]
+}
+- (id)reverseObjectEnumerator {
+    let a = current_array(env, this);
+    msg![env; a reverseObjectEnumerator]
+}
+- (id)mutableCopyWithZone:(NSZonePtr)zone {
+    let a = current_array(env, this);
+    msg![env; a mutableCopyWithZone:zone]
+}
+- (())addObject:(id)obj {
+    update_array(env, this, |env, a| msg![env; a addObject:obj])
+}
+- (())insertObject:(id)obj atIndex:(NSUInteger)i {
+    update_array(env, this, |env, a| msg![env; a insertObject:obj atIndex:i])
+}
+- (())replaceObjectAtIndex:(NSUInteger)i withObject:(id)obj {
+    update_array(env, this, |env, a| msg![env; a replaceObjectAtIndex:i withObject:obj])
+}
+- (())removeObjectAtIndex:(NSUInteger)i {
+    update_array(env, this, |env, a| msg![env; a removeObjectAtIndex:i])
+}
+- (())removeLastObject {
+    update_array(env, this, |env, a| msg![env; a removeLastObject])
+}
+- (())removeAllObjects {
+    update_array(env, this, |env, a| msg![env; a removeAllObjects])
+}
+@end
+
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::options::UserDefaultsCompatibilityProfile;
+
+    #[test]
+    fn phase23_defaults_proxy_tracks_replacement_and_writeback() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let defaults = install_isolated_standard_defaults_for_test(env);
+        let key = ns_string::get_static_str(env, "levels");
+        let a: id = msg_class![env; NSNumber numberWithInt:1i32];
+        let b: id = msg_class![env; NSNumber numberWithInt:2i32];
+        let proxy: id = msg![env; defaults mutableArrayValueForKey:key];
+        for _ in 0..2 {
+            if !msg![env; proxy containsObject:a] {
+                () = msg![env; proxy addObject:a];
+            }
+            () = msg![env; defaults setObject:proxy forKey:key];
+        }
+        let stored: id = msg![env; defaults arrayForKey:key];
+        assert_ne!(stored, proxy);
+        let count: NSUInteger = msg![env; stored count];
+        assert_eq!(count, 1);
+        let other: id = msg_class![env; NSArray arrayWithObject:b];
+        () = msg![env; defaults setObject:other forKey:key];
+        let item: id = msg![env; proxy objectAtIndex:0u32];
+        assert_eq!(item, b);
+        () = msg![env; proxy insertObject:a atIndex:0u32];
+        () = msg![env; proxy replaceObjectAtIndex:1u32 withObject:a];
+        () = msg![env; proxy removeObjectAtIndex:0u32];
+        let item: id = msg![env; proxy objectAtIndex:0u32];
+        assert_eq!(item, a);
+        let original: id = msg![env; other objectAtIndex:0u32];
+        assert_eq!(original, b);
+        release(env, pool);
+        assert_eq!(env.objc.get_refcount(defaults).get(), 1);
+    }
 
     #[test]
     fn nil_setting_removes_only_application_value_and_reveals_fallbacks() {
