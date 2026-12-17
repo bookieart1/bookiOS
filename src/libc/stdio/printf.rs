@@ -722,6 +722,19 @@ mod tests {
     }
 
     #[test]
+    fn phase23_scan_character_width_suppression_whitespace() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let source = env.mem.alloc_and_write_cstr(b" xXY");
+        let format = env.mem.alloc_and_write_cstr(b"%c%*c%2c");
+        let out = env.mem.alloc_and_write(0xabab_ababu32);
+        env.cpu.regs_mut()[0] = out.to_bits();
+        env.cpu.regs_mut()[1] = out.to_bits() + 1;
+        let args = VaList::for_test(0, ConstVoidPtr::from_bits(0));
+        assert_eq!(sscanf_common(&mut env, source.cast_const(), format.cast_const(), args), 2);
+        assert_eq!(env.mem.read(out).to_le_bytes(), [b' ', b'X', b'Y', 0xab]);
+    }
+
+    #[test]
     fn dev_245_sscanf_ll_writes_guest_64_bit_integer() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let source = env.mem.alloc_and_write_cstr(b"-4294967297");
@@ -1191,6 +1204,30 @@ where
         }
 
         match specifier {
+            b'c' => {
+                assert!(length_modifier.is_none(), "wide character input unsupported");
+                let dest = if assignment_suppressed {
+                    None
+                } else {
+                    Some(args.next::<MutPtr<u8>>(env))
+                };
+                // Character input consumes whitespace and does not append NUL.
+                // File streams may contain actual zero bytes.
+                for i in 0..max_width.max(1) {
+                    let Ok(c) = getc_fn(env, subject, src_char_idx) else {
+                        break 'outer;
+                    };
+                    if let Some(ptr) = dest {
+                        let byte: u8 = c.into();
+                        env.mem.write(ptr + i, byte);
+                    }
+                    src_char_idx += 1;
+                }
+                matched_conversion = true;
+                if dest.is_some() {
+                    matched_args += 1;
+                }
+            }
             b'd' | b'i' => {
                 let base: u32 = if specifier == b'd' {
                     10
