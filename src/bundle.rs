@@ -279,8 +279,12 @@ impl Bundle {
 
     pub fn launch_image_path(&self) -> GuestPathBuf {
         if let Some(base_name) = self.plist.get("UILaunchImageFile") {
-            self.path
-                .join(format!("{}.png", base_name.as_string().unwrap()))
+            let name = base_name.as_string().unwrap();
+            if std::path::Path::new(name).extension().is_some() {
+                self.path.join(name)
+            } else {
+                self.path.join(format!("{name}.png"))
+            }
         } else {
             self.path.join("Default.png") // not guaranteed to exist!
         }
@@ -636,6 +640,16 @@ fn parse_strings(bytes: &[u8]) -> Option<Dictionary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase23_launch_image_respects_extensions() {
+        let mut app = super::Bundle::new_fake_bundle();
+        for (value, path) in [("Default.jpg", "Default.jpg"), ("Default.png", "Default.png"),
+                              ("Opening", "Opening.png"), ("UI/Intro.PNG", "UI/Intro.PNG")] {
+            app.plist.insert("UILaunchImageFile".into(), plist::Value::String(value.into()));
+            assert_eq!(app.launch_image_path(), app.path.join(path));
+        }
+    }
 
     #[test]
     fn dev_244_bundle_localizations_merge_declared_lproj_and_development_region() {
