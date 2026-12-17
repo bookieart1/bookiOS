@@ -659,6 +659,7 @@ mod tests {
         () = msg![env; item addObject:value];
         () = msg![env; set addObject:item];
         () = msg![env; set addObject:item];
+        assert_eq!(env.objc.get_refcount(item).get(), 2);
         let saved: id = msg_class![env; NSSet setWithSet:set];
         () = msg![env; set makeObjectsPerformSelector:sel];
         let count: NSUInteger = msg![env; item count];

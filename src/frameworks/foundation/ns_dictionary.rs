@@ -95,6 +95,9 @@ impl DictionaryHostObject {
             if candidate_key == key || msg![env; candidate_key isEqual:key] {
                 release(env, *existing_value);
                 *existing_value = value;
+                // The existing key stays in the bucket. Balance the incoming
+                // copy/retain even when both keys refer to the same object.
+                release(env, key);
                 return;
             }
         }
