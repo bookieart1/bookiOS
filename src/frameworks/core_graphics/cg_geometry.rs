@@ -387,7 +387,9 @@ fn CGRectOffset(_env: &mut Environment, rect: CGRect, dx: CGFloat, dy: CGFloat) 
     }
 }
 
-fn CGRectInset(_env: &mut Environment, rect: CGRect, dx: CGFloat, dy: CGFloat) -> CGRect {
+fn CGRectInset(env: &mut Environment, rect: CGRect, dx: CGFloat, dy: CGFloat) -> CGRect {
+    if rect == CGRectNull { return CGRectNull; }
+    let rect = CGRectStandardize(env, rect);
     let res = CGRect {
         origin: CGPoint {
             x: rect.origin.x + dx,
@@ -398,13 +400,19 @@ fn CGRectInset(_env: &mut Environment, rect: CGRect, dx: CGFloat, dy: CGFloat) -
             height: rect.size.height - 2.0 * dy,
         },
     };
-    assert!(res.size.width >= 0.0); // TODO return a null rectangle
-    assert!(res.size.height >= 0.0); // TODO return a null rectangle
+    if res.size.width < 0.0 || res.size.height < 0.0 { CGRectNull } else { res }
+}
 
-    // center invariant
-    assert!(rect.origin.x + rect.size.width / 2.0 == res.origin.x + res.size.width / 2.0);
-    assert!(rect.origin.y + rect.size.height / 2.0 == res.origin.y + res.size.height / 2.0);
-    res
+#[test]
+fn phase24_inset_standardizes_and_distinguishes_empty_from_null() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let r = CGRect { origin: CGPoint { x: 10.0, y: 0.0 }, size: CGSize { width: -10.0, height: 8.0 } };
+    assert_eq!(CGRectInset(env, r, 6.0, 0.0), CGRectNull);
+    assert_eq!(CGRectInset(env, r, 0.0, 5.0), CGRectNull);
+    assert_eq!(CGRectInset(env, CGRectNull, -1.0, -1.0), CGRectNull);
+    let a = CGRectInset(env, r, 5.0, -2.0);
+    assert_eq!(a.origin, CGPoint { x: 5.0, y: -2.0 });
+    assert_eq!(a.size, CGSize { width: 0.0, height: 12.0 });
 }
 
 // Preserve the covered area. Each negative extent shifts just its own
