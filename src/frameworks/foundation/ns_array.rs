@@ -1367,6 +1367,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phase18_mutable_slice_snapshot_and_ownership() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let a: id = msg_class![env; NSObject new];
+        let b: id = msg_class![env; NSObject new];
+        let owned = [a,b,a,b,b].into_iter().map(|o| retain(env, o)).collect();
+        let source = mutable_from_vec(env, owned);
+        let range = NSRange { location: 0, length: 4 };
+        let result: id = msg![env; source subarrayWithRange:range];
+        let end = NSRange { location: 5, length: 0 };
+        let empty: id = msg![env; source subarrayWithRange:end];
+        let count: NSUInteger = msg![env; empty count];
+        assert_eq!(count, 0);
+        () = msg![env; source removeAllObjects];
+        release(env, source);
+        let count: NSUInteger = msg![env; result count];
+        assert_eq!(count, 4);
+        for (index, expected) in [a,b,a,b].into_iter().enumerate() {
+            let i = index as u32;
+            let found: id = msg![env; result objectAtIndex:i];
+            assert_eq!(found, expected);
+        }
+        assert_eq!(env.objc.get_refcount(a).get(), 3);
+        assert_eq!(env.objc.get_refcount(b).get(), 3);
+        let middle = NSRange { location: 1, length: 2 };
+        let second: id = msg![env; result subarrayWithRange:middle];
+        let first: id = msg![env; second objectAtIndex:0u32];
+        assert_eq!(first,b);
+        release(env, pool);
+        for o in [a,b] {
+            assert_eq!(env.objc.get_refcount(o).get(), 1);
+            release(env, o);
+        }
+    }
+
+    #[test]
     fn development_256_mutable_array_inherits_sorted_array_using_descriptors() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let env = &mut env;
