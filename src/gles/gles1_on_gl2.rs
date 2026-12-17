@@ -782,6 +782,12 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::GetError()
     }
     unsafe fn Enable(&mut self, cap: GLenum) {
+        // GL_FLAT is a valid ShadeModel argument, never an enable bit.
+        // Preserve the guest-visible error without changing host shading state.
+        if cap == gl21::FLAT {
+            self.state.pending_error.get_or_insert(gl21::INVALID_ENUM);
+            return;
+        }
         if ARRAYS.iter().any(|&ArrayInfo { name, .. }| name == cap) {
             log_dbg!("Tolerating glEnable({:#x}) of client state", cap);
         } else if cap == gl21::PERSPECTIVE_CORRECTION_HINT
@@ -809,6 +815,12 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::IsEnabled(cap)
     }
     unsafe fn Disable(&mut self, cap: GLenum) {
+        // GL_FLAT is a valid ShadeModel argument, never an enable bit.
+        // Preserve the guest-visible error without changing host shading state.
+        if cap == gl21::FLAT {
+            self.state.pending_error.get_or_insert(gl21::INVALID_ENUM);
+            return;
+        }
         if always_disabled_palette(cap) {
             return;
         }

@@ -14,7 +14,7 @@ use crate::environment::Environment;
 use crate::mem::{ConstPtr, MutPtr};
 use crate::objc::{
     autorelease, id, msg, msg_class, nil, objc_classes, release, retain, ClassExports, HostObject,
-    NSZonePtr,
+    NSZonePtr, SEL,
 };
 
 /// Belongs to _touchHLE_NSSet
@@ -79,6 +79,19 @@ pub const CLASSES: ClassExports = objc_classes! {
     let new: id = msg![env; this alloc];
     env.objc.borrow_mut::<SetHostObject>(new).dict = set_from_objects(env, first_obj, args);
     autorelease(env, new)
+}
+
+// Use the immutable allObjects snapshot so a callback may cancel or remove
+// a member without leaving a live borrow of the set or invalidating the walk.
+// Array dispatch already balances callback ownership and propagates failures.
+- (())makeObjectsPerformSelector:(SEL)selector {
+    let objects: id = msg![env; this allObjects];
+    () = msg![env; objects makeObjectsPerformSelector:selector];
+}
+
+- (())makeObjectsPerformSelector:(SEL)selector withObject:(id)arg {
+    let objects: id = msg![env; this allObjects];
+    () = msg![env; objects makeObjectsPerformSelector:selector withObject:arg];
 }
 
 // NSCopying implementation
@@ -604,6 +617,33 @@ mod tests {
     use crate::frameworks::foundation::ns_string;
     use crate::mem::guest_size_of;
     use crate::objc::{release, Class};
+
+    #[test]
+    fn phase18_set_self_removal_and_one_argument() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let clear = env.objc.register_host_selector("removeAllObjects".into(), &mut env.mem);
+        let add = env.objc.register_host_selector("addObject:".into(), &mut env.mem);
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let set: id = msg_class![env; NSMutableSet new];
+        let item: id = msg_class![env; NSMutableArray new];
+        let value: id = msg_class![env; NSObject new];
+        () = msg![env; set addObject:item];
+        () = msg![env; set makeObjectsPerformSelector:add withObject:value];
+        let first: id = msg![env; item objectAtIndex:0u32];
+        assert_eq!(first, value);
+        () = msg![env; set addObject:set];
+        () = msg![env; set makeObjectsPerformSelector:clear];
+        for obj in [item,set] {
+            let n: NSUInteger = msg![env; obj count];
+            assert_eq!(n, 0);
+        }
+        release(env, pool);
+        for obj in [item,set,value] {
+            assert_eq!(env.objc.get_refcount(obj).get(), 1);
+            release(env, obj);
+        }
+    }
 
     #[test]
     fn phase18_broadcast_to_distinct_set_members() {
