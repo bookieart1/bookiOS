@@ -1061,6 +1061,10 @@ unsafe fn composite_layer_recursive(
     }
     std::mem::drop(gles);
 
+    // Only descendants inherit this transform. The parent clip and image
+    // remain in the original layer space.
+    let child_space = host_obj.child_space();
+    let cumulative_transform = Matrix::<4>::from(child_space).multiply(&cumulative_transform);
     // avoid holding mutable borrow while recursing
     let mut sublayers = env
         .objc

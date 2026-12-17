@@ -46,6 +46,7 @@ pub(super) struct CALayerHostObject {
     pub(super) position: CGPoint,
     pub(super) anchor_point: CGPoint,
     pub(super) affine_transform: CGAffineTransform,
+    sublayer_transform: CATransform3D,
     pub(super) hidden: bool,
     pub(super) opaque: bool,
     pub(super) opacity: f32,
@@ -165,6 +166,16 @@ impl CALayerHostObject {
     /// position is specified in) to the layer's internal co-ordinate space
     /// (the space that the layer's bounds and its sublayers' positions are
     /// specified in).
+    pub(super) fn child_space(&self) -> CGAffineTransform {
+        let t = self.sublayer_transform.affine_part();
+        if t == CGAffineTransformIdentity { return t; }
+        let x = self.bounds.origin.x + self.bounds.size.width * self.anchor_point.x;
+        let y = self.bounds.origin.y + self.bounds.size.height * self.anchor_point.y;
+        CGAffineTransform::make_translation(-x, -y)
+            .concat(t)
+            .concat(CGAffineTransform::make_translation(x, y))
+    }
+
     pub(super) fn superlayer_to_layer_transform(&self) -> CGAffineTransform {
         CGAffineTransform::make_translation(-self.bounds.origin.x, -self.bounds.origin.y)
             .concat(CGAffineTransform::make_translation(
@@ -237,6 +248,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         position: CGPoint { x: 0.0, y: 0.0 },
         anchor_point: CGPoint { x: 0.5, y: 0.5 },
         affine_transform: CGAffineTransformIdentity,
+        sublayer_transform: CGAffineTransformIdentity.into(),
         hidden: false,
         opaque: false,
         opacity: 1.0,
@@ -416,6 +428,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (CGAffineTransform)affineTransform {
     env.objc.borrow::<CALayerHostObject>(this).affine_transform
 }
+- (CATransform3D)sublayerTransform {
+    env.objc.borrow::<CALayerHostObject>(this).sublayer_transform
+}
+- (())setSublayerTransform:(CATransform3D)transform {
+    if !transform.is_affine() {
+        log_once!("Only the affine part of sublayerTransform is rendered.");
+    }
+    env.objc.borrow_mut::<CALayerHostObject>(this).sublayer_transform = transform;
+}
+
 - (CATransform3D)transform {
     env.objc.borrow::<CALayerHostObject>(this).affine_transform.into()
 }
@@ -941,6 +963,9 @@ fn transform_for_conversion(env: &mut Environment, this: id, other: id) -> CGAff
             let next = this_hostobj.superlayer;
             let next_transform =
                 this_transform.concat(this_hostobj.superlayer_to_layer_transform());
+            let next_transform = if next == nil { next_transform } else {
+                next_transform.concat(env.objc.borrow::<CALayerHostObject>(next).child_space())
+            };
             if need_common_ancestor && next != nil {
                 if let Some(&other_transform) = other_map.get(&next) {
                     break (next, next_transform, other_transform);
@@ -956,6 +981,9 @@ fn transform_for_conversion(env: &mut Environment, this: id, other: id) -> CGAff
             let next = other_hostobj.superlayer;
             let next_transform =
                 other_transform.concat(other_hostobj.superlayer_to_layer_transform());
+            let next_transform = if next == nil { next_transform } else {
+                next_transform.concat(env.objc.borrow::<CALayerHostObject>(next).child_space())
+            };
             if need_common_ancestor && next != nil {
                 if let Some(&this_transform) = this_map.get(&next) {
                     break (next, this_transform, next_transform);
@@ -1103,6 +1131,25 @@ mod tests {
         () = msg![env; layer setDelegate:nil];
         release(env, layer);
         release(env, delegate);
+        release(env, pool);
+    }
+
+    #[test]
+    fn phase23_child_space_is_about_parent_anchor() {
+        let env = &mut crate::Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let layer: id = msg_class![env; CALayer new];
+        let bounds = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 100.0, height: 40.0 } };
+        env.objc.borrow_mut::<CALayerHostObject>(layer).bounds = bounds;
+        let t: CATransform3D = CGAffineTransform::make_scale(2.0, 2.0).into();
+        () = msg![env; layer setSublayerTransform:t];
+        let roundtrip: CATransform3D = msg![env; layer sublayerTransform];
+        assert_eq!(roundtrip, t);
+        let child = env.objc.borrow::<CALayerHostObject>(layer).child_space();
+        assert_eq!(child.apply_to_point(CGPoint { x: 60.0, y: 24.0 }), CGPoint { x: 70.0, y: 28.0 });
+        release(env, layer);
         release(env, pool);
     }
 
