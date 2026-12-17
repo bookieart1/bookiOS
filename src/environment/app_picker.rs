@@ -869,17 +869,41 @@ fn sort_picker_apps(apps: &mut [AppInfo], timing: &mut LibraryTiming) {
     // and keep the validation set deterministic even when filenames
     // or localized display names differ.
     let started = Instant::now();
-    apps.sort_by_key(|app| {
-        let normalized = |text: &str| -> String {
-            text.to_uppercase()
-                .chars()
-                .filter(|character| character.is_ascii_alphanumeric())
-                .collect()
+    // Promote only one copy per priority identity. All other installed
+    // packages remain selectable in the ordinary alphabetical group.
+    // Use file size only to break ties between known variants, so renaming
+    // a tested IPA does not demote it. Do no extra I/O for single copies.
+    let preferred = |id: &str, path: &Path| {
+        let size = match id {
+            "COMBIT101FALLINGBALLS" => 1_501_976,
+            "COMPROFUSIONSTUDIOSISTUNTPRO" => 11_515_264,
+            _ => return false,
         };
-        let bundle_identifier = normalized(&app.bundle_identifier);
-        let validation =
-            DEVELOPMENT_257_VALIDATION_BUNDLE_IDENTIFIERS.contains(&bundle_identifier.as_str());
-        (!validation, app.display_name.to_uppercase())
+        path.metadata().is_ok_and(|m| m.is_file() && m.len() == size)
+    };
+    let mut selected = std::collections::HashMap::<String, PathBuf>::new();
+    for app in apps.iter() {
+        let id: String = app
+            .bundle_identifier
+            .to_uppercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if !DEVELOPMENT_257_VALIDATION_BUNDLE_IDENTIFIERS.contains(&id.as_str()) {
+            continue;
+        }
+        if let Some(previous) = selected.get_mut(&id) {
+            let rank = |path: &Path| !preferred(&id, path);
+            if (rank(&app.path), &app.path) < (rank(previous), &*previous) {
+                previous.clone_from(&app.path);
+            }
+        } else {
+            selected.insert(id, app.path.clone());
+        }
+    }
+    let promoted: std::collections::HashSet<PathBuf> = selected.into_values().collect();
+    apps.sort_by_cached_key(|app| {
+        (!promoted.contains(&app.path), app.display_name.to_uppercase())
     });
     timing.sorting = started.elapsed();
 }
@@ -3027,7 +3051,10 @@ mod tests {
             ("9X8UEF6RBG.com.GrumpyFace.Wispin", "Wispin"),
         ];
         assert_eq!(campaign.len(), 22);
-        assert_eq!(DEVELOPMENT_257_VALIDATION_BUNDLE_IDENTIFIERS.len(), campaign.len());
+        assert_eq!(
+            DEVELOPMENT_257_VALIDATION_BUNDLE_IDENTIFIERS.len(),
+            campaign.len()
+        );
         let mut apps: Vec<AppInfo> = campaign
             .iter()
             .rev()
@@ -3036,11 +3063,39 @@ mod tests {
         apps.push(test_app("com.getsetgames.addicus2", "Addicus 2"));
         apps.push(test_app("com.chillingo.spoing", "Spoing"));
         apps.push(test_app("unrelated.bundle", "AAA unrelated"));
+        for app in &mut apps {
+            app.path = PathBuf::from(&app.bundle_identifier);
+        }
         sort_picker_apps(&mut apps, &mut LibraryTiming::default());
         let names: Vec<&str> = apps.iter().map(|app| app.display_name.as_str()).collect();
         let mut expected: Vec<&str> = campaign.iter().map(|&(_, name)| name).collect();
         expected.extend(["AAA unrelated", "Addicus 2", "Spoing"]);
         assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn development_257_sort_keeps_alternate_copies_in_the_library() {
+        let directory = snapshot_test_directory();
+        for (id, len) in [
+            ("com.bit101.FallingBalls", 1_501_976),
+            ("com.profusionstudios.istuntpro", 11_515_264),
+        ] {
+            let mut other = test_app(id, "Game");
+            other.path = directory.join("A.ipa");
+            let mut tested = test_app(id, "Game");
+            tested.path = directory.join("B.ipa");
+            std::fs::File::create(&tested.path).unwrap().set_len(len).unwrap();
+            let mut regular = test_app("example", "AAA");
+            regular.path = directory.join("C.ipa");
+            let mut apps = vec![other, regular, tested];
+            sort_picker_apps(&mut apps, &mut LibraryTiming::default());
+            assert_eq!(apps[0].path, directory.join("B.ipa"));
+            assert_eq!(apps[1].path, directory.join("C.ipa"));
+            assert_eq!(apps[2].path, directory.join("A.ipa"));
+            sort_picker_apps(&mut apps[1..], &mut LibraryTiming::default());
+            assert_eq!(apps[1].path, directory.join("A.ipa"));
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
