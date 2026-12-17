@@ -606,6 +606,35 @@ mod tests {
     use crate::objc::{release, Class};
 
     #[test]
+    fn phase18_broadcast_to_distinct_set_members() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let sel = env.objc.register_host_selector("removeLastObject".into(), &mut env.mem);
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let value: id = msg_class![env; NSObject new];
+        let set: id = msg_class![env; NSMutableSet new];
+        () = msg![env; set makeObjectsPerformSelector:sel];
+        let item: id = msg_class![env; NSMutableArray new];
+        () = msg![env; item addObject:value];
+        () = msg![env; item addObject:value];
+        () = msg![env; set addObject:item];
+        () = msg![env; set addObject:item];
+        let saved: id = msg_class![env; NSSet setWithSet:set];
+        () = msg![env; set makeObjectsPerformSelector:sel];
+        let count: NSUInteger = msg![env; item count];
+        assert_eq!(count, 1);
+        () = msg![env; saved makeObjectsPerformSelector:sel];
+        let count: NSUInteger = msg![env; item count];
+        assert_eq!(count, 0);
+        release(env, set);
+        release(env, pool);
+        assert_eq!(env.objc.get_refcount(item).get(), 1);
+        assert_eq!(env.objc.get_refcount(value).get(), 1);
+        release(env, value);
+        release(env, item);
+    }
+
+    #[test]
     fn counted_factory_reads_exact_count_and_deduplicates() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let env = &mut env;

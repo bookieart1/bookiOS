@@ -206,3 +206,27 @@ fn phase18_real_window_landscape_tap_and_portrait_restore() {
         assert_eq!(transform_input_coords(&w, center, false), (160., 240.));
     }
 }
+
+#[cfg(all(test, windows))]
+#[test]
+fn phase18_flat_is_a_shading_mode_and_invalid_enable() {
+    let options = Options::default();
+    let mut w = Window::new("iDared invalid capability", None, None, &options);
+    let mut g = w.make_internal_gl_ctx_current();
+    unsafe {
+        g.ShadeModel(gl::SMOOTH);
+        assert_eq!(g.GetError(), gl::NO_ERROR);
+        g.Enable(gl::FLAT);
+        assert_eq!(g.GetError(), gl::INVALID_ENUM);
+        assert_eq!(g.GetError(), gl::NO_ERROR);
+        let mut mode = 0;
+        g.GetIntegerv(gl::SHADE_MODEL, &mut mode);
+        assert_eq!(mode as u32, gl::SMOOTH);
+        g.ShadeModel(gl::FLAT);
+        g.Disable(gl::FLAT);
+        assert_eq!(g.GetError(), gl::INVALID_ENUM);
+        g.GetIntegerv(gl::SHADE_MODEL, &mut mode);
+        assert_eq!(mode as u32, gl::FLAT);
+        assert_eq!(g.GetError(), gl::NO_ERROR);
+    }
+}
