@@ -11,6 +11,18 @@
 
 use super::UIViewHostObject;
 
+fn swapped_descendant(env: &crate::Environment, root: id, depth: usize) -> bool {
+    if depth > 10 {
+        return false;
+    }
+    let host = env.objc.borrow::<UIViewHostObject>(root);
+    let Some(swapped) = crate::frameworks::core_animation::ca_layer::visible_launch_layer(env, host.layer) else {
+        return false;
+    };
+    (host.needs_layout && swapped)
+        || host.subviews.iter().any(|v| swapped_descendant(env, *v, depth + 1))
+}
+
 fn still_mounted(env: &crate::Environment, window: id, vc: id, view: id) -> bool {
     let host = env.objc.borrow::<UIViewHostObject>(view);
     host.superview == window && host.view_controller == vc
@@ -82,6 +94,7 @@ pub struct State {
     // The root setter can promote a view already mounted by a nib. Only its
     // matching addSubview: may re-evaluate the initial orientation.
     installing: Option<(id, id, id)>,
+    pub(crate) launch_layout_closed: bool,
 }
 
 // UIInterfaceOrientation names describe the UI rather than the handset.
@@ -291,6 +304,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // TODO: post UIWindowDidBecomeVisibleNotification
     () = msg![env; this setHidden:false];
+    if env.options.layout_swapped_drawable {
+        let state = &env.framework_state.uikit.ui_view.ui_window;
+        if !state.launch_layout_closed && state.key_window == Some(this)
+            && swapped_descendant(env, this, 0) {
+            // Close before the guest callback, including any reentrant window changes.
+            env.framework_state.uikit.ui_view.ui_window.launch_layout_closed = true;
+            () = msg![env; this layoutIfNeeded];
+        }
+        return;
+    }
     // Probe only. Early layout may call guest drawing before activation.
     // Keep the normal post-activation pass in ui_application unchanged.
     #[cfg(windows)]
@@ -643,6 +666,52 @@ pub const CONSTANTS: ConstantExports = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase20_launch_layout_is_opt_in_visible_and_once() {
+        use crate::frameworks::core_animation::ca_layer::set_launch_storage;
+        let env = &mut crate::Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let window: id = msg_class![env; UIWindow new];
+        let parent: id = msg_class![env; UIView new];
+        let child: id = msg_class![env; UIView new];
+        () = msg![env; window addSubview:parent];
+        () = msg![env; parent addSubview:child];
+        let mut bounds = crate::frameworks::core_graphics::cg_geometry::CGRectZero;
+        bounds.size.width = 480.0;
+        bounds.size.height = 320.00003;
+        () = msg![env; child setBounds:bounds];
+        let layer = env.objc.borrow::<UIViewHostObject>(child).layer;
+        let scale = env.options.scale_hack.get();
+        let portrait = Some((320 * scale, 480 * scale));
+        assert!(!env.options.layout_swapped_drawable);
+        set_launch_storage(env, layer, portrait);
+        () = msg![env; window makeKeyAndVisible];
+        assert!(env.objc.borrow::<UIViewHostObject>(child).needs_layout);
+        env.options.layout_swapped_drawable = true;
+        set_launch_storage(env, layer, portrait);
+        () = msg![env; parent setHidden:true];
+        assert!(!swapped_descendant(env, window, 0));
+        () = msg![env; parent setHidden:false];
+        set_launch_storage(env, layer, None);
+        assert!(!swapped_descendant(env, window, 0));
+        set_launch_storage(env, layer, portrait);
+        assert!(swapped_descendant(env, window, 0));
+        () = msg![env; window makeKeyAndVisible];
+        assert!(!env.objc.borrow::<UIViewHostObject>(child).needs_layout);
+        () = msg![env; child setNeedsLayout];
+        () = msg![env; window makeKeyAndVisible];
+        assert!(env.objc.borrow::<UIViewHostObject>(child).needs_layout);
+        release(env, child);
+        release(env, parent);
+        release(env, window);
+        () = msg![env; pool drain];
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 
     #[cfg(windows)]
     #[test]

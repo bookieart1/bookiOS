@@ -242,6 +242,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if Rc::strong_count(&host_obj.renderbuffer_drawable_bindings) == 1 {
         let bindings = std::mem::take(&mut host_obj.renderbuffer_drawable_bindings);
         for (_renderbuffer, drawable) in bindings.take() {
+            crate::frameworks::core_animation::ca_layer::set_launch_storage(env, drawable, None);
             release(env, drawable);
         }
     }
@@ -276,6 +277,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             .clone();
         let old_drawable = bindings.borrow_mut().remove(&renderbuffer);
         if let Some(old_drawable) = old_drawable {
+            crate::frameworks::core_animation::ca_layer::set_launch_storage(env, old_drawable, None);
             release(env, old_drawable);
         }
         log!(
@@ -349,8 +351,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         drawable
     );
     if let Some(old_drawable) = maybe_old_drawable {
+        crate::frameworks::core_animation::ca_layer::set_launch_storage(env, old_drawable, None);
         release(env, old_drawable);
     }
+    crate::frameworks::core_animation::ca_layer::set_launch_storage(env, drawable, Some((width, height)));
 
     true
 }

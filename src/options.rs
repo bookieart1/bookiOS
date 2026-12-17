@@ -125,6 +125,8 @@ pub struct Options {
     pub initial_orientation: DeviceOrientation,
     /// Experimental comparison for games rotating their own GL drawing.
     pub align_controller_orientation: bool,
+    /// Opt-in early layout for a pending change of drawable orientation at launch.
+    pub layout_swapped_drawable: bool,
     /// Windows experiment for launch geometry sampled before the first frame.
     #[cfg(windows)]
     pub layout_visible_window: bool,
@@ -172,6 +174,7 @@ impl Default for Options {
             device_family: None,
             initial_orientation: DeviceOrientation::Portrait,
             align_controller_orientation: false,
+            layout_swapped_drawable: false,
             #[cfg(windows)]
             layout_visible_window: false,
             #[cfg(windows)]
@@ -240,6 +243,10 @@ impl Options {
         #[cfg(windows)]
         if arg == "--compare-null-setters" {
             self.compare_null_setters = true;
+            return Ok(true);
+        }
+        if arg == "--layout-swapped-drawable" {
+            self.layout_swapped_drawable = true;
             return Ok(true);
         }
         #[cfg(windows)]

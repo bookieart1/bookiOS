@@ -70,6 +70,8 @@ pub(super) struct CALayerHostObject {
     media_player: id,
     /// For CAEAGLLayer only
     pub(super) drawable_properties: id,
+    /// Last storage allocation in guest pixels, for the opt-in launch check.
+    launch_storage: Option<(u32, u32)>,
     /// For CAEAGLLayer only (internal state for compositor)
     pub(super) presented_pixels: Option<(Vec<u8>, u32, u32)>,
     /// Internal, only exposed when calling `drawLayer:inContext:`
@@ -119,6 +121,40 @@ impl ContentsGravity {
             Self::ResizeAspectFill => "resizeAspectFill",
         }
     }
+}
+
+pub(crate) fn set_launch_storage(env: &mut Environment, layer: id, size: Option<(u32, u32)>) {
+    if env.options.layout_swapped_drawable && !env.framework_state.uikit.ui_view.ui_window.launch_layout_closed {
+        let scale = env.options.scale_hack.get();
+        env.objc.borrow_mut::<CALayerHostObject>(layer).launch_storage =
+            size.map(|(w, h)| (w / scale, h / scale));
+    }
+}
+
+pub(crate) fn visible_launch_layer(env: &Environment, layer: id) -> Option<bool> {
+    let host = env.objc.get_host_object(layer)?.as_any().downcast_ref::<CALayerHostObject>()?;
+    if host.hidden {
+        return None;
+    }
+    let size = host.bounds.size;
+    Some(host.launch_storage.is_some_and(|stored| swapped_extent(stored, (size.width, size.height))))
+}
+
+fn swapped_extent((w, h): (u32, u32), (bw, bh): (f32, f32)) -> bool {
+    // Match renderbufferStorage:fromDrawable: even after a floating-point rotation.
+    w != h && w > 0 && h > 0 && bw.round() == h as f32 && bh.round() == w as f32
+}
+
+#[cfg(test)]
+#[test]
+fn phase20_swapped_drawable_requires_two_inverted_pixel_extents() {
+    assert!(swapped_extent((320, 480), (480.0, 320.00003)));
+    assert!(swapped_extent((480, 320), (319.99997, 480.0)));
+    assert!(!swapped_extent((320, 480), (320.0, 480.0)));
+    assert!(!swapped_extent((320, 480), (480.0, 320.5)));
+    assert!(!swapped_extent((0, 480), (480.0, 0.0)));
+    assert!(!swapped_extent((320, 320), (320.0, 320.0)));
+    assert!(!swapped_extent((320, 480), (480.0, f32::NAN)));
 }
 
 impl CALayerHostObject {
@@ -218,6 +254,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         contents_gravity: ContentsGravity::Resize,
         media_player: nil,
         drawable_properties: nil,
+        launch_storage: None,
         presented_pixels: None,
         cg_context: None,
         gles_texture: None,

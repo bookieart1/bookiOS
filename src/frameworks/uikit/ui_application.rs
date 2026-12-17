@@ -546,6 +546,7 @@ pub(super) fn UIApplicationMain(
     // forcing layoutSubviews first can enter draw code against uninitialized
     // state. UIKit remains free to perform layout during launch itself, but
     // iDared's synthetic catch-up pass must not invert this lifecycle order.
+    env.framework_state.uikit.ui_view.ui_window.launch_layout_closed = true;
     notify_did_become_active(env);
 
     // Call layoutSubviews on all views in the view hierarchy.
