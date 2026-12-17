@@ -183,6 +183,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_object = env.objc.borrow_mut::<EAGLContextHostObject>(this);
     host_object.gles_ctx = Some(gles1_ins);
     host_object.drawable_framebuffer = drawable_framebuffer;
+    window.note_display("shared-context-created", None);
 
     env.window.as_mut().unwrap().set_share_with_current_context(false);
 
@@ -217,6 +218,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_object = env.objc.borrow_mut::<EAGLContextHostObject>(this);
     host_object.gles_ctx = Some(gles1_ins);
     host_object.drawable_framebuffer = drawable_framebuffer;
+    window.note_display("context-created", None);
 
     this
 }

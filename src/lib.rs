@@ -465,7 +465,7 @@ fn run_app(
         return Ok(cfg!(target_os = "ios"));
     }
     if options.display_trace {
-        echo!("display-trace profile host={} initial={:?} scale={} limited_npot={} force_composition={}",
+        echo!("display-trace profile host={} requested_before_bundle={:?} scale={} limited_npot={} force_composition={}",
             std::env::consts::OS, options.initial_orientation, options.scale_hack,
             options.limited_npot, options.force_composition);
     }

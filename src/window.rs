@@ -461,6 +461,8 @@ pub struct Window {
     display_budget: u8,
     display_geometry: Option<((u32, u32), (u32, u32))>,
     display_route: Option<bool>,
+    trace_next_swap: bool,
+    display_ids: display_probe::DisplayIds,
     splash_image: Option<Image>,
     device_family: DeviceFamily,
     /// The emulated screen's size in portrait, if it's not the device family's
@@ -537,6 +539,7 @@ impl Window {
             self.display_route = direct;
         }
         self.display_budget -= 1;
+        self.trace_next_swap = true;
         #[cfg(target_os = "ios")]
         let attached = self.get_sys_wm_info_ios().framebuffer;
         #[cfg(not(target_os = "ios"))]
@@ -682,6 +685,8 @@ impl Window {
             display_budget: if options.display_trace { 48 } else { 0 },
             display_geometry: None,
             display_route: None,
+            trace_next_swap: false,
+            display_ids: Default::default(),
             splash_image: launch_image,
             device_family,
             screen_size: None,
@@ -2052,7 +2057,33 @@ impl Window {
         // rebinds its renderbuffer internally, so no rebind is needed here.
         // That rebind changes the current context's renderbuffer binding,
         // though, so the fast path restores the app's afterwards.
+        // Capture the actual context and attached view, including cases where
+        // framebuffer numbers coincide in separate GL namespaces.
+        let sample = std::mem::take(&mut self.trace_next_swap);
+        if sample {
+            self.trace_surface("before");
+        }
         self.window.gl_swap_window();
+        if sample {
+            self.trace_surface("after");
+        }
+    }
+
+    fn trace_surface(&mut self, stage: &str) {
+        let context = unsafe { sdl2_sys::SDL_GL_GetCurrentContext() };
+        let ctx = self.display_ids.tag(context as usize);
+        #[cfg(target_os = "ios")]
+        let (owner, attached, fb) = {
+            let info = self.get_sys_wm_info_ios();
+            let (owned, visible) = unsafe {
+                display_probe::native_views(context as HostObjcId, info._window as HostObjcId)
+            };
+            (self.display_ids.tag(owned), self.display_ids.tag(visible), info.framebuffer)
+        };
+        #[cfg(not(target_os = "ios"))]
+        let (owner, attached, fb) = (0, 0, 0);
+        echo!("display-trace swap={stage} seq={} ctx={ctx} owner={owner} attached_view={attached} attached_fb={fb} internal={} drawable={:?}",
+            48 - self.display_budget, self.internal_ctx_default_framebuffer(), self.window.drawable_size());
     }
 
     #[cfg(target_os = "ios")]

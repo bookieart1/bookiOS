@@ -189,15 +189,15 @@ pub(crate) fn run(options: &Options) {
             draw(&mut *g, guest_screen, guest_pattern, Portrait);
             assert_eq!(corners(&mut *g, guest_screen), [RED, GREEN, BLUE, WHITE]);
         }
-        w.swap_window();
         w.note_display("probe-guest", Some(true));
+        w.swap_window();
         unsafe {
             let mut g = w.make_internal_gl_ctx_current();
             draw(&mut *g, screen, pattern, Portrait);
             assert_eq!(corners(&mut *g, screen), [RED, GREEN, BLUE, WHITE]);
         }
-        w.swap_window();
         w.note_display("probe-internal", Some(false));
+        w.swap_window();
         echo!("display-probe swap-pair={n} pass");
     }
     // Return to the compositor before releasing either synthetic guest.
@@ -209,7 +209,9 @@ pub(crate) fn run(options: &Options) {
 #[cfg(all(test, windows))]
 #[test]
 fn phase18_multi_context_pixels_and_stale_target_controls() {
-    run(&Options::default());
+    let mut options = Options::default();
+    options.display_trace = true;
+    run(&options);
 }
 
 #[cfg(all(test, windows))]
@@ -257,4 +259,77 @@ fn phase18_flat_is_a_shading_mode_and_invalid_enable() {
         assert_eq!(mode as u32, gl::FLAT);
         assert_eq!(g.GetError(), gl::NO_ERROR);
     }
+}
+
+// Short per-window labels. Zero means unavailable. The labels describe
+// pointer equality within a handoff, never lifetimes across deallocation.
+#[derive(Default)]
+pub(super) struct DisplayIds(Vec<usize>);
+impl DisplayIds {
+    pub(super) fn tag(&mut self, raw: usize) -> usize {
+        if raw == 0 {
+            return 0;
+        }
+        if let Some(i) = self.0.iter().position(|&v| v == raw) {
+            return i + 1;
+        }
+        if self.0.len() >= 64 {
+            return 0;
+        }
+        self.0.push(raw);
+        self.0.len()
+    }
+}
+
+// The pinned SDL UIKit implementation uses an SDLEAGLContext with a strong
+// sdlView property. Never force the controller to load a view for diagnostics.
+// Called synchronously on the window thread with SDL's borrowed objects.
+#[cfg(target_os = "ios")]
+pub(super) unsafe fn native_views(context: HostObjcId, window: HostObjcId) -> (usize, usize) {
+    use std::os::raw::c_char;
+    #[link(name = "objc")]
+    extern "C" {
+        fn sel_registerName(name: *const c_char) -> HostObjcId;
+        fn objc_msgSend();
+    }
+    let send: unsafe extern "C" fn(HostObjcId, HostObjcId) -> HostObjcId =
+        std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+    let responds: unsafe extern "C" fn(HostObjcId, HostObjcId, HostObjcId) -> bool =
+        std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+    let get = |receiver: HostObjcId, name: &'static [u8]| {
+        let prop = sel_registerName(name.as_ptr().cast());
+        if !receiver.is_null()
+            && responds(
+                receiver,
+                sel_registerName(b"respondsToSelector:\0".as_ptr().cast()),
+                prop,
+            )
+        {
+            send(receiver, prop)
+        } else {
+            std::ptr::null_mut()
+        }
+    };
+    let controller = get(window, b"rootViewController\0");
+    (
+        get(context, b"sdlView\0") as usize,
+        get(controller, b"viewIfLoaded\0") as usize,
+    )
+}
+
+#[test]
+fn phase18_display_labels_and_options_are_bounded_and_independent() {
+    let mut ids = DisplayIds::default();
+    assert_eq!(ids.tag(0), 0);
+    for i in 1..=64 {
+        assert_eq!(ids.tag(1234 + i), i);
+    }
+    assert_eq!(ids.tag(9234), 0);
+    assert_eq!(ids.tag(1236), 2);
+    let mut o = Options::default();
+    assert!(!o.display_trace && !o.display_self_test);
+    assert_eq!(o.parse_argument("--display-trace"), Ok(true));
+    assert!(o.display_trace && !o.display_self_test);
+    assert_eq!(o.parse_argument("--display-self-test"), Ok(true));
+    assert!(o.display_self_test);
 }
