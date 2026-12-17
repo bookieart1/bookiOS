@@ -28,7 +28,7 @@ use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::{self, get_static_str, to_rust_string};
 use crate::mem::{GuestUSize, Ptr};
 use crate::objc::{
-    autorelease, id, msg, msg_class, nil, objc_classes, release, retain, todo_objc_setter,
+    autorelease, id, msg, msg_class, msg_super, nil, objc_classes, release, retain, todo_objc_setter,
     ClassExports, HostObject, ObjC,
 };
 use crate::Environment;
@@ -442,6 +442,59 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (CGAffineTransform)affineTransform {
     env.objc.borrow::<CALayerHostObject>(this).affine_transform
 }
+// The host type encoding cannot describe these struct returns. Keep
+// their typed calls here, where the property and its ABI are known.
+- (id)valueForKey:(id)key {
+    match to_rust_string(env, key).as_ref() {
+        "transform" => {
+            let value: CATransform3D = msg![env; this transform];
+            msg_class![env; NSValue valueWithCATransform3D:value]
+        }
+        "sublayerTransform" => {
+            let value: CATransform3D = msg![env; this sublayerTransform];
+            msg_class![env; NSValue valueWithCATransform3D:value]
+        }
+        "position" | "anchorPoint" => {
+            let point: CGPoint = if to_rust_string(env, key) == "position" {
+                msg![env; this position]
+            } else {
+                msg![env; this anchorPoint]
+            };
+            msg_class![env; NSValue valueWithCGPoint:point]
+        }
+        "bounds" => {
+            let rect: CGRect = msg![env; this bounds];
+            msg_class![env; NSValue valueWithCGRect:rect]
+        }
+        _ => msg_super![env; this valueForKey:key],
+    }
+}
+- (())setValue:(id)value forKey:(id)key {
+    match to_rust_string(env, key).as_ref() {
+        "transform" => {
+            let t: CATransform3D = msg![env; value CATransform3DValue];
+            () = msg![env; this setTransform:t];
+        }
+        "sublayerTransform" => {
+            let t: CATransform3D = msg![env; value CATransform3DValue];
+            () = msg![env; this setSublayerTransform:t];
+        }
+        "position" => {
+            let point: CGPoint = msg![env; value CGPointValue];
+            () = msg![env; this setPosition:point];
+        }
+        "anchorPoint" => {
+            let point: CGPoint = msg![env; value CGPointValue];
+            () = msg![env; this setAnchorPoint:point];
+        }
+        "bounds" => {
+            let rect: CGRect = msg![env; value CGRectValue];
+            () = msg![env; this setBounds:rect];
+        }
+        _ => () = msg_super![env; this setValue:value forKey:key],
+    }
+}
+
 - (CATransform3D)sublayerTransform {
     env.objc.borrow::<CALayerHostObject>(this).sublayer_transform
 }
@@ -1205,6 +1258,31 @@ mod tests {
         let cleared: id = msg![env; layer borderColor];
         assert_eq!(cleared, nil);
         release(env, layer);
+    }
+
+    #[test]
+    fn phase24_layer_kvc_geometry_and_scalar_fallback() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let layer: id = msg_class![env; CALayer new];
+        let t: CATransform3D = CGAffineTransform::make_scale(1.5, 2.0).into();
+        let boxed: id = msg_class![env; NSValue valueWithCATransform3D:t];
+        for name in ["transform", "sublayerTransform"] {
+            let key = get_static_str(env, name);
+            () = msg![env; layer setValue:boxed forKey:key];
+            let got: id = msg![env; layer valueForKey:key];
+            let value: CATransform3D = msg![env; got CATransform3DValue];
+            assert_eq!(value.affine_part(), t.affine_part());
+        }
+        let key = get_static_str(env, "opacity");
+        let got: id = msg![env; layer valueForKey:key];
+        let opacity: CGFloat = msg![env; got floatValue];
+        assert_eq!(opacity, 1.0);
+        release(env, layer);
+        release(env, pool);
+        env.mem.free(stack);
     }
 
     #[test]
