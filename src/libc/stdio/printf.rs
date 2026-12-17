@@ -623,6 +623,79 @@ mod tests {
     use crate::Environment;
 
     #[test]
+    fn phase20_nsstring_signed_integer_through_dispatch() {
+        use crate::frameworks::foundation::ns_string::{from_rust_string, to_rust_string};
+        use crate::objc::{id, msg_class, msg_send_no_type_checking, release};
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let class = env.objc.get_known_class("NSString", &mut env.mem);
+        let sel = env.objc.lookup_selector("stringWithFormat:").unwrap();
+        // The first variadic argument occupies R3. Exercise the returned string
+        // again with a different value, including the minimum guest integer.
+        for (fmt, n, expected) in [
+            ("%+i", 2, "+2"),
+            ("%+i", 0, "+0"),
+            ("%+d", -2, "-2"),
+            ("%+i", i32::MIN, "-2147483648"),
+            ("score=%+05i!", 2, "score=+0002!"),
+        ] {
+            let format = from_rust_string(env, fmt.to_owned());
+            let result: id = msg_send_no_type_checking(env, (class, sel, format, n));
+            release(env, format);
+            assert_eq!(to_rust_string(env, result), expected);
+        }
+        release(env, pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
+    fn phase20_c_integer_sign_precision_and_truncation() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let dst = env.mem.alloc(32).cast::<u8>();
+        for (fmt, n, expected) in [
+            ("%+d", 2_i64, "+2"),
+            ("%+5i", 2, "   +2"),
+            ("%+05d", -2, "-0002"),
+            ("%05d", -2, "-0002"),
+            ("%-+05i!", 2, "+2   !"),
+            ("%+06.3i", 2, "  +002"),
+            ("%+06.3d", -2, "  -002"),
+            ("%+.0d", 0, "+"),
+            ("%.0d", 0, ""),
+            ("%+1d", 123, "+123"),
+            ("%+hhi", 255, "-1"),
+            ("%+hd", 65534, "-2"),
+            ("%+ld", i32::MAX as i64, "+2147483647"),
+            ("%+022lli", i64::MIN, "-009223372036854775808"),
+            ("%u", -1, "4294967295"),
+            ("%d", 42, "42"),
+        ] {
+            let format = env.mem.alloc_and_write_cstr(fmt.as_bytes());
+            for size in [0, 1, 2, 32] {
+                env.cpu.regs_mut()[0] = n as u32;
+                env.cpu.regs_mut()[1] = (n >> 32) as u32;
+                env.mem.bytes_at_mut(dst, 32).fill(0xaa);
+                let args = VaList::for_test(0, ConstVoidPtr::from_bits(0));
+                let len = super::vsnprintf(&mut env, dst, size, format.cast_const(), args);
+                assert_eq!(len as usize, expected.len(), "{fmt}");
+                let buf = env.mem.bytes_at(dst, 32);
+                let written = (size as usize).min(expected.len() + 1);
+                if written > 0 {
+                    assert_eq!(&buf[..written - 1], &expected.as_bytes()[..written - 1], "{fmt}");
+                    assert_eq!(buf[written - 1], 0);
+                }
+                assert!(buf[written..].iter().all(|&x| x == 0xaa));
+            }
+            env.mem.free(format.cast());
+        }
+        env.mem.free(dst.cast());
+    }
+
+    #[test]
     fn float_plus_flag_preserves_sign_and_width() {
         assert_eq!(f_format(1.25, 0, ' ', 2, true, false), "+1.25");
         assert_eq!(f_format(-1.25, 0, ' ', 2, true, false), "-1.25");
