@@ -834,32 +834,31 @@ fn inspect_app_package(
     )
 }
 
-/// Development 2.56 physical-validation manifest. Every retained Campaign 3
-/// correction is represented by exact package identity, followed by three
-/// explicit controls. A later Development campaign must replace this manifest
-/// rather than append to it.
-const DEVELOPMENT_256_VALIDATION_BUNDLE_IDENTIFIERS: &[&str] = &[
-    "COMNEXTFLOOR1MINUTERPG",
-    "COMPLAYTONIQAQUABALLER",
-    "NETSKYVUBATTLEBEARSNEG1",
-    "COMPIXOWLDOODLEGRUB",
-    "COMBOOYAHBIRDSWITHFRIENDS",
-    "COMFINGERWAYFINGEROLYMPICFULL",
-    "COMTEAMPHOBICGRAVBOT",
-    "COMRAVENOUSGAMESLEAGUEOFEVIL",
-    "COMROCKETCATMAGEGAUNTLET",
-    "COMLIMBICSOFTWARETOWERMADNESS",
-    "COMMINICLIPMINERUSH",
-    "COMCRESCENTMOONGAMESSIEGECRAFT",
-    "ISTAPCATSNABBIT",
-    "COMCAPYBARAGAMESSWORDANDSWORCERY",
-    "COMFSWIMP",
-    "COMPOPCAPIOSZUMAHD",
-    // Explicit controls: input/orientation, GLES1, and a known functional
-    // audio/gameplay/lifecycle path respectively.
+/// Development 2.57 physical validation, including comparison titles.
+/// These identifiers affect ordering only, never guest behavior.
+const DEVELOPMENT_257_VALIDATION_BUNDLE_IDENTIFIERS: &[&str] = &[
+    "COMAGHARTASTUDIOPROJECT1112E01",
+    "COMGEEKBEACHAMONSTERATEMYHOMEWORK",
+    "UBI063WW",
+    "COMGETSETGAMESADDICUS",
+    "COMGAMEVILAIRPENGUIN",
+    "COMBABYNINJABABYNINJA",
+    "COMCHADTOWNSSTICKARMY",
+    "COMBIT101FALLINGBALLS",
+    "KLIKGAMESFASTBALLV2",
+    "COMROBTOPMAGEGAME",
+    "COMHANDYGAMESGUNSNGLORYADFREE",
+    "COMPROFUSIONSTUDIOSISTUNTPRO",
+    "COMFOUNDTHEFUTURELUMI",
+    "JPCOCAPCOMMONHUNIPUS",
+    "COMGAMEVILNOM4",
+    "COMPOPCAPPEGGLE",
+    "COMPAULSONAPPSPLANETONE",
+    "COMWANDAKEROBOKILLIPHONE",
+    "COMJOYSTICKGENERALSSTACTIONPIG",
     "COMEASPYMOUSEBV",
-    "COMCHILLINGOSPOING",
-    "NETSKYVUBATTLEBEARS1",
+    "COMLAKEEFFECTAPPLICATIONSTRIGGERFIST",
+    "9X8UEF6RBGCOMGRUMPYFACEWISPIN",
 ];
 
 fn sort_picker_apps(apps: &mut [AppInfo], timing: &mut LibraryTiming) {
@@ -879,7 +878,7 @@ fn sort_picker_apps(apps: &mut [AppInfo], timing: &mut LibraryTiming) {
         };
         let bundle_identifier = normalized(&app.bundle_identifier);
         let validation =
-            DEVELOPMENT_256_VALIDATION_BUNDLE_IDENTIFIERS.contains(&bundle_identifier.as_str());
+            DEVELOPMENT_257_VALIDATION_BUNDLE_IDENTIFIERS.contains(&bundle_identifier.as_str());
         (!validation, app.display_name.to_uppercase())
     });
     timing.sorting = started.elapsed();
@@ -3002,40 +3001,45 @@ mod tests {
     }
 
     #[test]
-    fn development_256_validation_manifest_is_first_in_exact_alphabetical_order() {
+    fn development_257_validation_manifest_is_first_in_exact_alphabetical_order() {
         let campaign = [
-            ("com.NextFloor.1MinuteRPG", "1 Minute RPG"),
-            ("com.playtoniq.aquaballer", "aqua baller"),
-            ("net.skyvu.battlebears1", "Battle Bears"),
-            ("net.skyvu.battlebearsneg1", "Battle Bears -1"),
-            ("com.pixowl.doodlegrub", "Doodle Grub"),
-            ("com.booyah.birdswithfriends", "Early Bird"),
-            ("com.fingerway.fingerolympicfull", "Finger Olympic"),
-            ("com.teamphobic.gravbot", "GravBot"),
-            ("com.ravenousgames.leagueofevil", "League of Evil"),
-            ("com.limbicsoftware.towermadness", "Madness"),
-            ("com.rocketcat.MageGauntlet", "Mage Gauntlet"),
-            ("com.miniclip.minerush", "Rail Rush"),
-            ("com.crescentmoongames.siegecraft", "Siegecraft"),
-            ("is.tapcat.snabbit", "Snabbit"),
-            ("com.chillingo.spoing", "Spoing"),
-            ("com.ea.spymouse.bv", "Spy Mouse"),
-            ("com.capybaragames.swordandsworcery", "Sword & Sworcery"),
-            ("com.fs.wimp", "Wimp"),
-            ("com.popcap.ios.ZumaHD", "Zuma HD"),
+            ("com.aghartastudio.project1112e01", "1112 ep.01"),
+            ("com.geekbeach.amonsteratemyhomework", "A Monster"),
+            ("UBI-063-WW", "AC Rearmed"),
+            ("com.getsetgames.addicus", "Addicus"),
+            ("com.gamevil.airpenguin", "Air Penguin"),
+            ("com.baby-ninja.baby-ninja", "Baby Ninja"),
+            ("com.chadtowns.stickarmy", "Doodle Army"),
+            ("com.bit101.FallingBalls", "FallingBalls"),
+            ("klikgames.fastball.v2", "FastBall 2"),
+            ("com.robtop.magegame", "Forlorn"),
+            ("com.handy-games.gunsnglory.adfree", "GunsNGlory"),
+            ("com.profusionstudios.istuntpro", "iStunt Pro"),
+            ("com.foundthefuture.lumi", "Lumi"),
+            ("jp.co.capcom.monhunipus", "M.HUNTER"),
+            ("com.gamevil.NOM4", "NOM"),
+            ("com.popcap.Peggle", "Peggle"),
+            ("com.paulsonapps.planetone", "PlanetOne"),
+            ("com.wandake.robokilliphone", "Robokill"),
+            ("com.joystickgenerals.STActionPig", "S.T.ActionPig"),
+            ("com.ea.spymouse.bv", "SPYmouse"),
+            ("com.LakeEffectApplications.TriggerFist", "Trigger Fist"),
+            ("9X8UEF6RBG.com.GrumpyFace.Wispin", "Wispin"),
         ];
+        assert_eq!(campaign.len(), 22);
+        assert_eq!(DEVELOPMENT_257_VALIDATION_BUNDLE_IDENTIFIERS.len(), campaign.len());
         let mut apps: Vec<AppInfo> = campaign
             .iter()
+            .rev()
             .map(|&(identifier, name)| test_app(identifier, name))
             .collect();
+        apps.push(test_app("com.getsetgames.addicus2", "Addicus 2"));
+        apps.push(test_app("com.chillingo.spoing", "Spoing"));
         apps.push(test_app("unrelated.bundle", "AAA unrelated"));
         sort_picker_apps(&mut apps, &mut LibraryTiming::default());
-        let names: Vec<&str> = apps
-            .iter()
-            .take(campaign.len())
-            .map(|app| app.display_name.as_str())
-            .collect();
-        let expected: Vec<&str> = campaign.iter().map(|&(_, name)| name).collect();
+        let names: Vec<&str> = apps.iter().map(|app| app.display_name.as_str()).collect();
+        let mut expected: Vec<&str> = campaign.iter().map(|&(_, name)| name).collect();
+        expected.extend(["AAA unrelated", "Addicus 2", "Spoing"]);
         assert_eq!(names, expected);
     }
 
