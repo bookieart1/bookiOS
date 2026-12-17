@@ -109,6 +109,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     this
 }
 
+- (id)initWithImage:(id)image highlightedImage:(id)highlighted {
+    let view: id = msg![env; this initWithImage:image];
+    () = msg![env; view setHighlightedImage:highlighted];
+    view
+}
+
 - (id)image {
     env.objc.borrow::<UIImageViewHostObject>(this).image
 }
