@@ -264,14 +264,16 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     let opacity = 1.0;
 
     let window = env.window.as_mut().unwrap();
-    // The framebuffer backing the internal (compositor) context's own on-screen
-    // view. On iOS each GL context/view has its own FBO and they are never
-    // shared, so the composited frame must be drawn into this framebuffer for
-    // SDL swapBuffers (which presents the current context's view renderbuffer)
-    // to show it. Queried after making the internal context current (which
-    // attaches its view to the window); 0 on desktop GL.
+    // The view attached before swap may still belong to the last presenter.
+    // Use the drawable captured from this compositor's own context.
+    let trace = env.options.display_trace;
     let default_fb = window.internal_ctx_default_framebuffer();
     let mut gles = window.make_internal_gl_ctx_current();
+    if trace {
+        unsafe {
+            assert_compositor_gl_clean(gles.as_mut(), &env.framework_state.opengles, "compositor-entry", nil);
+        }
+    }
 
     // Set up GL objects needed for render-to-texture. We could draw directly
     // to the screen instead, but this way we can reuse the code for scaling and
@@ -447,9 +449,15 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
 
     // Clear the framebuffer and set up state to prepare for rendering
     unsafe {
+        if trace {
+            assert_compositor_gl_clean(gles.as_mut(), &env.framework_state.opengles, "intermediate-setup", nil);
+        }
         gles.Viewport(0, 0, fb_width as _, fb_height as _);
         gles.ClearColor(0.0, 0.0, 0.0, 1.0);
         gles.Clear(gles11::COLOR_BUFFER_BIT);
+        if trace {
+            assert_compositor_gl_clean(gles.as_mut(), &env.framework_state.opengles, "intermediate-clear", nil);
+        }
         gles.Color4f(1.0, 1.0, 1.0, 1.0);
 
         gles.MatrixMode(gles11::PROJECTION);
@@ -518,6 +526,9 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     unsafe {
         gles.BindTexture(gles11::TEXTURE_2D, texture);
         gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, default_fb);
+        if trace {
+            assert_compositor_gl_clean(gles.as_mut(), &env.framework_state.opengles, "screen-bind", nil);
+        }
         present_frame(
             gles.as_mut(),
             present_frame_args.0,
@@ -532,9 +543,19 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
                 current_rotation,
             )),
         );
+        if trace {
+            assert_compositor_gl_clean(gles.as_mut(), &env.framework_state.opengles, "screen-draw", nil);
+        }
     }
     std::mem::drop(gles);
     window.swap_window();
+    if trace {
+        // The compositor remains current, never sample an application's context.
+        let mut gles = window.make_internal_gl_ctx_current();
+        unsafe {
+            assert_compositor_gl_clean(gles.as_mut(), &env.framework_state.opengles, "screen-swap", nil);
+        }
+    }
 
     if env.bundle.bundle_identifier_optional() == Some("com.turner.bringmesandwiches")
         && !env

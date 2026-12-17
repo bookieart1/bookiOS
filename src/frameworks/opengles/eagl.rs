@@ -497,6 +497,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // We're presenting to the opaque CAEAGLLayer that covers the screen.
     // We can use the fast path where we skip composition and present directly.
+    if env.options.display_trace {
+        env.window.as_mut().unwrap().note_display("present", Some(drawable == fullscreen_layer));
+    }
     if drawable == fullscreen_layer {
         log_dbg!(
             "Layer {:?} is the fullscreen layer, presenting renderbuffer {:?} directly (fast path).",

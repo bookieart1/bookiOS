@@ -106,17 +106,25 @@ pub(crate) fn run(options: &Options) {
         let pixels = [RED, GREEN, BLUE, WHITE];
         pattern = texture(&mut *g, 2, pixels.as_ptr().cast());
     }
-    let outside;
+    let (outside, guest_screen, guest_pattern);
     unsafe {
         let mut g = primary.make_current(&mut w);
+        let mut fb = 0;
+        g.GetIntegerv(gl::FRAMEBUFFER_BINDING_OES, &mut fb);
+        guest_screen = fb as u32;
+        let pixels = [RED, GREEN, BLUE, WHITE];
+        guest_pattern = texture(&mut *g, 2, pixels.as_ptr().cast());
         outside = target(&mut *g);
         g.ClearColor(0., 1., 0., 1.);
         g.Clear(gl::COLOR_BUFFER_BIT);
         assert_eq!(g.GetError(), gl::NO_ERROR);
     }
     w.set_share_with_current_context(true);
-    let mut loader = create_gles1_ctx_no_parent_stack(&mut w, options);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        create_gles1_ctx_no_parent_stack(&mut w, options)
+    }));
     w.set_share_with_current_context(false);
+    let mut loader = result.unwrap_or_else(|e| std::panic::resume_unwind(e));
     let second;
     unsafe {
         let mut g = loader.make_current(&mut w);
@@ -171,6 +179,26 @@ pub(crate) fn run(options: &Options) {
             assert_eq!(actual, expected);
             echo!("display-probe pass rotation={orientation:?} corners={actual:?}");
         }
+    }
+    // Read the real back buffer before each swap. Contents after a swap
+    // need not survive. These checks do not claim to see the panel itself.
+    let screen = w.internal_ctx_default_framebuffer();
+    for n in 0..2 {
+        unsafe {
+            let mut g = primary.make_current(&mut w);
+            draw(&mut *g, guest_screen, guest_pattern, Portrait);
+            assert_eq!(corners(&mut *g, guest_screen), [RED, GREEN, BLUE, WHITE]);
+        }
+        w.swap_window();
+        w.note_display("probe-guest", Some(true));
+        unsafe {
+            let mut g = w.make_internal_gl_ctx_current();
+            draw(&mut *g, screen, pattern, Portrait);
+            assert_eq!(corners(&mut *g, screen), [RED, GREEN, BLUE, WHITE]);
+        }
+        w.swap_window();
+        w.note_display("probe-internal", Some(false));
+        echo!("display-probe swap-pair={n} pass");
     }
     // Return to the compositor before releasing either synthetic guest.
     drop(loader);

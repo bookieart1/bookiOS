@@ -458,6 +458,9 @@ pub struct Window {
     scale_hack: NonZeroU32,
     internal_gl_ins: Option<Box<dyn GLESContext>>,
     internal_drawable: Option<u32>,
+    display_budget: u8,
+    display_geometry: Option<((u32, u32), (u32, u32))>,
+    display_route: Option<bool>,
     splash_image: Option<Image>,
     device_family: DeviceFamily,
     /// The emulated screen's size in portrait, if it's not the device family's
@@ -519,6 +522,30 @@ const HOME_BUTTON_MIN_RADIUS: f32 = 12.0;
 const HOME_BUTTON_BAR_RATIO: f32 = 0.35;
 
 impl Window {
+    /// Read window state only. Never switch contexts or sample the guest GL error.
+    pub(crate) fn note_display(&mut self, stage: &str, direct: Option<bool>) {
+        if self.display_budget == 0 {
+            return;
+        }
+        let dims = (self.window.size(), self.window.drawable_size());
+        let changed = self.display_geometry != Some(dims);
+        if !changed && (stage == "poll" || (direct.is_some() && direct == self.display_route)) {
+            return;
+        }
+        self.display_geometry = Some(dims);
+        if direct.is_some() {
+            self.display_route = direct;
+        }
+        self.display_budget -= 1;
+        #[cfg(target_os = "ios")]
+        let attached = self.get_sys_wm_info_ios().framebuffer;
+        #[cfg(not(target_os = "ios"))]
+        let attached = 0u32;
+        echo!("display-trace seq={} stage={} orientation={:?} points={:?} drawable={:?} direct={:?} internal={} attached={}",
+            48 - self.display_budget, stage, self.device_orientation, dims.0, dims.1,
+            self.display_route, self.internal_ctx_default_framebuffer(), attached);
+    }
+
     /// Returns [true] if touchHLE is running on a device where we should always
     /// display fullscreen, but SDL2 will let us control the orientation, i.e.
     /// Android devices.
@@ -652,6 +679,9 @@ impl Window {
             scale_hack,
             internal_gl_ins: None,
             internal_drawable: None,
+            display_budget: if options.display_trace { 48 } else { 0 },
+            display_geometry: None,
+            display_route: None,
             splash_image: launch_image,
             device_family,
             screen_size: None,
@@ -705,6 +735,7 @@ impl Window {
         };
         window.internal_drawable = drawable;
         window.internal_gl_ins = Some(gl_ins);
+        window.note_display("created", None);
 
         if window.splash_image.is_some() {
             window.display_splash();
@@ -728,6 +759,7 @@ impl Window {
             return;
         }
         self.last_polled = now;
+        self.note_display("poll", None);
 
         #[cfg(target_os = "ios")]
         unsafe {
@@ -2119,6 +2151,7 @@ impl Window {
         }
 
         self.device_orientation = new_orientation;
+        self.note_display("rotation-requested", None);
 
         if self.splash_image.is_some() {
             self.display_splash();

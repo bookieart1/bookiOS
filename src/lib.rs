@@ -455,8 +455,19 @@ fn run_app(
         if options.headless {
             return Err("The display self-test requires a window".into());
         }
-        window::display_probe::run(&options);
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            window::display_probe::run(&options)
+        })).is_err() {
+            echo!("display-probe failed");
+            #[cfg(not(target_os = "ios"))]
+            return Err("Display probe failed".into());
+        }
         return Ok(cfg!(target_os = "ios"));
+    }
+    if options.display_trace {
+        echo!("display-trace profile host={} initial={:?} scale={} limited_npot={} force_composition={}",
+            std::env::consts::OS, options.initial_orientation, options.scale_hack,
+            options.limited_npot, options.force_composition);
     }
     let environment_started = std::time::Instant::now();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
