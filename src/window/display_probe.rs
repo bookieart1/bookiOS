@@ -1,0 +1,136 @@
+//! Isolated display contract. No game is running and no guest graphics state is touched.
+//! The same sequence can run in a dedicated development build and a Windows test.
+use super::*;
+use crate::gles::{gles11_raw as gl, present::TextureCoordinates};
+use DeviceOrientation::*;
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const GREEN: [u8; 4] = [0, 255, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+const WHITE: [u8; 4] = [255; 4];
+
+unsafe fn texture(g: &mut dyn GLES, size: i32, data: *const u8) -> u32 {
+    let mut id = 0;
+    g.GenTextures(1, &mut id);
+    g.BindTexture(gl::TEXTURE_2D, id);
+    for key in [gl::TEXTURE_MIN_FILTER, gl::TEXTURE_MAG_FILTER] {
+        g.TexParameteri(gl::TEXTURE_2D, key, gl::NEAREST as _);
+    }
+    g.TexImage2D(gl::TEXTURE_2D, 0, gl::RGBA as _, size, size, 0, gl::RGBA, gl::UNSIGNED_BYTE, data.cast());
+    id
+}
+
+unsafe fn target(g: &mut dyn GLES) -> u32 {
+    let tex = texture(g, 16, std::ptr::null());
+    let mut fb = 0;
+    g.GenFramebuffersOES(1, &mut fb);
+    g.BindFramebufferOES(gl::FRAMEBUFFER_OES, fb);
+    g.FramebufferTexture2DOES(gl::FRAMEBUFFER_OES, gl::COLOR_ATTACHMENT0_OES, gl::TEXTURE_2D, tex, 0);
+    assert_ne!(fb, 0);
+    assert_eq!(g.CheckFramebufferStatusOES(gl::FRAMEBUFFER_OES), gl::FRAMEBUFFER_COMPLETE_OES);
+    g.ClearColor(0., 0., 0., 1.);
+    g.Clear(gl::COLOR_BUFFER_BIT);
+    assert_eq!(g.GetError(), gl::NO_ERROR);
+    fb
+}
+
+unsafe fn corners(g: &mut dyn GLES, fb: u32) -> [[u8; 4]; 4] {
+    g.BindFramebufferOES(gl::FRAMEBUFFER_OES, fb);
+    let mut pixels = [[0; 4]; 4];
+    for ((x,y),p) in [(2,2),(13,2),(2,13),(13,13)].into_iter().zip(&mut pixels) {
+        g.ReadPixels(x,y,1,1,gl::RGBA,gl::UNSIGNED_BYTE,p.as_mut_ptr().cast());
+    }
+    assert_eq!(g.GetError(), gl::NO_ERROR);
+    pixels
+}
+
+unsafe fn draw(g: &mut dyn GLES, fb: u32, src: u32, direction: DeviceOrientation) {
+    g.BindFramebufferOES(gl::FRAMEBUFFER_OES, fb);
+    g.BindTexture(gl::TEXTURE_2D, src);
+    g.Enable(gl::TEXTURE_2D);
+    present_frame(g, (0,0,16,16), Matrix::<2>::identity(), None, None,
+                  Some(&TextureCoordinates::normalized(2,2,2,2,direction)));
+    g.DisableClientState(gl::VERTEX_ARRAY);
+    g.DisableClientState(gl::TEXTURE_COORD_ARRAY);
+}
+
+// The extra targets and textures die with this test-only window and its contexts.
+pub(crate) fn run(options: &Options) {
+    let mut w = Window::new("iDared display self-test", None, None, options);
+    echo!("display-probe start version=1");
+    let mut primary = create_gles1_ctx_no_parent_stack(&mut w, options);
+    let (owned, wrong, empty, pattern);
+    unsafe {
+        let mut g = w.make_internal_gl_ctx_current();
+        owned = target(&mut *g);
+        wrong = target(&mut *g);
+        let mut id = 0;
+        g.GenFramebuffersOES(1,&mut id);
+        empty = id;
+        let pixels = [RED,GREEN,BLUE,WHITE];
+        pattern = texture(&mut *g, 2, pixels.as_ptr().cast());
+    }
+    let outside;
+    unsafe {
+        let mut g = primary.make_current(&mut w);
+        outside = target(&mut *g);
+        g.ClearColor(0.,1.,0.,1.);
+        g.Clear(gl::COLOR_BUFFER_BIT);
+        assert_eq!(g.GetError(), gl::NO_ERROR);
+    }
+    w.set_share_with_current_context(true);
+    let mut loader = create_gles1_ctx_no_parent_stack(&mut w, options);
+    w.set_share_with_current_context(false);
+    let second;
+    unsafe {
+        let mut g = loader.make_current(&mut w);
+        second = target(&mut *g);
+        g.ClearColor(0.,0.,1.,1.);
+        g.Clear(gl::COLOR_BUFFER_BIT);
+        assert_eq!(g.GetError(), gl::NO_ERROR);
+    }
+    unsafe {
+        let mut g = w.make_internal_gl_ctx_current();
+        // Negative control 1. The driver only reports the error on a later check.
+        g.BindFramebufferOES(gl::FRAMEBUFFER_OES, empty);
+        assert_ne!(g.CheckFramebufferStatusOES(gl::FRAMEBUFFER_OES), gl::FRAMEBUFFER_COMPLETE_OES);
+        assert_eq!(g.GetError(),gl::NO_ERROR);
+        g.Clear(gl::COLOR_BUFFER_BIT);
+        g.BindFramebufferOES(gl::FRAMEBUFFER_OES, owned);
+        assert_eq!(g.CheckFramebufferStatusOES(gl::FRAMEBUFFER_OES), gl::FRAMEBUFFER_COMPLETE_OES);
+        assert_eq!(g.GetError(),0x506);
+        assert_eq!(g.GetError(),gl::NO_ERROR);
+        // Negative control 2. A stale window target can also be complete but wrong.
+        draw(&mut *g, wrong, pattern, Portrait);
+        assert_eq!(corners(&mut *g, wrong), [RED,GREEN,BLUE,WHITE]);
+        assert_eq!(corners(&mut *g, owned), [[0,0,0,255];4]);
+        echo!("display-probe negatives late=0x506 current=complete silent_wrong_target=detected");
+    }
+    for (orientation,expected) in [
+        (Portrait,[RED,GREEN,BLUE,WHITE]),
+        (LandscapeLeft,[BLUE,RED,WHITE,GREEN]),
+        (LandscapeRight,[GREEN,WHITE,RED,BLUE]),
+        (PortraitUpsideDown,[WHITE,BLUE,GREEN,RED]),
+        (Portrait,[RED,GREEN,BLUE,WHITE]),
+    ] {
+        unsafe {
+            assert_eq!(corners(&mut *primary.make_current(&mut w), outside), [GREEN;4]);
+            assert_eq!(corners(&mut *loader.make_current(&mut w), second), [BLUE;4]);
+            let mut g = w.make_internal_gl_ctx_current();
+            let fb = choose_screen_target(Some(owned), wrong);
+            draw(&mut *g, fb, pattern, orientation);
+            let actual = corners(&mut *g, owned);
+            assert_eq!(actual,expected);
+            echo!("display-probe pass rotation={orientation:?} corners={actual:?}");
+        }
+    }
+    drop(loader);
+    drop(primary);
+    echo!("display-probe complete contexts=3 passes=5 negatives=2");
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn phase18_multi_context_pixels_and_stale_target_controls() {
+    run(&Options::default());
+}

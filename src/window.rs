@@ -236,6 +236,77 @@ pub enum FingerId {
 }
 pub type Coords = (f32, f32);
 
+#[cfg(test)]
+mod display_probe;
+
+// Current UIKit behavior under a window whose visible view has not caught up.
+fn choose_screen_target(_owned: Option<u32>, attached: u32) -> u32 {
+    attached
+}
+
+fn cycle_fullscreen(rotatable: bool, _has_native_rotation: bool) -> bool {
+    rotatable
+}
+
+#[cfg(test)]
+#[test]
+fn phase18_keep_native_fullscreen_during_asynchronous_rotation() {
+    // Simulate the pinned SDL UIKit aspect check one event before layout.
+    let mut conflicts = 0;
+    for (physical, requested) in [(false, true), (true, false)] {
+        if cycle_fullscreen(true, true) && physical != requested {
+            conflicts += 1;
+        }
+    }
+    assert_eq!(conflicts, 0);
+    assert!(cycle_fullscreen(true, false));
+    assert!(!cycle_fullscreen(false, false));
+}
+
+fn transform_input_coords(
+    window: &Window,
+    (in_x, in_y): (f32, f32),
+    independent_of_viewport: bool,
+) -> (f32, f32) {
+    let (vx, vy, vw, vh) = if independent_of_viewport {
+        let (width, height) = size_for_orientation(
+            window.portrait_size(),
+            window.device_orientation,
+            NonZeroU32::new(1).unwrap(),
+        );
+        (0, 0, width, height)
+    } else {
+        window.viewport()
+    };
+    let (in_x, in_y) = if independent_of_viewport {
+        (in_x, in_y)
+    } else {
+        clamp_to_viewport((in_x, in_y), (vx, vy, vw, vh))
+    };
+    // normalize to unit square centred on origin
+    let x = (in_x - vx as f32) / vw as f32 - 0.5;
+    let y = (in_y - vy as f32) / vh as f32 - 0.5;
+    // rotate
+    let matrix = window.rotation_matrix().inverse().unwrap();
+    let [x, y] = matrix.transform([x, y]);
+    // back to pixels
+    let (out_w, out_h) = window.size_unrotated_unscaled();
+    let out_x = (x + 0.5) * out_w as f32;
+    let out_y = (y + 0.5) * out_h as f32;
+    // Round to match touch precision of official devices.
+    let (out_x, out_y) = (out_x.round(), out_y.round());
+    if independent_of_viewport {
+        (out_x, out_y)
+    } else {
+        // The original touchscreen's valid co-ordinates stop just
+        // inside its width and height; never expose the mathematical
+        // far edge produced by clamping a black-bar touch.
+        (
+            out_x.clamp(0.0, out_w.saturating_sub(1) as f32),
+            out_y.clamp(0.0, out_h.saturating_sub(1) as f32),
+        )
+    }
+}
 /// Clamp a host input point to the emulated screen's visible rectangle.
 ///
 /// Fullscreen phone builds can have black bars around an older app's aspect
@@ -652,50 +723,6 @@ impl Window {
             }
         }
 
-        fn transform_input_coords(
-            window: &Window,
-            (in_x, in_y): (f32, f32),
-            independent_of_viewport: bool,
-        ) -> (f32, f32) {
-            let (vx, vy, vw, vh) = if independent_of_viewport {
-                let (width, height) = size_for_orientation(
-                    window.portrait_size(),
-                    window.device_orientation,
-                    NonZeroU32::new(1).unwrap(),
-                );
-                (0, 0, width, height)
-            } else {
-                window.viewport()
-            };
-            let (in_x, in_y) = if independent_of_viewport {
-                (in_x, in_y)
-            } else {
-                clamp_to_viewport((in_x, in_y), (vx, vy, vw, vh))
-            };
-            // normalize to unit square centred on origin
-            let x = (in_x - vx as f32) / vw as f32 - 0.5;
-            let y = (in_y - vy as f32) / vh as f32 - 0.5;
-            // rotate
-            let matrix = window.rotation_matrix().inverse().unwrap();
-            let [x, y] = matrix.transform([x, y]);
-            // back to pixels
-            let (out_w, out_h) = window.size_unrotated_unscaled();
-            let out_x = (x + 0.5) * out_w as f32;
-            let out_y = (y + 0.5) * out_h as f32;
-            // Round to match touch precision of official devices.
-            let (out_x, out_y) = (out_x.round(), out_y.round());
-            if independent_of_viewport {
-                (out_x, out_y)
-            } else {
-                // The original touchscreen's valid co-ordinates stop just
-                // inside its width and height; never expose the mathematical
-                // far edge produced by clamping a black-bar touch.
-                (
-                    out_x.clamp(0.0, out_w.saturating_sub(1) as f32),
-                    out_y.clamp(0.0, out_h.saturating_sub(1) as f32),
-                )
-            }
-        }
         fn transform_virt_accel_coords(window: &Window, (in_x, in_y): (i32, i32)) -> (f32, f32) {
             let (_, _, vw, vh) = window.viewport();
             let out_x = ((in_x as f32 / vw as f32) * 2.0 - 1.0).clamp(-1.0, 1.0);
@@ -2006,7 +2033,7 @@ impl Window {
     /// SDL's `swapBuffers` (which presents the current context's view
     /// renderbuffer) to show it. SDL reports the framebuffer of whichever view
     /// is currently attached to the window, and making the internal context
-    /// current is what attaches its view — so this makes the internal context
+    /// current is what attaches its view â€” so this makes the internal context
     /// current first, then reads the value. On desktop GL there is no such
     /// per-view framebuffer and 0 is the genuine default framebuffer.
     pub fn internal_ctx_default_framebuffer(&mut self) -> u32 {
@@ -2015,7 +2042,7 @@ impl Window {
             // Attach the internal context's view (drops immediately; the SDL
             // context stays current afterwards).
             let _ = self.make_internal_gl_ctx_current();
-            self.get_sys_wm_info_ios().framebuffer
+            choose_screen_target(None, self.get_sys_wm_info_ios().framebuffer)
         }
         #[cfg(not(target_os = "ios"))]
         0
@@ -2071,6 +2098,8 @@ impl Window {
 
         if Self::rotatable_fullscreen() {
             set_sdl2_orientation(new_orientation);
+        }
+        if cycle_fullscreen(Self::rotatable_fullscreen(), cfg!(target_os = "ios")) {
             // Hack: from reading SDL2's source code, it seems that SDL2 will
             // only re-do the orientation when changing whether a window is
             // "resizeable" (can be rotated). You can't set the resizeable state
