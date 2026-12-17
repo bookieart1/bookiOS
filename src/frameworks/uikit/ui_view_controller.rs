@@ -96,6 +96,17 @@ pub const CLASSES: ClassExports = objc_classes! {
     let key_ns_string = get_static_str(env, "UIView");
     let view: id = msg![env; coder decodeObjectForKey:key_ns_string];
 
+    // A detached controller archive can name a view resource unrelated to
+    // the class name. Preserve it for lazy loading through get_nib_name.
+    let name_key = get_static_str(env, "UINibName");
+    let name: id = msg![env; coder decodeObjectForKey:name_key];
+    if name != nil {
+        let name = retain(env, name);
+        let host = env.objc.borrow_mut::<UIViewControllerHostObject>(this);
+        let old = std::mem::replace(&mut host.nib_name, name);
+        release(env, old);
+    }
+
     if view == nil {
         let this_class: Class = msg![env; this class];
         let coder_class: Class = msg![env; coder class];
@@ -389,7 +400,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 // UIResponder implementation
 // From the Apple UIView docs regarding [UIResponder nextResponder]:
 // "UIViewController similarly implements the method
-// and returns its viewÃ¢â‚¬â„¢s superview."
+// and returns its viewÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢s superview."
 // https://developer.apple.com/documentation/uikit/uiresponder/next?language=objc
 - (id)nextResponder {
     let view = msg![env; this view];
