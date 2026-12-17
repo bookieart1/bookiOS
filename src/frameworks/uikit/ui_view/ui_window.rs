@@ -496,6 +496,9 @@ pub const CLASSES: ClassExports = objc_classes! {
             *slot = msg![env; vc shouldAutorotateToInterfaceOrientation:orientation];
             if !mounted(env) { return; }
         }
+        if env.options.display_trace {
+            echo!("display-trace controller={vc:?} view={view:?} device={device:?} portrait,upside,right,left={supports:?}");
+        }
         let current_orientation = controller_orientation(
             device, env.options.align_controller_orientation, supports,
         );

@@ -24,6 +24,9 @@ pub(crate) mod tests {
     pub(crate) const PROBES: ClassExports = objc_classes! {
     (env, this, _cmd);
     @implementation PhaseSevenNavigationProbe: UIViewController
+    - (bool)shouldAutorotateToInterfaceOrientation:(i32)ori {
+        matches!(ori, 3 | 4)
+    }
     - (())viewWillAppear:(bool)_animated {
         APPEARANCE.with(|v| v.borrow_mut().push((this, false)));
     }
@@ -32,6 +35,26 @@ pub(crate) mod tests {
     }
     @end
     };
+
+    #[test]
+    fn phase23_navigation_queries_visible_orientation() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let nav: id = msg_class![env; UINavigationController alloc];
+        for top in [nil, msg_class![env; PhaseSevenNavigationProbe new],
+                    msg_class![env; UIViewController new]] {
+            if top != nil {
+                env.objc.borrow_mut::<UINavigationControllerHostObject>(nav).navigation_stack.push(top);
+            }
+            let landscape = env.objc.borrow::<UINavigationControllerHostObject>(nav).navigation_stack.len() == 1;
+            for ori in 1..=4i32 {
+                let allowed: bool = msg![env; nav shouldAutorotateToInterfaceOrientation:ori];
+                assert_eq!(allowed, if landscape { ori >= 3 } else { ori == 1 });
+            }
+        }
+        release(env, nav);
+        release(env, pool);
+    }
 
     #[test]
     fn phase7_pop_redisplays_only_final_controller() {
@@ -284,6 +307,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     if responds {
         () = msg![env; delegate navigationController:this didShowViewController:view_controller animated:false];
     }
+}
+
+// Pre-iOS 6 rotation policy belongs to the visible content. The superclass
+// default is portrait only and would mask a landscape-only child.
+- (bool)shouldAutorotateToInterfaceOrientation:(i32)orientation {
+    let top: id = msg![env; this topViewController];
+    if top == nil {
+        return msg_super![env; this shouldAutorotateToInterfaceOrientation:orientation];
+    }
+    assert_ne!(top, this);
+    retain(env, top);
+    let allowed: bool = msg![env; top shouldAutorotateToInterfaceOrientation:orientation];
+    release(env, top);
+    allowed
 }
 
 - (id)topViewController {
