@@ -240,6 +240,23 @@ pub const CLASSES: ClassExports = objc_classes! {
     retain(env, this)
 }
 
+- (NSUInteger)indexOfObjectIdenticalTo:(id)object {
+    let count: NSUInteger = msg![env; this count];
+    for index in 0..count {
+        let item: id = msg![env; this objectAtIndex:index];
+        if item == object { return index; }
+    }
+    NSNotFound as NSUInteger
+}
+- (NSUInteger)indexOfObjectIdenticalTo:(id)object inRange:(NSRange)range {
+    let count: NSUInteger = msg![env; this count];
+    for index in checked_slice(count, range) {
+        let item: id = msg![env; this objectAtIndex:index];
+        if item == object { return index; }
+    }
+    NSNotFound as NSUInteger
+}
+
 - (NSUInteger)indexOfObject:(id)object {
     let count: NSUInteger = msg![env; this count];
     for i in 0..count {
@@ -1938,6 +1955,30 @@ mod tests {
         assert_eq!(env.objc.get_refcount(object).get(), 1);
         release(env, array);
         release(env, object);
+    }
+
+    #[test]
+    fn phase23_identical_index_uses_address_and_original_range() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let a: id = msg_class![env; NSNumber numberWithInt:1000i32];
+        let b: id = msg_class![env; NSNumber numberWithInt:1000i32];
+        assert_ne!(a, b);
+        let equal: bool = msg![env; a isEqual:b];
+        assert!(equal);
+        let owned = vec![retain(env,a),retain(env,b),retain(env,a)];
+        let array = from_vec(env, owned);
+        let index: NSUInteger = msg![env; array indexOfObjectIdenticalTo:b];
+        assert_eq!(index, 1);
+        for (location, length, expected) in [(0,3,0),(1,2,2),(1,1,NSNotFound as NSUInteger),(3,0,NSNotFound as NSUInteger)] {
+            let range = NSRange { location, length };
+            let found: NSUInteger = msg![env; array indexOfObjectIdenticalTo:a inRange:range];
+            assert_eq!(found, expected);
+        }
+        release(env,array);
+        release(env,pool);
     }
 
     #[test]
