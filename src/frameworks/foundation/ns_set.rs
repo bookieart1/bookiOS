@@ -545,6 +545,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     old_host_obj.dict.release(env);
 }
 
+- (())minusSet:(id)other {
+    // Snapshot before mutation. The argument may alias the receiver.
+    let snapshot: id = msg![env; other allObjects];
+    let n: NSUInteger = msg![env; snapshot count];
+    for index in 0..n {
+        let member: id = msg![env; snapshot objectAtIndex:index];
+        () = msg![env; this removeObject:member];
+    }
+}
+
 - (())unionSet:(id)other { // NSSet *
     let enumerator: id = msg![env; other objectEnumerator];
     loop {
