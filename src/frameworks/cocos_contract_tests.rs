@@ -453,3 +453,71 @@ fn phase23_archive_sets() {
         release(env, source);
     });
 }
+
+#[test]
+fn phase24_subtraction_uses_equality_and_survives_alias() {
+    with_guest_test(|env| {
+        let a: id = msg_class![env; NSNumber numberWithInt:1000i32];
+        let b: id = msg_class![env; NSNumber numberWithInt:1000i32];
+        assert_ne!(a, b);
+        let other: id = msg_class![env; NSSet setWithObject:b];
+        let set: id = msg_class![env; NSMutableSet new];
+        let survivor: id = msg_class![env; NSObject new];
+        () = msg![env; set addObject:a];
+        () = msg![env; set addObject:survivor];
+        () = msg![env; set minusSet:other];
+        () = msg![env; set minusSet:other];
+        let only: id = msg![env; set anyObject];
+        assert_eq!(only, survivor);
+        let count: u32 = msg![env; other count];
+        assert_eq!(count, 1);
+        () = msg![env; set minusSet:set];
+        let count: u32 = msg![env; set count];
+        assert_eq!(count, 0);
+        release(env, set);
+        release(env, survivor);
+    });
+}
+
+#[test]
+fn phase24_zoom_limits_and_default() {
+    with_guest_test(|env| {
+        let view: id = msg_class![env; UIScrollView new];
+        let scale: f32 = msg![env; view zoomScale];
+        assert_eq!(scale, 1.0);
+        () = msg![env; view setMinimumZoomScale:0.5f32];
+        () = msg![env; view setMaximumZoomScale:2.0f32];
+        let low: f32 = msg![env; view minimumZoomScale];
+        let high: f32 = msg![env; view maximumZoomScale];
+        assert_eq!((low, high), (0.5, 2.0));
+        release(env, view);
+    });
+}
+
+#[test]
+fn phase24_shadow_alpha_and_state() {
+    with_guest_test(|env| {
+        use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
+        let data = env.mem.alloc(32);
+        env.mem.bytes_at_mut(data.cast(), 32).fill(0);
+        let create = api(env, "_CGBitmapContextCreate");
+        let ctx: id = create.call_from_host(env, (data, 7u32, 4u32, 8u32, 8u32, nil, 7u32));
+        let offset = CGSize { width: 2.0, height: 1.0 };
+        let rect = CGRect { origin: CGPoint { x: 1.0, y: 1.0 }, size: CGSize { width: 1.0, height: 1.0 } };
+        let _: () = api(env, "_CGContextSetRGBFillColor").call_from_host(env, (ctx, 1.0f32, 0.0f32, 0.0f32, 1.0f32));
+        let _: () = api(env, "_CGContextSaveGState").call_from_host(env, (ctx,));
+        let _: () = api(env, "_CGContextSetShadow").call_from_host(env, (ctx, offset, 0.0f32));
+        let fill = api(env, "_CGContextFillRect");
+        let _: () = fill.call_from_host(env, (ctx, rect));
+        let pixels = env.mem.bytes_at(data.cast(), 32);
+        assert_eq!(pixels[17], 255);
+        assert_eq!(pixels[11], 85);
+        assert_eq!(pixels.iter().filter(|&&v| v != 0).count(), 2);
+        let _: () = api(env, "_CGContextRestoreGState").call_from_host(env, (ctx,));
+        env.mem.bytes_at_mut(data.cast(), 32).fill(0);
+        let _: () = fill.call_from_host(env, (ctx, rect));
+        assert_eq!(env.mem.bytes_at(data.cast(), 32)[11], 0);
+        let _: () = api(env, "_CGContextRelease").call_from_host(env, (ctx,));
+        env.mem.free(data);
+    });
+}
