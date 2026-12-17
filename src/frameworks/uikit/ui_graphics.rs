@@ -233,3 +233,56 @@ fn phase23_image_view_pair() {
     release(env, v);
     release(env, pool);
 }
+
+#[cfg(test)]
+#[test]
+fn phase23_pattern_background() {
+    use crate::frameworks::core_graphics::{
+        cg_context::{CGContextFillRect, CGContextSetRGBFillColor},
+        cg_image::borrow_image, CGPoint, CGRect,
+    };
+    use crate::objc::{msg, release};
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let rect = |width, height| CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize { width, height },
+    };
+    UIGraphicsBeginImageContext(env, rect(2.0, 1.0).size);
+    let ctx = UIGraphicsGetCurrentContext(env);
+    CGContextSetRGBFillColor(env, ctx, 1.0, 0.0, 0.0, 1.0);
+    CGContextFillRect(env, ctx, rect(1.0, 1.0));
+    let tile = UIGraphicsGetImageFromCurrentImageContext(env);
+    UIGraphicsEndImageContext(env);
+    let color: id = msg_class![env; UIColor colorWithPatternImage:tile];
+    let frame = rect(5.0, 2.0);
+    let view: id = msg_class![env; UIView alloc];
+    let view: id = msg![env; view initWithFrame:frame];
+    () = msg![env; view setBackgroundColor:color];
+    let stored: id = msg![env; view backgroundColor];
+    assert_eq!(stored, color);
+    let layer: id = msg![env; view layer];
+    release(env, pool);
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    UIGraphicsBeginImageContext(env, frame.size);
+    let ctx = UIGraphicsGetCurrentContext(env);
+    for show in [true, false] {
+        if !show {
+            () = msg![env; view setBackgroundColor:nil];
+        }
+        () = msg![env; view drawLayer:layer inContext:ctx];
+        let image = UIGraphicsGetImageFromCurrentImageContext(env);
+        let cg: id = msg![env; image CGImage];
+        let data = borrow_image(&env.objc, cg).pixels();
+        assert_eq!(data.len(), 40);
+        for (i, pixel) in data.chunks_exact(4).enumerate() {
+            let filled = show && (i % 5) % 2 == 0;
+            assert_eq!(pixel, if filled { &[255, 0, 0, 255] } else { &[0, 0, 0, 0] });
+        }
+    }
+    UIGraphicsEndImageContext(env);
+    release(env, view);
+    release(env, pool);
+}

@@ -381,7 +381,7 @@ pub const CLASSES: ClassExports = objc_classes! {
          forKey:(id)key { // NSString*
     // Clients may write a KVC proxy back to the key it represents.
     if object != nil {
-        let class: Class = msg![env; object class];
+        let class = crate::objc::ObjC::read_isa(object, &env.mem);
         if class == env.objc.get_known_class("_touchHLE_DefaultsArray", &mut env.mem) {
             let value = current_array(env, object);
             return msg![env; this setObject:value forKey:key];

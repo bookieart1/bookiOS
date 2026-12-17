@@ -48,7 +48,9 @@ fn get_standard_color(
 
 pub(super) fn pattern_image(env: &Environment, color: id) -> id {
     if color == nil { return nil; }
-    env.objc.borrow::<UIColorHostObject>(color).pattern
+    env.objc.get_host_object(color)
+        .and_then(|obj| obj.as_any().downcast_ref::<UIColorHostObject>())
+        .map(|obj| obj.pattern).unwrap_or(nil)
 }
 
 struct UIColorHostObject {
