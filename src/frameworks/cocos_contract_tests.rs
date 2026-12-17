@@ -521,3 +521,39 @@ fn phase24_shadow_alpha_and_state() {
         env.mem.free(data);
     });
 }
+
+#[test]
+fn phase24_shadow_color_lifetime_clip_and_disable() {
+    with_guest_test(|env| {
+        use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
+        let data = env.mem.alloc(32);
+        env.mem.bytes_at_mut(data.cast(), 32).fill(0);
+        let space: id = api(env, "_CGColorSpaceCreateDeviceRGB").call_from_host(env, ());
+        let create = api(env, "_CGBitmapContextCreate");
+        let ctx: id = create.call_from_host(env, (data, 6u32, 1u32, 8u32, 32u32, space, 1u32));
+        let _: () = api(env, "_CGColorSpaceRelease").call_from_host(env, (space,));
+        let red: id = api(env, "_CGColorCreateGenericRGB").call_from_host(env, (1.0f32, 0.0f32, 0.0f32, 1.0f32));
+        let offset = CGSize {width: 2.0, height: 0.0};
+        let shadow = api(env, "_CGContextSetShadowWithColor");
+        let _: () = shadow.call_from_host(env, (ctx, offset, 0.0f32, red));
+        let _: () = api(env, "_CGColorRelease").call_from_host(env, (red,));
+        let _: () = api(env, "_CGContextSetRGBFillColor").call_from_host(env, (ctx, 0.0f32, 1.0f32, 0.0f32, 0.5f32));
+        let rect = |x| CGRect { origin: CGPoint {x, y: 0.0}, size: CGSize {width: 1.0, height: 1.0} };
+        let _: () = api(env, "_CGContextSaveGState").call_from_host(env, (ctx,));
+        let _: () = api(env, "_CGContextClipToRect").call_from_host(env, (ctx, rect(2.0)));
+        let fill = api(env, "_CGContextFillRect");
+        let _: () = fill.call_from_host(env, (ctx, rect(0.0)));
+        let px = env.mem.bytes_at(data.cast(), 32);
+        assert_eq!(&px[..4], &[0; 4]);
+        assert!(px[8].abs_diff(127) <= 1);
+        assert_eq!(&px[9..12], &[0, 0, 127]);
+        let _: () = api(env, "_CGContextRestoreGState").call_from_host(env, (ctx,));
+        let _: () = shadow.call_from_host(env, (ctx, offset, 0.0f32, nil));
+        let _: () = fill.call_from_host(env, (ctx, rect(1.0)));
+        let px = env.mem.bytes_at(data.cast(), 32);
+        assert_eq!(px[7], 127);
+        assert_eq!(&px[12..32], &[0; 20]);
+        let _: () = api(env, "_CGContextRelease").call_from_host(env, (ctx,));
+        env.mem.free(data);
+    });
+}
