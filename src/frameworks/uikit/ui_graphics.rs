@@ -207,6 +207,8 @@ mod tests {
 fn phase23_image_view_pair() {
     use crate::objc::{msg, release};
     let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
     let pool: id = msg_class![env; NSAutoreleasePool new];
     let mut image = |width| {
         UIGraphicsBeginImageContext(env, CGSize { width, height: 3.0 });
