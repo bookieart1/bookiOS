@@ -82,8 +82,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithFrame:(CGRect)frame {
     let this: id = msg_super![env; this initWithFrame:frame];
 
-    () = msg![env; this setOpaque:true];
-    let bg_color: id = msg_class![env; UIColor whiteColor];
+    // Borderless fields let their parent or custom background show through.
+    // Explicit clearColor also avoids UILabel's fallback to white for nil.
+    () = msg![env; this setOpaque:false];
+    let bg_color: id = msg_class![env; UIColor clearColor];
     () = msg![env; this setBackgroundColor:bg_color];
 
     let text_label: id = msg_class![env; UILabel new];
@@ -351,9 +353,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 pub fn handle_text(env: &mut Environment, text_field: id, text: String) {
     log_dbg!("Calling handle_text for {:?} with '{}'", text_field, text);
+    // SDL delivers committed strings, which can contain multiple UTF-16
+    // units. Ask the delegate once about the complete replacement.
+    if text.is_empty() {
+        return;
+    }
     let txt = ns_string::from_rust_string(env, text);
-    let txt_len: NSUInteger = msg![env; txt length];
-    assert_eq!(txt_len, 1);
 
     let text_label = env
         .objc
@@ -413,9 +418,19 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
     if len == 0 {
         return;
     }
+    // Keep UTF-16 surrogate pairs together. This is scalar deletion,
+    // not full composed-character segmentation.
+    let mut start = len - 1;
+    let last: u16 = msg![env; curr_text characterAtIndex:start];
+    if start > 0 && (0xdc00..=0xdfff).contains(&last) {
+        let prev: u16 = msg![env; curr_text characterAtIndex:(start - 1)];
+        if (0xd800..=0xdbff).contains(&prev) {
+            start -= 1;
+        }
+    }
     let range = NSRange {
-        location: len - 1,
-        length: 1,
+        location: start,
+        length: len - start,
     };
     let empty = ns_string::get_static_str(env, "");
 
@@ -433,7 +448,7 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
         || msg![env; delegate textField:text_field shouldChangeCharactersInRange:range replacementString:empty];
     if should {
         // Autoreleased, so not released here.
-        let new_text: id = msg![env; curr_text substringToIndex:(len-1)];
+        let new_text: id = msg![env; curr_text substringToIndex:start];
         log_dbg!(
             "handle_backspace, new_text: {}",
             ns_string::to_rust_string(env, new_text)
@@ -447,6 +462,9 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
 
 pub fn handle_return(env: &mut Environment, text_field: id) {
     log_dbg!("Calling handle_return for {:?}", text_field);
+    // A delegate may dismiss the form and drop the last UI owner.
+    // Keep the original sender alive through the whole Return dispatch.
+    let text_field = crate::objc::retain(env, text_field);
     let delegate: id = env
         .objc
         .borrow::<UITextFieldHostObject>(text_field)
@@ -460,4 +478,32 @@ pub fn handle_return(env: &mut Environment, text_field: id) {
     if should && send_actions(env, text_field, nil, UIControlEventEditingDidEndOnExit) {
         let _: bool = msg![env; text_field resignFirstResponder];
     }
+    release(env, text_field);
+}
+
+#[cfg(test)]
+pub(crate) const RETURN_TEST: ClassExports = objc_classes! {
+    (env, this, _cmd);
+    @implementation PhaseSevenFieldDelegate: NSObject
+    - (bool)textFieldShouldReturn:(id)field {
+        () = msg![env; field setDelegate:nil];
+        release(env, field); // dismiss the form, dropping its sole ownership
+        true
+    }
+    @end
+};
+
+#[test]
+fn phase7_return_delegate_can_drop_the_field_owner() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let delegate: id = msg_class![env; PhaseSevenFieldDelegate new];
+    let field: id = msg_class![env; UITextField new];
+    () = msg![env; field setDelegate:delegate];
+    handle_return(env, field);
+    release(env, delegate);
+    release(env, pool);
+    assert!(env.objc.get_host_object(field).is_none());
 }

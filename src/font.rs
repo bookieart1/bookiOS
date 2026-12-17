@@ -73,6 +73,23 @@ impl RasterGlyph<'_> {
     }
 }
 
+#[test]
+fn phase11_provider_size_matches_em_and_application_font() {
+    let bytes = include_bytes!("../touchHLE_fonts/LiberationSans-Regular.ttf");
+    let font = Font::from_vec(bytes.to_vec());
+    let (app, _) = Font::from_app_file(bytes.to_vec()).unwrap();
+    for c in [b'M', b'i', b'1', b' '] {
+        let g = font.glyph_id_for_char(c.into());
+        for size in [12.0, 18.5, 32.0] {
+            let expected = f32::from(font.glyph_hor_advance(g.0).unwrap()) * size
+                / f32::from(font.units_per_em());
+            let measured = font.glyphs_horizontal_advance(size, [g]);
+            assert!((measured - expected).abs() < 0.001, "{measured} != {expected}");
+            assert_eq!(measured, app.glyphs_horizontal_advance(size, [g]));
+        }
+    }
+}
+
 impl Font {
     fn scale(&self, font_size: f32) -> Scale {
         Scale::uniform(font_size * self.scale_factor)
@@ -144,26 +161,24 @@ impl Font {
         let Some(font) = rusttype::Font::try_from_vec(bytes) else {
             panic!("Couldn't parse font bytes.");
         };
+        Self::from_embedded_face(font)
+    }
 
-        Font {
-            font,
-            scale_factor: 1.0, // No scale factor
-        }
+    // Core Graphics and UIKit both specify point sizes in em units.
+    // rusttype scales by the height from descent to ascent instead.
+    fn from_embedded_face(font: rusttype::Font<'static>) -> Font {
+        let mut result = Font { font, scale_factor: 1.0 };
+        let face = result.as_face_ref();
+        let height = f32::from(face.ascender()) - f32::from(face.descender());
+        result.scale_factor = height / f32::from(face.units_per_em());
+        result
     }
 
     /// Load a font the app bundles, with the names it can be looked up by
     /// (PostScript, full and family names).
     pub fn from_app_file(bytes: Vec<u8>) -> Option<(Font, Vec<String>)> {
-        let font = rusttype::Font::try_from_vec(bytes)?;
-        let mut font = Font {
-            font,
-            scale_factor: 1.0,
-        };
+        let font = Self::from_embedded_face(rusttype::Font::try_from_vec(bytes)?);
         let face = font.as_face_ref();
-        // rusttype's scale is the height from descent to ascent, but a
-        // font size is the em size.
-        let height = f32::from(face.ascender()) - f32::from(face.descender());
-        let scale_factor = height / f32::from(face.units_per_em());
         let mut names = Vec::new();
         for name in face.names() {
             use owned_ttf_parser::name_id::{FAMILY, FULL_NAME, POST_SCRIPT_NAME};
@@ -176,7 +191,6 @@ impl Font {
                 }
             }
         }
-        font.scale_factor = scale_factor;
         Some((font, names))
     }
 

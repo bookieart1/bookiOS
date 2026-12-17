@@ -14,7 +14,7 @@ use crate::frameworks::foundation::{ns_array, ns_string, NSInteger, NSUInteger};
 use crate::mem::MutPtr;
 use crate::objc::{
     autorelease, id, msg, msg_class, nil, objc_classes, release, retain, todo_objc_setter,
-    ClassExports, HostObject, NSZonePtr,
+    msg_send, ClassExports, HostObject, NSZonePtr, SEL,
 };
 use crate::window::DeviceOrientation;
 use crate::Environment;
@@ -83,6 +83,45 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)retain { this }
 - (id)autorelease { this }
 - (())release {}
+
+- (bool)sendAction:(SEL)action
+                to:(id)target
+              from:(id)sender
+          forEvent:(id)event {
+    if action.is_null() {
+        return false;
+    }
+    let mut receiver = target;
+    if receiver == nil {
+        receiver = env.framework_state.uikit.ui_responder.first_responder;
+        if receiver == nil {
+            receiver = msg![env; this keyWindow];
+        }
+        if receiver == nil {
+            receiver = this;
+        }
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if receiver == nil || !seen.insert(receiver) {
+                return false;
+            }
+            if msg![env; receiver respondsToSelector:action] {
+                break;
+            }
+            receiver = msg![env; receiver nextResponder];
+        }
+    } else if !msg![env; receiver respondsToSelector:action] {
+        return false;
+    }
+    // As with UIControl, use the selector's actual arity for host dispatch.
+    match action.as_str(&env.mem).bytes().filter(|&b| b == b':').count() {
+        0 => { () = msg_send(env, (receiver, action)); }
+        1 => { () = msg_send(env, (receiver, action, sender)); }
+        2 => { () = msg_send(env, (receiver, action, sender, event)); }
+        _ => return false,
+    }
+    true
+}
 
 - (id)delegate {
     env.objc.borrow::<UIApplicationHostObject>(this).delegate
@@ -313,6 +352,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 //  already been called to handle the event."
 - (id)nextResponder {
     let delegate = msg![env; this delegate];
+    if delegate == nil { return nil; }
     let app_delegate_class = msg![env; delegate class];
     let ui_responder_class = env.objc.get_known_class("UIResponder", &mut env.mem);
     if env.objc.class_is_subclass_of(app_delegate_class, ui_responder_class) {

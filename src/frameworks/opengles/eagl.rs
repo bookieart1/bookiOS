@@ -707,6 +707,7 @@ unsafe fn read_renderbuffer(gles: &mut dyn GLES, mut pixel_buffer: Vec<u8>) -> (
 
     // Force completion of any pending draws before reading
     gles.Finish();
+    let old_pack_alignment = get_int(gles, gles11::PACK_ALIGNMENT);
     gles.PixelStorei(gles11::PACK_ALIGNMENT, 1);
 
     // Read the pixels
@@ -727,6 +728,7 @@ unsafe fn read_renderbuffer(gles: &mut dyn GLES, mut pixel_buffer: Vec<u8>) -> (
         gles11::UNSIGNED_BYTE,
         pixel_buffer.as_mut_ptr() as *mut _,
     );
+    gles.PixelStorei(gles11::PACK_ALIGNMENT, old_pack_alignment);
     log_dbg!(
         "glReadPixels(0, 0, {}, {}, …) took {:?}",
         width,
@@ -854,7 +856,15 @@ unsafe fn present_renderbuffer(env: &mut Environment, _context: id) {
             texcoord_stride: get_int(gles, gles11::TEXTURE_COORD_ARRAY_STRIDE) as _,
             texcoord_pointer: get_ptr(gles, gles11::TEXTURE_COORD_ARRAY_POINTER),
         });
+        // Isolate the presenter quad from higher guest texture stages.
+        if index != 0 {
+            gles.Disable(gles11::TEXTURE_2D);
+            gles.DisableClientState(gles11::TEXTURE_COORD_ARRAY);
+        }
     }
+    let mut mask = [gles11::FALSE; 4];
+    gles.GetBooleanv(gles11::COLOR_WRITEMASK, mask.as_mut_ptr());
+    gles.ColorMask(gles11::TRUE, gles11::TRUE, gles11::TRUE, gles11::TRUE);
     gles.ActiveTexture(gles11::TEXTURE0);
     gles.ClientActiveTexture(gles11::TEXTURE0);
 
@@ -1021,6 +1031,9 @@ unsafe fn present_renderbuffer(env: &mut Environment, _context: id) {
         )),
     );
 
+    #[cfg(all(test,windows))]
+    phase1_gl::sample(gles, viewport);
+    gles.ColorMask(mask[0], mask[1], mask[2], mask[3]);
     // Clean up the texture
     gles.DeleteTextures(1, &texture);
 
@@ -1172,3 +1185,57 @@ mod tests {
         assert_eq!(env.mem.read(minor), 0);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn phase4_readback_restores_guest_packing_and_framebuffer() {
+    use crate::gles::gles11_raw::*;
+    let mut env = Environment::new_fake_for_test_with_thread();
+    env.window = Some(Box::new(crate::window::Window::new(
+        "Phase 4 - readback contract",
+        None,
+        None,
+        &env.options,
+    )));
+    let mut gl = env.window.as_mut().unwrap().make_internal_gl_ctx_current();
+    let g = &mut *gl;
+    unsafe {
+        let (mut rb, mut fb) = (0, 0);
+        g.GenRenderbuffersOES(1, &mut rb);
+        g.BindRenderbufferOES(RENDERBUFFER_OES, rb);
+        g.RenderbufferStorageOES(RENDERBUFFER_OES, RGBA8_OES, 5, 3);
+        g.GenFramebuffersOES(1, &mut fb);
+        g.BindFramebufferOES(FRAMEBUFFER_OES, fb);
+        g.FramebufferRenderbufferOES(
+            FRAMEBUFFER_OES,
+            COLOR_ATTACHMENT0_OES,
+            RENDERBUFFER_OES,
+            rb,
+        );
+        assert_eq!(
+            g.CheckFramebufferStatusOES(FRAMEBUFFER_OES),
+            FRAMEBUFFER_COMPLETE_OES
+        );
+        g.ClearColor(1.0, 0.0, 1.0, 1.0);
+        g.Clear(COLOR_BUFFER_BIT);
+        assert_eq!(g.GetError(), NO_ERROR);
+        let mut pixels = Vec::new();
+        for alignment in [8, 4, 2, 1] {
+            g.PixelStorei(PACK_ALIGNMENT, alignment);
+            let (data, w, h) = read_renderbuffer(g, pixels);
+            assert_eq!((w, h, data.len()), (5, 3, 60));
+            assert!(data.chunks_exact(4).all(|px| px == [255, 0, 255, 255]));
+            assert_eq!(get_int(g, FRAMEBUFFER_BINDING_OES), fb as i32);
+            assert_eq!(get_int(g, RENDERBUFFER_BINDING_OES), rb as i32);
+            assert_eq!(get_int(g, PACK_ALIGNMENT), alignment);
+            assert_eq!(g.GetError(), NO_ERROR);
+            pixels = data;
+        }
+        g.DeleteFramebuffersOES(1, &fb);
+        g.DeleteRenderbuffersOES(1, &rb);
+    }
+}
+
+#[cfg(all(test,windows))]
+#[path="phase1_gl.rs"]
+mod phase1_gl;

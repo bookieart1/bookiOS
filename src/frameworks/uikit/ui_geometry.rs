@@ -42,18 +42,27 @@ impl GuestArg for UIEdgeInsets {
 // Apple's documentation says all of these return zeroes if the input is not
 // well-formed.
 pub fn CGPointFromString(env: &mut Environment, string: id) -> CGPoint {
+    if string.is_null() {
+        return CGPoint::default();
+    }
     // TODO: avoid copy
     ns_string::to_rust_string(env, string)
         .parse()
         .unwrap_or_default()
 }
 pub fn CGSizeFromString(env: &mut Environment, string: id) -> CGSize {
+    if string.is_null() {
+        return CGSize::default();
+    }
     // TODO: avoid copy
     ns_string::to_rust_string(env, string)
         .parse()
         .unwrap_or_default()
 }
 pub fn CGRectFromString(env: &mut Environment, string: id) -> CGRect {
+    if string.is_null() {
+        return CGRect::default();
+    }
     // TODO: avoid copy
     ns_string::to_rust_string(env, string)
         .parse()

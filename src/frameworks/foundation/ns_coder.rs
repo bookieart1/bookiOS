@@ -12,6 +12,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 (env, this, _cmd);
 
 @implementation NSCoder: NSObject
+
+- (bool)allowsKeyedCoding {
+    false
+}
 // This is an abstract class
 @end
 

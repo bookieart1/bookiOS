@@ -43,6 +43,82 @@ fn with_guest_test(test: impl FnOnce(&mut Environment) + 'static) {
 }
 
 #[test]
+fn phase12_offline_player_completes_copied_request_once() {
+    use crate::frameworks::foundation::NSInteger;
+    use crate::libc::dispatch::BlockLiteral;
+    with_guest_test(|env| {
+        let player: id = msg_class![env; GKLocalPlayer localPlayer];
+        let again: id = msg_class![env; GKLocalPlayer localPlayer];
+        assert_ne!(player, nil);
+        assert_eq!(player, again);
+        let signed_in: bool = msg![env; player isAuthenticated];
+        assert!(!signed_in);
+        let out = env.mem.alloc_and_write(nil);
+        let code = env.mem.alloc(12).cast::<u32>();
+        // Read the captured destination from the copied block, store NSError.
+        for (i,word) in [0xe5902014u32,0xe5821000,0xe12fff1e].into_iter().enumerate() {
+            env.mem.write(code+i as u32,word);
+        }
+        let desc = env.mem.alloc(8).cast::<u32>();
+        env.mem.write(desc+1,24u32);
+        let block = env.mem.alloc(24).cast::<u32>();
+        for (i,v) in [0,0,0,code.to_bits(),desc.to_bits(),out.to_bits()].into_iter().enumerate() {
+            env.mem.write(block+i as u32,v);
+        }
+        let handler = block.cast::<BlockLiteral>();
+        () = msg![env; player authenticateWithCompletionHandler:handler];
+        assert_eq!(env.mem.read(out),nil);
+        env.mem.write(block+5,0u32);
+        crate::frameworks::game_kit::complete_pending(env);
+        let error: id = env.mem.read(out);
+        let status: NSInteger = msg![env; error code];
+        let domain: id = msg![env; error domain];
+        assert_eq!(status,6);
+        assert_eq!(crate::frameworks::foundation::ns_string::to_rust_string(env,domain),"GKErrorDomain");
+        env.mem.write(out,nil);
+        crate::frameworks::game_kit::complete_pending(env);
+        assert_eq!(env.mem.read(out),nil);
+        let signed_in: bool = msg![env; player isAuthenticated];
+        assert!(!signed_in);
+    });
+}
+
+#[test]
+fn phase6_url_get_string_borrows_spelling_across_autorelease() {
+    use crate::frameworks::foundation::ns_string::to_rust_string;
+    with_guest_test(|env| {
+        let get = api(env, "_CFURLGetString");
+        for (source, file, expected) in [
+            ("https://example.invalid/a%20b?c#d", false, "https://example.invalid/a%20b?c#d"),
+            ("file:///A%20B", false, "file:///A%20B"),
+            ("/A B/%#?é", true, "file:///A%20B/%25%23%3F%C3%A9/"),
+            ("../sprite.png", false, "../sprite.png"),
+        ] {
+            let pool: id = msg_class![env; NSAutoreleasePool new];
+            let arg = from_rust_string(env, source.to_owned());
+            let url: id = msg_class![env; NSURL alloc];
+            let url: id = if file {
+                msg![env; url initFileURLWithPath:arg isDirectory:true]
+            } else {
+                let root = from_rust_string(env, "https://example.invalid/maps/".to_owned());
+                let base: id = msg_class![env; NSURL URLWithString:root];
+                release(env, root);
+                msg![env; url initWithString:arg relativeToURL:base]
+            };
+            release(env, arg);
+            let spelling: id = get.call_from_host(env, (url,));
+            release(env, pool);
+            assert_eq!(to_rust_string(env, spelling), expected);
+            let again: id = get.call_from_host(env, (url,));
+            assert_eq!(again, spelling);
+            assert_eq!(env.objc.get_refcount(again).get(), 1);
+            release(env, url);
+            assert_eq!(env.objc.refcount_for_diagnostics(again), None);
+        }
+    });
+}
+
+#[test]
 fn cocos_contract_signed_dates_use_guest_struct_return() {
     with_guest_test(|env| {
         let f = api(env, "_CFAbsoluteTimeGetGregorianDate");
@@ -313,5 +389,34 @@ fn cocos_contract_iad_configuration_never_reports_loaded() {
         () = msg![env; banner setDelegate:nil];
         release(env, delegate);
         release(env, banner);
+    });
+}
+
+#[test]
+fn phase9_standardize_rect_guest_return_preserves_edges() {
+    use crate::frameworks::core_graphics::{cg_geometry::CGRectNull, CGPoint, CGRect, CGSize};
+    let rect = |x, y, width, height| CGRect {
+        origin: CGPoint { x, y },
+        size: CGSize { width, height },
+    };
+    with_guest_test(move |env| {
+        let normalize = api(env, "_CGRectStandardize");
+        for (source, expected) in [
+            (rect(9.5, -4.0, -2.25, -3.0), rect(7.25, -7.0, 2.25, 3.0)),
+            (rect(-1.0, 0.0, -3.0, 5.0), rect(-4.0, 0.0, 3.0, 5.0)),
+            (rect(2.0, 3.0, 0.0, -4.0), rect(2.0, -1.0, 0.0, 4.0)),
+            (CGRectNull, CGRectNull),
+        ] {
+            // GuestFunction's host caller requires an explicit hidden r0
+            // result pointer. The rectangle's fourth word spills to the stack.
+            let out = env.mem.alloc_and_write(CGRect::default());
+            let _: () = normalize.call_from_host(env, (out, source));
+            let result = env.mem.read(out);
+            assert_eq!(result, expected);
+            env.mem.write(out, CGRect::default());
+            let _: () = normalize.call_from_host(env, (out, result));
+            assert_eq!(env.mem.read(out), result);
+            env.mem.free(out.cast());
+        }
     });
 }

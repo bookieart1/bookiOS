@@ -37,6 +37,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())dealloc {
     let &UIEventHostObject { touches, .. } = env.objc.borrow(this);
     release(env, touches);
+    env.objc.dealloc_object(this, &mut env.mem);
 }
 
 - (NSTimeInterval)timestamp {
@@ -61,6 +62,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     }
 
+    crate::objc::autorelease(env, touches_for_view);
     touches_for_view
 }
 

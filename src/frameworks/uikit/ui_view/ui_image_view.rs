@@ -23,12 +23,26 @@ struct UIImageViewHostObject {
     superclass: super::UIViewHostObject,
     /// `UIImage*`
     image: id,
+    highlighted_image: id,
+    highlighted: bool,
     /// `NSArray<UIImage*>*`
     animation_images: id,
     animation_duration: NSTimeInterval,
     animation_repeat_count: NSInteger,
 }
 impl_HostObject_with_superclass!(UIImageViewHostObject);
+
+fn display_image(env: &mut crate::Environment, view: id) {
+    let layer: id = msg![env; view layer];
+    let host = env.objc.borrow::<UIImageViewHostObject>(view);
+    let image = if host.highlighted && host.highlighted_image != nil {
+        host.highlighted_image
+    } else {
+        host.image
+    };
+    let cg_image: CGImageRef = msg![env; image CGImage];
+    () = msg![env; layer setContents:cg_image];
+}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -55,11 +69,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     let &UIImageViewHostObject {
         superclass: _,
         image,
+        highlighted_image,
+        highlighted: _,
         animation_images,
         animation_duration: _,
         animation_repeat_count: _,
     } = env.objc.borrow(this);
     release(env, image);
+    release(env, highlighted_image);
     release(env, animation_images);
     msg_super![env; this dealloc]
 }
@@ -97,14 +114,33 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())setImage:(id)new_image { // UIImage*
-    let host_obj = env.objc.borrow_mut::<UIImageViewHostObject>(this);
-    let old_image = std::mem::replace(&mut host_obj.image, new_image);
-    retain(env, new_image);
-    release(env, old_image);
+    let image = retain(env, new_image);
+    let old = std::mem::replace(&mut env.objc.borrow_mut::<UIImageViewHostObject>(this).image, image);
+    display_image(env, this);
+    release(env, old);
+}
 
-    let layer: id = msg![env; this layer];
-    let cg_image: CGImageRef = msg![env; new_image CGImage];
-    () = msg![env; layer setContents:cg_image];
+- (id)highlightedImage {
+    env.objc.borrow::<UIImageViewHostObject>(this).highlighted_image
+}
+- (())setHighlightedImage:(id)image {
+    let image = retain(env, image);
+    let host = env.objc.borrow_mut::<UIImageViewHostObject>(this);
+    let old = std::mem::replace(&mut host.highlighted_image, image);
+    if host.highlighted {
+        display_image(env, this);
+    }
+    release(env, old);
+}
+- (bool)isHighlighted {
+    env.objc.borrow::<UIImageViewHostObject>(this).highlighted
+}
+- (())setHighlighted:(bool)highlighted {
+    let host = env.objc.borrow_mut::<UIImageViewHostObject>(this);
+    if host.highlighted != highlighted {
+        host.highlighted = highlighted;
+        display_image(env, this);
+    }
 }
 
 - (id)animationImages {
@@ -196,3 +232,42 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+#[cfg(test)]
+#[test]
+fn phase8_highlight_selects_layer_contents_without_losing_the_normal_image() {
+    use crate::frameworks::core_graphics::cg_image::{from_image, CGImageRelease};
+    use crate::image::Image;
+    use crate::Environment;
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let a = from_image(env, Image::from_pixel_vec(vec![255, 0, 0, 255], (1, 1)));
+    let b = from_image(env, Image::from_pixel_vec(vec![0, 0, 255, 255], (1, 1)));
+    let normal: id = msg_class![env; UIImage imageWithCGImage:a];
+    let alternate: id = msg_class![env; UIImage imageWithCGImage:b];
+    let view: id = msg_class![env; UIImageView alloc];
+    let view: id = msg![env; view initWithImage:normal];
+    let layer: id = msg![env; view layer];
+    () = msg![env; view setHighlightedImage:alternate];
+    () = msg![env; view setHighlightedImage:alternate];
+    release(env, pool);
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    for (state, expected) in [(false, a), (true, b), (false, a), (true, b)] {
+        () = msg![env; view setHighlighted:state];
+        let actual: bool = msg![env; view isHighlighted];
+        let contents: id = msg![env; layer contents];
+        let stored: id = msg![env; view image];
+        assert_eq!((actual, contents, stored), (state, expected, normal));
+    }
+    () = msg![env; view setHighlightedImage:nil];
+    let fallback: id = msg![env; layer contents];
+    assert_eq!(fallback, a);
+    release(env, view);
+    release(env, pool);
+    assert_eq!(env.objc.get_refcount(a).get(), 1);
+    assert_eq!(env.objc.get_refcount(b).get(), 1);
+    CGImageRelease(env, a);
+    CGImageRelease(env, b);
+}

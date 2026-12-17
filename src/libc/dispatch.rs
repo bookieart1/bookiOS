@@ -51,6 +51,12 @@ pub(crate) struct CopiedBlock {
 }
 
 impl CopiedBlock {
+    pub(crate) fn invoke_with_error(&self, env: &mut Environment, error: crate::objc::id) {
+        let invoke = env.mem.read(self.block).invoke;
+        assert_ne!(invoke.addr_without_thumb_bit(), 0);
+        () = invoke.call_from_host(env, (self.block.cast_void(), error));
+    }
+
     pub(crate) fn block(&self) -> MutPtr<BlockLiteral> {
         self.block
     }

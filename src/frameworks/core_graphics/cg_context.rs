@@ -487,6 +487,12 @@ fn CGContextSetGrayFillColor(
     gray: CGFloat,
     alpha: CGFloat,
 ) {
+    // A rejected empty bitmap has no drawing state. Never substitute
+    // the parent context, and leave non-null invalid handles strict.
+    #[cfg(windows)]
+    if context.is_null() && env.options.compare_null_setters {
+        return;
+    }
     let color = (gray, gray, gray, alpha);
     env.objc
         .borrow_mut::<CGContextHostObject>(context)
@@ -695,6 +701,10 @@ pub fn CGContextRotateCTM(env: &mut Environment, context: CGContextRef, angle: C
 }
 pub fn CGContextScaleCTM(env: &mut Environment, context: CGContextRef, x: CGFloat, y: CGFloat) {
     log_dbg!("CGContextScaleCTM({:?})", (x, y));
+    #[cfg(windows)]
+    if context.is_null() && env.options.compare_null_setters {
+        return;
+    }
     let host_obj = env.objc.borrow_mut::<CGContextHostObject>(context);
     host_obj.transform = host_obj.transform.scale(x, y);
 }
@@ -705,6 +715,10 @@ pub fn CGContextTranslateCTM(
     ty: CGFloat,
 ) {
     log_dbg!("CGContextTranslateCTM({:?})", (tx, ty));
+    #[cfg(windows)]
+    if context.is_null() && env.options.compare_null_setters {
+        return;
+    }
     let host_obj = env.objc.borrow_mut::<CGContextHostObject>(context);
     host_obj.transform = host_obj.transform.translate(tx, ty);
 }
@@ -924,6 +938,37 @@ mod dev_246_graphics_state_tests {
     use crate::frameworks::core_graphics::cg_bitmap_context::CGBitmapContextCreate;
     use crate::frameworks::core_graphics::cg_image::kCGImageAlphaOnly;
     use crate::mem::Ptr;
+
+    #[test]
+    #[cfg(windows)]
+    fn phase16_empty_bitmap_setup_does_not_mutate_parent() {
+        use crate::frameworks::uikit::ui_graphics::{
+            UIGraphicsGetCurrentContext, UIGraphicsPopContext, UIGraphicsPushContext,
+        };
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        assert!(!env.options.compare_null_setters);
+        assert_eq!(env.options.parse_argument("--compare-null-setters"), Ok(true));
+        assert!(env.options.compare_null_setters);
+        let parent = CGBitmapContextCreate(
+            env, Ptr::null(), 3, 5, 8, 0, Ptr::null(), kCGImageAlphaOnly,
+        );
+        UIGraphicsPushContext(env, parent);
+        let saved = CGContextGetCTM(env, parent);
+        let empty = CGBitmapContextCreate(
+            env, Ptr::null(), 0, 0, 8, 0, Ptr::null(), kCGImageAlphaOnly,
+        );
+        assert!(empty.is_null());
+        CGContextSetGrayFillColor(env, empty, 1.0, 1.0);
+        CGContextTranslateCTM(env, empty, 0.0, 5.0);
+        CGContextScaleCTM(env, empty, 1.0, -1.0);
+        UIGraphicsPushContext(env, empty);
+        assert!(UIGraphicsGetCurrentContext(env).is_null());
+        UIGraphicsPopContext(env);
+        assert_eq!(UIGraphicsGetCurrentContext(env), parent);
+        assert_eq!(CGContextGetCTM(env, parent), saved);
+        UIGraphicsPopContext(env);
+        CGContextRelease(env, parent);
+    }
 
     #[test]
     fn development_255_miter_limit_setter_is_exported() {

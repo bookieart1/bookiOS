@@ -324,6 +324,12 @@ pub const CLASSES: ClassExports = objc_classes! {
                     () = msg![env; delegate parser:this foundComment:comment];
                 }
             }
+            // The document type itself is not a child element. In the
+            // default non-resolving mode, an external subset is metadata
+            // only. Never dereference its URI or expand entity definitions.
+            Event::DocType(ref decl)
+                if !env.objc.borrow::<NSXMLParserHostObject>(this).should_resolve_external_entities
+                    && !decl.as_ref().contains(&b'[') => {}
             Event::Decl(_) => {
                 let sel: SEL = env
                     .objc
@@ -391,7 +397,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 fn build_attributes_dict(env: &mut Environment, e: BytesStart) -> id {
     let pairs = e.attributes().map(|a| a.unwrap()).map(|a| {
         (
-            String::from_utf8(a.key.local_name().as_ref().to_vec()).unwrap(),
+            // Attribute dictionary keys are qualified names. Using local names
+            // would collapse distinct attributes such as label and x:label.
+            String::from_utf8(a.key.as_ref().to_vec()).unwrap(),
             a.unescape_value().unwrap().to_string(),
         )
     });
@@ -431,6 +439,35 @@ mod tests {
     }
 
     #[test]
+    fn phase5_xml_delegate_preserves_distinct_qualified_attribute_keys() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        for xml in [
+            r#"<g xmlns:inkscape="urn:a" xmlns:b="urn:b" label="base" inkscape:label="physics:hero" b:label="B&amp;C"/>"#,
+            r#"<g xmlns:inkscape="urn:a" xmlns:b="urn:b" label="base" inkscape:label="physics:hero" b:label="B&amp;C"></g>"#,
+        ] {
+            let mut reader = Reader::from_str(xml);
+            let event = match reader.read_event().unwrap() {
+                Event::Start(e) | Event::Empty(e) => e,
+                _ => unreachable!(),
+            };
+            let attrs = build_attributes_dict(env, event);
+            for (key, expected) in [
+                ("inkscape:label", "physics:hero"),
+                ("label", "base"),
+                ("b:label", "B&C"),
+                ("xmlns:inkscape", "urn:a"),
+            ] {
+                let field = get_static_str(env, key);
+                let value: id = msg![env; attrs objectForKey:field];
+                assert_ne!(value, nil, "missing {key}");
+                assert_eq!(to_rust_string(env, value), expected);
+            }
+        }
+        release(env, pool);
+    }
+
+    #[test]
     fn namespace_configuration_is_stable_per_parser() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let env = &mut env;
@@ -466,6 +503,34 @@ mod tests {
         let parsed: bool = msg![env; parser parse];
         assert!(parsed);
         release(env, parser);
+    }
+
+    #[test]
+    fn phase6_external_doctype_is_metadata_with_resolution_disabled() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(4096);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 4096;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        for (xml, ok) in [
+            (r#"<!DOCTYPE map SYSTEM "https://invalid.invalid/map.dtd"><map><layer/></map>"#, true),
+            (r#"<!DOCTYPE map SYSTEM "https://invalid.invalid/map.dtd"><map>"#, false),
+        ] {
+            let len = xml.len() as u32;
+            let bytes = env.mem.alloc(len);
+            env.mem.bytes_at_mut(bytes.cast(), len).copy_from_slice(xml.as_bytes());
+            let data: id = msg_class![env; NSData dataWithBytes:(bytes.cast_const()) length:len];
+            env.mem.free(bytes);
+            let parser: id = msg_class![env; NSXMLParser alloc];
+            let parser: id = msg![env; parser initWithData:data];
+            let resolve: bool = msg![env; parser shouldResolveExternalEntities];
+            assert!(!resolve);
+            let parsed: bool = msg![env; parser parse];
+            let error: id = msg![env; parser parserError];
+            assert_eq!(parsed, ok);
+            assert_eq!(error == nil, ok);
+            release(env, parser);
+        }
+        release(env, pool);
     }
 
     #[test]

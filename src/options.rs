@@ -123,6 +123,18 @@ pub struct Options {
     pub fullscreen: bool,
     pub device_family: Option<DeviceFamily>,
     pub initial_orientation: DeviceOrientation,
+    /// Experimental comparison for games rotating their own GL drawing.
+    pub align_controller_orientation: bool,
+    /// Windows experiment for launch geometry sampled before the first frame.
+    #[cfg(windows)]
+    pub layout_visible_window: bool,
+    #[cfg(windows)]
+    pub launch_rotation_events: bool,
+    /// Windows comparison for three setters after empty bitmap creation.
+    #[cfg(windows)]
+    pub compare_null_setters: bool,
+    pub limited_npot: bool,
+    pub preserve_controller_geometry: bool,
     pub scale_hack: NonZeroU32,
     pub deadzone: f32,
     pub analog_stick_tilt_controls: bool,
@@ -156,6 +168,15 @@ impl Default for Options {
             fullscreen: false,
             device_family: None,
             initial_orientation: DeviceOrientation::Portrait,
+            align_controller_orientation: false,
+            #[cfg(windows)]
+            layout_visible_window: false,
+            #[cfg(windows)]
+            launch_rotation_events: false,
+            #[cfg(windows)]
+            compare_null_setters: false,
+            limited_npot: false,
+            preserve_controller_geometry: false,
             scale_hack: NonZeroU32::new(1).unwrap(),
             analog_stick_tilt_controls: true,
             deadzone: 0.1,
@@ -211,10 +232,38 @@ impl Options {
             Ok(arg)
         }
 
+        #[cfg(windows)]
+        if arg == "--compare-null-setters" {
+            self.compare_null_setters = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--layout-visible-window" {
+            self.layout_visible_window = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--launch-rotation-events" {
+            if self.preserve_controller_geometry {
+                return Err("Launch rotation events require controller geometry updates".into());
+            }
+            self.launch_rotation_events = true;
+            return Ok(true);
+        }
         if arg == "--fullscreen" {
             self.fullscreen = true;
         } else if arg == "--upside-down" {
             self.initial_orientation = DeviceOrientation::PortraitUpsideDown;
+        } else if arg == "--align-controller-orientation" {
+            self.align_controller_orientation = true;
+        } else if arg == "--limited-npot" {
+            self.limited_npot = true;
+        } else if arg == "--preserve-controller-geometry" {
+            #[cfg(windows)]
+            if self.launch_rotation_events {
+                return Err("Launch rotation events require controller geometry updates".into());
+            }
+            self.preserve_controller_geometry = true;
         } else if arg == "--landscape-left" {
             self.initial_orientation = DeviceOrientation::LandscapeLeft;
         } else if arg == "--landscape-right" {
@@ -468,6 +517,23 @@ impl DumpingOptions {
     /// Check if any of the dumping options are active.
     pub fn any(&self) -> bool {
         self.linking_info || self.symbols
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn phase14_comparison_modes_are_opt_in_and_reject_suppressed_callbacks() {
+    let defaults = Options::default();
+    assert!(!defaults.align_controller_orientation && !defaults.preserve_controller_geometry);
+    assert!(!defaults.limited_npot && !defaults.layout_visible_window && !defaults.launch_rotation_events);
+    let keep = "--preserve-controller-geometry";
+    let rotate = "--launch-rotation-events";
+    for (a, b) in [(keep, rotate), (rotate, keep)] {
+        let mut options = Options::default();
+        assert_eq!(options.parse_argument(a), Ok(true));
+        assert!(options.parse_argument(b).is_err());
+        assert_eq!(options.preserve_controller_geometry, a == keep);
+        assert_eq!(options.launch_rotation_events, a == rotate);
     }
 }
 

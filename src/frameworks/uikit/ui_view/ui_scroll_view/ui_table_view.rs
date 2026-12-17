@@ -57,6 +57,7 @@ pub struct UITableViewHostObject {
     /// A data source may select a row reentrantly while reloadData is still
     /// constructing cells, before section_row_counts is committed.
     is_reloading: bool,
+    needs_initial_reload: bool,
     pending_selection_scroll: Option<(UITableViewScrollPosition, bool)>,
     diagnostic_reload_logs: u8,
     diagnostic_selection_logs: u8,
@@ -75,6 +76,7 @@ impl Default for UITableViewHostObject {
             reusable_cells: Vec::new(),
             selected_index_path: nil,
             is_reloading: false,
+            needs_initial_reload: false,
             pending_selection_scroll: None,
             diagnostic_reload_logs: 0,
             diagnostic_selection_logs: 0,
@@ -97,7 +99,21 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<UITableViewHostObject>(this).data_source
 }
 - (())setDataSource:(id)data_source {
-    env.objc.borrow_mut::<UITableViewHostObject>(this).data_source = data_source;
+    let host = env.objc.borrow_mut::<UITableViewHostObject>(this);
+    if host.data_source != data_source {
+        host.data_source = data_source;
+        // The controller may still be initializing the model.
+        host.needs_initial_reload = true;
+        () = msg![env; this setNeedsLayout];
+    }
+}
+
+- (())layoutSubviews {
+    () = msg_super![env; this layoutSubviews];
+    let host = env.objc.borrow::<UITableViewHostObject>(this);
+    if host.needs_initial_reload && !host.is_reloading {
+        () = msg![env; this reloadData];
+    }
 }
 
 - (id)initWithFrame:(CGRect)frame style:(UITableViewStyle)style {
@@ -149,6 +165,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     {
         let host = env.objc.borrow_mut::<UITableViewHostObject>(this);
         host.is_reloading = true;
+        host.needs_initial_reload = false;
         host.pending_selection_scroll = None;
     }
     let old_cells = std::mem::take(
@@ -575,7 +592,54 @@ pub const CLASSES: ClassExports = objc_classes! {
 };
 
 #[cfg(test)]
+pub(crate) const TABLE_SOURCE: ClassExports = objc_classes! {
+    (env, this, _cmd);
+    @implementation PhaseEightSource: NSObject
+    - (NSInteger)tableView:(id)_table numberOfRowsInSection:(NSInteger)_section {
+        2
+    }
+    - (id)tableView:(id)_table cellForRowAtIndexPath:(id)_path {
+        let cell: id = msg_class![env; UITableViewCell alloc];
+        let cell: id = msg![env; cell initWithStyle:0i32 reuseIdentifier:nil];
+        autorelease(env, cell)
+    }
+    @end
+};
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn phase8_initial_table_layout_is_deferred_and_not_repeated() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let table: id = msg_class![env; UITableView new];
+        let source: id = msg_class![env; PhaseEightSource new];
+        let cells = |env: &Environment| env.objc.borrow::<UITableViewHostObject>(table).visible_cells.clone();
+        () = msg![env; table layoutIfNeeded];
+        () = msg![env; table setDataSource:source];
+        assert!(cells(env).is_empty());
+        () = msg![env; table layoutIfNeeded];
+        let first = cells(env);
+        assert_eq!(first.len(), 2);
+        () = msg![env; table setNeedsLayout];
+        () = msg![env; table layoutIfNeeded];
+        assert_eq!(cells(env), first);
+        () = msg![env; table setDataSource:nil];
+        () = msg![env; table layoutIfNeeded];
+        assert!(cells(env).is_empty());
+        () = msg![env; table setDataSource:source];
+        () = msg![env; table reloadData];
+        let explicit = cells(env);
+        assert_eq!(explicit.len(), 2);
+        () = msg![env; table layoutIfNeeded];
+        assert_eq!(cells(env), explicit);
+        release(env, table);
+        release(env, source);
+        release(env, pool);
+    }
+
     use super::*;
     use crate::frameworks::foundation::ns_string;
     use crate::Environment;

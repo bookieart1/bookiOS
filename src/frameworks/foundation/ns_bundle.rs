@@ -42,10 +42,11 @@ pub const LANG_ID_TO_LANG_PROJ: &[(&str, &[&str])] = &[
 #[derive(Default)]
 pub struct State {
     main_bundle: Option<id>,
-    localization_tables: HashMap<id, id>, // NSString* to NSDictionary*
 }
 
 pub struct NSBundleHostObject {
+    // Each bundle owns its table cache, including misses. Snapshot the name by value.
+    localization_tables: HashMap<String, id>,
     /// If this is [None], this is the main bundle's NSBundle instance and the
     /// [Bundle] is stored in [crate::Environment], not here.
     pub bundle: Option<Bundle>,
@@ -195,6 +196,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = NSBundleHostObject {
+        localization_tables: HashMap::new(),
         bundle: None,
         bundle_path: nil,
         bundle_identifier: nil,
@@ -316,15 +318,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     retain(env, path);
     retain(env, identifier);
     retain(env, info);
-    let (old_path, old_identifier, old_url, old_info) = {
+    let (old_path, old_identifier, old_url, old_info, tables) = {
         let host = env.objc.borrow_mut::<NSBundleHostObject>(this);
         let old_path = std::mem::replace(&mut host.bundle_path, path);
         let old_identifier = std::mem::replace(&mut host.bundle_identifier, identifier);
         let old_url = host.bundle_url.take();
         let old_info = host.info_dictionary.replace(info);
         host.bundle = None;
-        (old_path, old_identifier, old_url, old_info)
+        (old_path, old_identifier, old_url, old_info, std::mem::take(&mut host.localization_tables))
     };
+    for dict in tables.into_values() { release(env, dict); }
     release(env, old_path);
     release(env, old_identifier);
     if let Some(old_url) = old_url {
@@ -337,7 +340,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dealloc {
+    let tables = std::mem::take(&mut env.objc.borrow_mut::<NSBundleHostObject>(this).localization_tables);
+    for dict in tables.into_values() { release(env, dict); }
     let &NSBundleHostObject {
+        localization_tables: _,
         bundle: _,
         bundle_path,
         bundle_identifier,
@@ -610,34 +616,28 @@ pub const CLASSES: ClassExports = objc_classes! {
     } else {
         table_name
     };
-    // TODO: support arbitrary bundles, not only main one
-    assert_eq!(this, env.framework_state.foundation.ns_bundle.main_bundle.unwrap());
-    let dict = if let Some(&table_dict) = env.framework_state.foundation.ns_bundle.localization_tables.get(&name) {
+    let table_key = ns_string::to_rust_string(env, name).into_owned();
+    let cached = env.objc.borrow::<NSBundleHostObject>(this)
+        .localization_tables.get(&table_key).copied();
+    let dict = if let Some(table_dict) = cached {
         table_dict
     } else {
         let extension = ns_string::get_static_str(env, "strings");
         let dict_url: id = msg![env; this URLForResource:name withExtension:extension];
-        if dict_url == nil {
-            log!("Warning: Unable to locate localization table named '{}', caching as nil", to_rust_string(env, name));
-            retain(env, name);
-            env.framework_state.foundation.ns_bundle.localization_tables.insert(name, nil);
+        let dict = if dict_url == nil {
+            log!("Warning: Unable to locate localization table named '{}', caching as nil", table_key);
             nil
         } else {
-            let dict = {
-                // First, try to load as property list format
-                let dict: id = msg_class![env; NSDictionary dictionaryWithContentsOfURL:dict_url];
-                if dict != nil {
-                    dict
-                } else {
-                    // Else, load as standard format
-                    load_strings_as_standard_format(env, dict_url)
-                }
-            };
-            retain(env, name);
-            retain(env, dict);
-            env.framework_state.foundation.ns_bundle.localization_tables.insert(name, dict);
-            dict
-        }
+            let plist: id = msg_class![env; NSDictionary dictionaryWithContentsOfURL:dict_url];
+            if plist != nil { plist } else { load_strings_as_standard_format(env, dict_url) }
+        };
+        // Resource loading can call back into guest code. Balance any replaced entry
+        // after the mutable borrow has ended.
+        retain(env, dict);
+        let old = env.objc.borrow_mut::<NSBundleHostObject>(this)
+            .localization_tables.insert(table_key, dict);
+        if let Some(old) = old { release(env, old); }
+        dict
     };
     let res: id = msg![env; dict objectForKey:key];
     if res == nil {
@@ -647,7 +647,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         return value;
     }
     log_dbg!("localizedStringForKey res => {:?}", ns_string::to_rust_string(env, res));
-    res
+    // A caller can release a non-main bundle before the autorelease pool drains.
+    retain(env, res);
+    autorelease(env, res)
 }
 
 - (id)infoDictionary {
@@ -721,6 +723,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let bundle_identifier = env.bundle.bundle_identifier().to_string();
     let bundle_identifier = ns_string::from_rust_string(env, bundle_identifier);
     let host_object = NSBundleHostObject {
+        localization_tables: HashMap::new(),
         bundle: None,
         bundle_path,
         bundle_identifier,

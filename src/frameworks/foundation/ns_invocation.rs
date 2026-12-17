@@ -7,7 +7,7 @@
 
 use crate::abi::{extend_stack_for_args, write_next_arg, GuestArg};
 use crate::cpu::Cpu;
-use crate::frameworks::core_graphics::CGRect;
+use crate::frameworks::core_graphics::{CGPoint, CGRect};
 use crate::frameworks::foundation::{NSInteger, NSUInteger};
 use crate::libc::string::strdup;
 use crate::mem::{ConstPtr, MutPtr, MutVoidPtr};
@@ -145,6 +145,59 @@ fn record_invocation_state(
     );
 }
 
+/// Handle only void sends with at most two words of explicit arguments.
+/// Capture r2 and r3 before any nested message. A missing or unsupported
+/// signature falls through to the original strict dispatch failure.
+pub(crate) fn try_forward_void(env: &mut crate::Environment, receiver: id, sel: SEL) -> bool {
+    use crate::objc::msg_class;
+    let args = [env.cpu.regs()[2], env.cpu.regs()[3]];
+    let sig: id = msg![env; receiver methodSignatureForSelector:sel];
+    if sig == nil {
+        return false;
+    }
+    let ret: ConstPtr<u8> = msg![env; sig methodReturnType];
+    if env.mem.cstr_at(ret) != b"v" {
+        return false;
+    }
+    let n: NSUInteger = msg![env; sig numberOfArguments];
+    if !(2..=4).contains(&n)
+        || sel.as_str(&env.mem).matches(':').count() != (n - 2) as usize
+    {
+        return false;
+    }
+    let mut point = false;
+    for i in 0..n {
+        let ty: ConstPtr<u8> = msg![env; sig getArgumentTypeAtIndex:i];
+        let kind = env.mem.cstr_at(ty);
+        let supported = match i {
+            0 => kind == b"@",
+            1 => kind == b":",
+            2 if n == 3 && kind == b"{CGPoint=ff}" => {
+                point = true;
+                true
+            }
+            _ => matches!(kind, b"i" | b"I" | b"@" | b":" | b"f"),
+        };
+        if !supported {
+            return false;
+        }
+    }
+    let inv: id = msg_class![env; NSInvocation invocationWithMethodSignature:sig];
+    () = msg![env; inv setTarget:receiver];
+    () = msg![env; inv setSelector:sel];
+    for i in 2..n {
+        let slot: MutVoidPtr = if point {
+            env.mem.alloc_and_write(CGPoint::from_regs(&args)).cast()
+        } else {
+            env.mem.alloc_and_write(args[(i - 2) as usize]).cast()
+        };
+        () = msg![env; inv setArgument:slot atIndex:(i as i32)];
+        env.mem.free(slot);
+    }
+    () = msg![env; receiver forwardInvocation:inv];
+    true
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -209,6 +262,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         .borrow::<NSInvocationHostObject>(this)
         .selector
         .expect("NSInvocation selector requested before it was set")
+}
+
+- (bool)argumentsRetained {
+    env.objc.borrow::<NSInvocationHostObject>(this).arguments_retained
 }
 
 - (())retainArguments {
@@ -282,6 +339,10 @@ pub const CLASSES: ClassExports = objc_classes! {
             .map(|selector| selector.as_str(&env.mem) == "initWithFrame:")
             .unwrap_or(false);
     let new: MutVoidPtr = match arg_type.as_str() {
+        "i" | "I" => {
+            let bits: u32 = env.mem.read(arg_loc.cast());
+            env.mem.alloc_and_write(bits).cast()
+        }
         "f" => {
             let arg_loc: MutPtr<f32> = arg_loc.cast();
             let arg = env.mem.read(arg_loc);
@@ -309,6 +370,10 @@ pub const CLASSES: ClassExports = objc_classes! {
             let arg_loc: MutPtr<MutVoidPtr> = arg_loc.cast();
             let arg = env.mem.read(arg_loc);
             env.mem.alloc_and_write(arg).cast()
+        }
+        "{CGPoint=ff}" => {
+            let p: CGPoint = env.mem.read(arg_loc.cast());
+            env.mem.alloc_and_write(p).cast()
         }
         "?" if is_init_with_frame_rect => {
             let arg_loc: MutPtr<CGRect> = arg_loc.cast();
@@ -398,7 +463,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         reg_count += match arg_type.as_str() {
             "@" => <id as GuestArg>::REG_COUNT,
             ":" => <SEL as GuestArg>::REG_COUNT,
+            "i" | "I" => <u32 as GuestArg>::REG_COUNT,
             "f" => <f32 as GuestArg>::REG_COUNT,
+            "{CGPoint=ff}" => <CGPoint as GuestArg>::REG_COUNT,
             "c" => <u8 as GuestArg>::REG_COUNT,
             "*" => <MutPtr<u8> as GuestArg>::REG_COUNT,
             // pointer cases
@@ -439,6 +506,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         let arg_type = argument_types[i].as_str();
         // TODO: refactor and simplify
         match arg_type {
+            "{CGPoint=ff}" => {
+                let p: CGPoint = env.mem.read(arg_slot.cast());
+                write_next_arg(&mut reg_offset, env.cpu.regs_mut(), &mut env.mem, p);
+            }
             "@" => {
                 let arg: ConstPtr<id> = arg_slot.cast().cast_const();
                 let arg_val = env.mem.read(arg);
@@ -451,6 +522,10 @@ pub const CLASSES: ClassExports = objc_classes! {
                 let regs = env.cpu.regs_mut();
                 write_next_arg::<SEL>(&mut reg_offset, regs, &mut env.mem, arg_val);
             },
+            "i" | "I" => {
+                let bits: u32 = env.mem.read(arg_slot.cast().cast_const());
+                write_next_arg::<u32>(&mut reg_offset, env.cpu.regs_mut(), &mut env.mem, bits);
+            }
             "f" => {
                 let arg: ConstPtr<f32> = arg_slot.cast().cast_const();
                 let arg_val = env.mem.read(arg);
@@ -556,3 +631,179 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+#[cfg(test)]
+thread_local! {
+    static RECEIVED: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub const FORWARD_TEST_CLASSES: ClassExports = objc_classes! {
+(env, this, _cmd);
+@implementation PhaseFiveSink: NSObject
+- (())recordPoint:(CGPoint)p {
+    assert_eq!((p.x, p.y), (-17.5, 231.25));
+    RECEIVED.with(|r| r.set(Some(9)));
+}
+- (i32)hitPoint:(CGPoint)p {
+    assert_eq!((p.x, p.y), (-17.5, 231.25));
+    -901
+}
+- (i32)hitIndex:(i32)idx point:(CGPoint)p {
+    assert_eq!(idx, 348);
+    assert_eq!((p.x, p.y), (-17.5, 231.25));
+    -902
+}
+- (())setOpacity:(u8)value {
+    RECEIVED.with(|result| result.set(Some(value as i32)));
+}
+- (u8)opacity {
+    RECEIVED.with(|result| result.get().unwrap() as u8)
+}
+- (())recordNumber:(i32)value {
+    RECEIVED.with(|result| result.set(Some(value)));
+}
+@end
+@implementation PhaseFiveProxy: NSObject
+- (id)methodSignatureForSelector:(SEL)sel {
+    let encoding: &[u8] = match sel.as_str(&env.mem) {
+        "recordNumber:" => b"v12@0:4i8",
+        "recordPoint:" => b"v16@0:4{CGPoint=ff}8",
+        "hitPoint:" => b"i16@0:4{CGPoint=ff}8",
+        _ => return nil,
+    };
+    let types = env.mem.alloc_and_write_cstr(encoding).cast_const();
+    let sig: id = crate::objc::msg_class![env; NSMethodSignature signatureWithObjCTypes:types];
+    env.mem.free(types.cast_mut().cast());
+    sig
+}
+- (())forwardInvocation:(id)invocation {
+    let original: id = msg![env; invocation target];
+    assert_eq!(original, this);
+    let retained: bool = msg![env; invocation argumentsRetained];
+    assert!(!retained);
+    () = msg![env; invocation retainArguments];
+    let retained: bool = msg![env; invocation argumentsRetained];
+    assert!(retained);
+    let target: id = crate::objc::msg_class![env; PhaseFiveSink new];
+    () = msg![env; invocation invokeWithTarget:target];
+    release(env, target);
+}
+@end
+};
+
+#[cfg(test)]
+fn exercise_forwarding(name: &str) {
+    use crate::objc::msg_class;
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let proxy: id = msg_class![env; PhaseFiveProxy new];
+    let sel = env.objc.register_host_selector(name.to_owned(), &mut env.mem);
+    assert!(!env.objc.object_has_method(&env.mem, proxy, sel));
+    RECEIVED.with(|result| result.set(None));
+    env.cpu.regs_mut()[2] = (-1234i32) as u32;
+    objc_msgSend(env, proxy, sel);
+    assert_eq!(RECEIVED.with(|result| result.get()), Some(-1234));
+    release(env, proxy);
+    release(env, pool);
+}
+
+#[test]
+fn phase5_forward_integer_to_another_target() {
+    exercise_forwarding("recordNumber:");
+}
+
+#[test]
+#[should_panic(expected = "does not respond to selector")]
+fn phase5_forwarding_rejects_absent_signature() {
+    exercise_forwarding("noSuchOperation:");
+}
+
+#[test]
+fn phase5_kvc_byte_setter_round_trip() {
+    use crate::objc::msg_class;
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let sink: id = msg_class![env; PhaseFiveSink new];
+    let key = crate::frameworks::foundation::ns_string::get_static_str(env, "opacity");
+    for value in [0u8, 1, 127, 128, 254, 255] {
+        let number: id = msg_class![env; NSNumber numberWithFloat:(value as f32)];
+        () = msg![env; sink setValue:number forKey:key];
+        assert_eq!(RECEIVED.with(|r| r.get()), Some(value as i32));
+        let boxed: id = msg![env; sink valueForKey:key];
+        let read: u8 = msg![env; boxed unsignedCharValue];
+        assert_eq!(read, value);
+    }
+    release(env, sink);
+    release(env, pool);
+}
+
+#[test]
+fn phase9_forward_point_before_nested_dispatch() {
+    use crate::objc::msg_class;
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let proxy: id = msg_class![env; PhaseFiveProxy new];
+    let sel = env.objc.register_host_selector("recordPoint:".into(), &mut env.mem);
+    RECEIVED.with(|r| r.set(None));
+    env.cpu.regs_mut()[2] = (-17.5f32).to_bits();
+    env.cpu.regs_mut()[3] = 231.25f32.to_bits();
+    objc_msgSend(env, proxy, sel);
+    assert_eq!(RECEIVED.with(|r| r.get()), Some(9));
+    let other = env.objc.register_host_selector("hitPoint:".into(), &mut env.mem);
+    assert!(!try_forward_void(env, proxy, other));
+    release(env, proxy);
+    release(env, pool);
+    env.mem.free(stack);
+}
+
+#[test]
+fn phase9_deferred_point_result_and_split_stack() {
+    use crate::objc::msg_class;
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    let sp = stack.to_bits() + 0x10000;
+    env.cpu.regs_mut()[Cpu::SP] = sp;
+    for (name, enc, expected) in [
+        ("hitPoint:", "i16@0:4{CGPoint=ff}8", -901i32),
+        ("hitIndex:point:", "i20@0:4i8{CGPoint=ff}12", -902),
+    ] {
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let types = env.mem.alloc_and_write_cstr(enc.as_bytes()).cast_const();
+        let sig: id = msg_class![env; NSMethodSignature signatureWithObjCTypes:types];
+        env.mem.free(types.cast_mut().cast());
+        let inv: id = msg_class![env; NSInvocation invocationWithMethodSignature:sig];
+        retain(env, inv);
+        let sink: id = msg_class![env; PhaseFiveSink new];
+        let sel = env.objc.register_host_selector(name.to_owned(), &mut env.mem);
+        () = msg![env; inv setTarget:sink];
+        () = msg![env; inv setSelector:sel];
+        let count: u32 = msg![env; sig numberOfArguments];
+        if count == 4 {
+            let idx: MutVoidPtr = env.mem.alloc_and_write(348i32).cast();
+            () = msg![env; inv setArgument:idx atIndex:2i32];
+            env.mem.free(idx);
+        }
+        let point = env.mem.alloc_and_write(CGPoint { x: -17.5, y: 231.25 });
+        let slot: MutVoidPtr = point.cast();
+        () = msg![env; inv setArgument:slot atIndex:((count - 1) as i32)];
+        env.mem.write(point, CGPoint { x: 0.0, y: 0.0 });
+        env.mem.free(slot);
+        () = msg![env; inv retainArguments];
+        release(env, sink);
+        release(env, pool);
+        let result = env.mem.alloc_and_write(0i32);
+        let raw: MutVoidPtr = result.cast();
+        () = msg![env; inv invoke];
+        assert_eq!(env.cpu.regs()[Cpu::SP], sp);
+        () = msg![env; inv getReturnValue:raw];
+        assert_eq!(env.mem.read(result), expected);
+        env.mem.free(raw);
+        release(env, inv);
+    }
+    env.mem.free(stack);
+}

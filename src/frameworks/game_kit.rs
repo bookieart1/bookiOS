@@ -15,6 +15,14 @@ mod gk_achievement;
 mod gk_local_player;
 mod gk_score;
 
+#[derive(Default)]
+pub(super) struct State {
+    local: Option<crate::objc::id>,
+    pending: Vec<crate::libc::dispatch::CopiedBlock>,
+}
+
+pub(crate) use gk_local_player::complete_pending;
+
 pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     path: "/System/Library/Frameworks/GameKit.framework/GameKit",
     aliases: &[],

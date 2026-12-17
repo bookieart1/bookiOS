@@ -59,6 +59,7 @@ pub struct State {
     core_foundation: core_foundation::State,
     core_graphics: core_graphics::State,
     foundation: foundation::State,
+    game_kit: game_kit::State,
     media_player: media_player::State,
     openal: openal::State,
     opengles: opengles::State,
@@ -77,3 +78,6 @@ pub struct ThreadLocalState {
     foundation: foundation::ThreadLocalState,
     core_animation: core_animation::ThreadLocalState,
 }
+
+#[cfg(test)]
+mod phase2_contracts;

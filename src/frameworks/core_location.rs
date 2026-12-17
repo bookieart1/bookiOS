@@ -34,7 +34,17 @@ const CLASSES: ClassExports = objc_classes! {
 
 @implementation CLLocationManager: NSObject
 
+// Both the original instance API and later class API query the
+// emulated service. There is no provider for guest location updates.
++ (bool)locationServicesEnabled {
+    false
+}
+
 + (bool)headingAvailable {
+    false
+}
+
+- (bool)locationServicesEnabled {
     false
 }
 

@@ -83,9 +83,9 @@ pub fn CFEqual(env: &mut Environment, object1: CFTypeRef, object2: CFTypeRef) ->
     // TODO: other classes
     let str_class: Class = msg_class![env; NSString class];
     let object1_class: Class = msg![env; object1 class];
-    assert!(msg![env; object1_class isKindOfClass:str_class]);
+    assert!(msg![env; object1_class isSubclassOfClass:str_class]);
     let object2_class: Class = msg![env; object2 class];
-    assert!(msg![env; object2_class isKindOfClass:str_class]);
+    assert!(msg![env; object2_class isSubclassOfClass:str_class]);
     // TODO: use isEqual: once it is fixed
     msg![env; object1 isEqualToString:object2]
 }
@@ -121,4 +121,19 @@ mod tests {
         assert_eq!(CFMakeCollectable(env, nil), nil);
         release(env, object);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn phase7_cf_equal_accepts_distinct_string_instances() {
+    use crate::frameworks::foundation::ns_string::get_static_str;
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let pool: crate::objc::id = msg_class![env; NSAutoreleasePool new];
+    let a = get_static_str(env, "abc");
+    let b: crate::objc::id = msg_class![env; NSMutableString stringWithString:a];
+    let c = get_static_str(env, "def");
+    assert_ne!(a, b);
+    assert!(CFEqual(env, a, b));
+    assert!(!CFEqual(env, b, c));
+    crate::objc::release(env, pool);
 }

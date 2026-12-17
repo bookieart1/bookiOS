@@ -138,3 +138,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+#[cfg(test)]
+pub(crate) fn phase1_depth(env: &mut Environment)->usize {
+    ThreadLocalState::get(env).pool_stack.as_ref().map_or(0,Vec::len)
+}

@@ -93,6 +93,7 @@ struct MPMoviePlayerControllerHostObject {
     content_url: id,
     movie_source_type: MPMovieSourceType,
     should_autoplay: bool,
+    playback_position: NSTimeInterval,
     repeat_mode: MPMovieRepeatMode,
     // UIView *, made when first asked for
     view: id,
@@ -114,6 +115,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         content_url: nil,
         movie_source_type: MPMovieSourceTypeUnknown,
         should_autoplay: true,
+        playback_position: 0.0,
         repeat_mode: MPMovieRepeatModeNone,
         view: nil,
         background_view: nil,
@@ -240,6 +242,17 @@ pub const CLASSES: ClassExports = objc_classes! {
     view
 }
 
+// No decoder advances the clock yet. Preserve an explicit seek, including
+// while inactive, without manufacturing elapsed playback from wall time.
+- (NSTimeInterval)currentPlaybackTime {
+    env.objc.borrow::<MPMoviePlayerControllerHostObject>(this).playback_position
+}
+- (())setCurrentPlaybackTime:(NSTimeInterval)time {
+    if time.is_finite() && time >= 0.0 {
+        env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this).playback_position = time;
+    }
+}
+
 - (MPMoviePlaybackState)playbackState {
     MPMoviePlaybackStateStopped // TODO
 }
@@ -351,6 +364,20 @@ pub(super) fn handle_players(env: &mut Environment) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase3_movie_position_round_trip() {
+        let mut e = Environment::new_fake_for_test_with_thread();
+        let env = &mut e;
+        let player: id = msg_class![env; MPMoviePlayerController alloc];
+        let other: id = msg_class![env; MPMoviePlayerController alloc];
+        () = msg![env; player setCurrentPlaybackTime:17.125f64];
+        let a: NSTimeInterval = msg![env; player currentPlaybackTime];
+        let b: NSTimeInterval = msg![env; other currentPlaybackTime];
+        assert_eq!((a,b), (17.125,0.0));
+        release(env, player);
+        release(env, other);
+    }
 
     #[test]
     fn dev_244_movie_repeat_mode_is_paired_state() {

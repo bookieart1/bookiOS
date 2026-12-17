@@ -202,6 +202,15 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)self {
     this
 }
+// A class object is an instance of its metaclass. Sending it +class
+// returns itself, so the instance implementations below cannot be reused.
+// See Apple objc4-532.2/runtime/NSObject.mm, lines 1335-1356.
++ (bool)isMemberOfClass:(Class)class {
+    ObjC::read_isa(this, &env.mem) == class
+}
++ (bool)isKindOfClass:(Class)class {
+    env.objc.class_is_subclass_of(ObjC::read_isa(this, &env.mem), class)
+}
 + (bool)isSubclassOfClass:(Class)class {
     env.objc.class_is_subclass_of(this, class)
 }
@@ -653,6 +662,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 
             match argument_type.unwrap() {
                 TYPE_ID | TYPE_CLASS => {
+                    () = msg_send(env, (this, sel, value));
+                },
+                TYPE_UCHAR => {
+                    let value: u8 = msg![env; value unsignedCharValue];
                     () = msg_send(env, (this, sel, value));
                 },
                 TYPE_BOOL => {

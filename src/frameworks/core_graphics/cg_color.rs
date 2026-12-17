@@ -55,6 +55,23 @@ pub struct CGColorHostObject {
     pub components: MutPtr<CGFloat>,
 }
 impl HostObject for CGColorHostObject {}
+
+impl CGColorHostObject {
+    /// Layers keep RGBA values, never the source object's owning pointer.
+    pub(crate) fn layer_value(&self) -> Self {
+        Self {
+            components: Ptr::null(),
+            ..*self
+        }
+    }
+
+    /// Animated colors may have no backing array. Every new guest wrapper
+    /// needs its own storage for the entire lifetime of the wrapper.
+    pub(crate) fn autoreleased_snapshot(&self, env: &mut Environment) -> CGColorRef {
+        let obj = from_rgba(env, (self.r, self.g, self.b, self.a));
+        crate::objc::autorelease(env, obj)
+    }
+}
 // Implemented to aid animation code.
 // Theres are the operations needed for the interpolation.
 impl Mul<f32> for CGColorHostObject {
@@ -146,10 +163,7 @@ fn CGColorEqualToColor(env: &mut Environment, a: CGColorRef, b: CGColorRef) -> b
 /// Foundation's Get rule: the result is borrowed and remains owned by the
 /// framework rather than being newly created for the caller.
 fn CGColorGetColorSpace(env: &mut Environment, color: CGColorRef) -> CGColorSpaceRef {
-    let color_space_name = env
-        .objc
-        .borrow::<CGColorHostObject>(color)
-        .color_space_name;
+    let color_space_name = env.objc.borrow::<CGColorHostObject>(color).color_space_name;
     get_static_color_space(env, color_space_name)
 }
 
@@ -174,14 +188,23 @@ pub const FUNCTIONS: FunctionExports = &[
 /// an rgba tuple of CGFloats.
 pub fn from_rgba(env: &mut Environment, rgba: (CGFloat, CGFloat, CGFloat, CGFloat)) -> CGColorRef {
     let (r, g, b, a) = rgba;
-    if env.framework_state.core_graphics.color_components_heap.is_none() {
+    if env
+        .framework_state
+        .core_graphics
+        .color_components_heap
+        .is_none()
+    {
         let heap = env.mem.create_heap(0);
         env.framework_state.core_graphics.color_components_heap = Some(heap);
     }
-    let heap = env.framework_state.core_graphics.color_components_heap
+    let heap = env
+        .framework_state
+        .core_graphics
+        .color_components_heap
         .as_mut()
         .unwrap();
-    let components: MutPtr<CGFloat> = env.mem
+    let components: MutPtr<CGFloat> = env
+        .mem
         .alloc_in_heap(Some(heap), 4 * guest_size_of::<CGFloat>())
         .cast();
     env.mem.write(components, r);
@@ -257,11 +280,44 @@ mod tests {
         let components = CGColorGetComponents(&mut env, color);
         CGColorRelease(&mut env, color);
 
-        let ordinary: MutPtr<CGFloat> = env
-            .mem
-            .alloc(4 * guest_size_of::<CGFloat>())
-            .cast();
+        let ordinary: MutPtr<CGFloat> = env.mem.alloc(4 * guest_size_of::<CGFloat>()).cast();
         assert_ne!(components, ordinary.cast_const());
         env.mem.free(ordinary.cast());
     }
+}
+
+#[test]
+fn phase3_layer_color_snapshots_survive_pool_drain() {
+    use crate::objc::{id, msg, msg_class, release};
+    let mut e = Environment::new_fake_for_test_with_thread();
+    let env = &mut e;
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env;NSAutoreleasePool new];
+    let layer: id = msg_class![env;CALayer new];
+    let color = from_rgba(env, (0.125, 0.25, 0.5, 0.75));
+    let base = CGColorGetComponents(env, color);
+    () = msg![env;layer setBackgroundColor:color];
+    () = msg![env;layer setBorderColor:color];
+    for _ in 0..128 {
+        let inner: id = msg_class![env;NSAutoreleasePool new];
+        let bg: id = msg![env;layer backgroundColor];
+        let border: id = msg![env;layer borderColor];
+        let bg_ptr = CGColorGetComponents(env, bg);
+        let border_ptr = CGColorGetComponents(env, border);
+        assert_ne!(bg_ptr, base);
+        assert_ne!(border_ptr, bg_ptr);
+        assert_eq!(env.mem.read(border_ptr + 3), 0.75);
+        assert_eq!(env.mem.read(bg_ptr), 0.125);
+        release(env, inner);
+        assert_eq!(env.mem.read(base), 0.125);
+    }
+    CGColorRelease(env, color);
+    let another = from_rgba(env, (1., 0., 0., 1.));
+    let bg: id = msg![env;layer backgroundColor];
+    let fresh = CGColorGetComponents(env, bg);
+    assert_eq!(env.mem.read(fresh), 0.125);
+    CGColorRelease(env, another);
+    release(env, layer);
+    release(env, pool);
 }

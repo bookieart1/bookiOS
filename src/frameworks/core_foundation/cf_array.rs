@@ -27,7 +27,10 @@ fn CFArrayCreateMutable(
     callbacks: ConstVoidPtr, // TODO, should be `const CFArrayCallBacks*`
 ) -> CFMutableArrayRef {
     assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default()); // unimplemented
-    assert!(capacity >= 0, "CFArrayCreateMutable capacity must not be negative");
+    assert!(
+        capacity >= 0,
+        "CFArrayCreateMutable capacity must not be negative"
+    );
     assert!(callbacks.is_null()); // TODO: support retaining etc
 
     let array: id = msg_class![env; _touchHLE_NSMutableArray_non_retaining new];
@@ -44,6 +47,34 @@ fn CFArrayGetValueAtIndex(env: &mut Environment, array: CFArrayRef, idx: CFIndex
     let idx: NSUInteger = idx.try_into().unwrap();
     let value: id = msg![env; array objectAtIndex:idx];
     value.cast().cast_const()
+}
+
+fn CFArrayGetValues(
+    env: &mut Environment,
+    array: CFArrayRef,
+    range: super::CFRange,
+    output: crate::mem::MutPtr<ConstVoidPtr>,
+) {
+    let start = range.location;
+    let length = range.length;
+    let count = CFArrayGetCount(env, array);
+    assert!(
+        start >= 0 && start <= count && length >= 0 && length <= count - start,
+        "CFArrayGetValues range outside array"
+    );
+    if length == 0 {
+        return;
+    }
+    assert!(!output.is_null());
+    let bytes = (length as u32)
+        .checked_mul(crate::mem::guest_size_of::<ConstVoidPtr>())
+        .unwrap();
+    let _ = env.mem.bytes_at(output.cast::<u8>().cast_const(), bytes);
+    // These are borrowed values. Null-callback arrays may store raw pointers.
+    for offset in 0..length {
+        let value = CFArrayGetValueAtIndex(env, array, start + offset);
+        env.mem.write(output + offset as u32, value);
+    }
 }
 
 fn CFArrayAppendValue(env: &mut Environment, array: CFMutableArrayRef, value: ConstVoidPtr) {
@@ -70,6 +101,7 @@ fn CFArrayRemoveValueAtIndex(env: &mut Environment, array: CFMutableArrayRef, id
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFArrayCreateMutable(_, _, _)),
     export_c_func!(CFArrayGetCount(_)),
+    export_c_func!(CFArrayGetValues(_, _, _)),
     export_c_func!(CFArrayGetValueAtIndex(_, _)),
     export_c_func!(CFArrayAppendValue(_, _)),
     export_c_func!(CFArraySetValueAtIndex(_, _, _)),
@@ -83,12 +115,7 @@ mod tests {
     #[test]
     fn positive_capacity_is_a_fixed_bound_and_reopens_after_removal() {
         let mut env = Environment::new_fake_for_test_with_thread();
-        let array = CFArrayCreateMutable(
-            &mut env,
-            kCFAllocatorDefault,
-            2,
-            ConstVoidPtr::null(),
-        );
+        let array = CFArrayCreateMutable(&mut env, kCFAllocatorDefault, 2, ConstVoidPtr::null());
         let first = ConstVoidPtr::from_bits(0x10);
         let second = ConstVoidPtr::from_bits(0x20);
         let third = ConstVoidPtr::from_bits(0x30);
@@ -108,12 +135,7 @@ mod tests {
     #[should_panic(expected = "fixed-capacity CFMutableArray cannot exceed capacity 2")]
     fn positive_capacity_rejects_growth_past_the_bound() {
         let mut env = Environment::new_fake_for_test_with_thread();
-        let array = CFArrayCreateMutable(
-            &mut env,
-            kCFAllocatorDefault,
-            2,
-            ConstVoidPtr::null(),
-        );
+        let array = CFArrayCreateMutable(&mut env, kCFAllocatorDefault, 2, ConstVoidPtr::null());
         CFArrayAppendValue(&mut env, array, ConstVoidPtr::from_bits(0x10));
         CFArrayAppendValue(&mut env, array, ConstVoidPtr::from_bits(0x20));
         CFArrayAppendValue(&mut env, array, ConstVoidPtr::from_bits(0x30));
@@ -123,11 +145,45 @@ mod tests {
     #[should_panic(expected = "CFArrayCreateMutable capacity must not be negative")]
     fn negative_capacity_is_rejected() {
         let mut env = Environment::new_fake_for_test_with_thread();
-        let _ = CFArrayCreateMutable(
-            &mut env,
-            kCFAllocatorDefault,
-            -1,
-            ConstVoidPtr::null(),
-        );
+        let _ = CFArrayCreateMutable(&mut env, kCFAllocatorDefault, -1, ConstVoidPtr::null());
     }
+}
+
+#[test]
+fn phase3_bulk_range_export() {
+    assert!(crate::dyld::search_host_dylibs(|d| d.function_exports, "_CFArrayGetValues").is_some());
+}
+
+#[test]
+fn phase3_bulk_range_contents() {
+    use super::CFRange;
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let a = CFArrayCreateMutable(env, kCFAllocatorDefault, 3, ConstVoidPtr::null());
+    for v in [0x10, 0x20, 0x30] {
+        CFArrayAppendValue(env, a, ConstVoidPtr::from_bits(v));
+    }
+    let output = env.mem.calloc(12).cast::<ConstVoidPtr>();
+    CFArrayGetValues(
+        env,
+        a,
+        CFRange {
+            location: 1,
+            length: 2,
+        },
+        output,
+    );
+    CFArrayGetValues(
+        env,
+        a,
+        CFRange {
+            location: 3,
+            length: 0,
+        },
+        output,
+    );
+    assert_eq!(env.mem.read(output).to_bits(), 0x20);
+    assert_eq!(env.mem.read(output + 1).to_bits(), 0x30);
+    assert!(env.mem.read(output + 2).is_null());
+    crate::objc::release(env, a);
+    env.mem.free(output.cast());
 }

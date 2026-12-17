@@ -28,6 +28,8 @@ pub mod ui_table_view_controller;
 
 #[derive(Default)]
 struct UIViewControllerHostObject {
+    #[cfg(windows)]
+    launch_checked: bool,
     /// The root view.
     /// `UIView*`
     view: id,
@@ -54,6 +56,14 @@ struct UIViewControllerHostObject {
     covered_view: Option<(id, NSUInteger)>,
 }
 impl HostObject for UIViewControllerHostObject {}
+
+// A controller that first appeared in portrait is no longer launching on
+// later attachments either. Consume the opportunity before calling guest code.
+#[cfg(windows)]
+pub(crate) fn claim_first_mount(env: &mut Environment, controller: id) -> bool {
+    let host = env.objc.borrow_mut::<UIViewControllerHostObject>(controller);
+    !std::mem::replace(&mut host.launch_checked, true)
+}
 
 type UIModalTransitionStyle = NSInteger;
 
@@ -176,6 +186,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setView:(id)new_view { // UIView*
     let host_obj = env.objc.borrow_mut::<UIViewControllerHostObject>(this);
+    if host_obj.view == new_view { return; }
     let old_view = std::mem::replace(&mut host_obj.view, new_view);
     if old_view != nil {
         set_view_controller(env, old_view, nil);
@@ -187,15 +198,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, old_view);
 }
 - (id)view {
-    let view = env.objc.borrow_mut::<UIViewControllerHostObject>(this).view;
-    if view == nil {
+    if env.objc.borrow::<UIViewControllerHostObject>(this).view == nil {
         () = msg![env; this loadView];
-        let view = env.objc.borrow_mut::<UIViewControllerHostObject>(this).view;
         () = msg![env; this viewDidLoad];
-        view
-    } else {
-        view
     }
+    // The callback may replace or release the initially loaded view.
+    env.objc.borrow::<UIViewControllerHostObject>(this).view
 }
 
 // This is intentionally a pure state query: unlike -view, asking whether a
@@ -381,7 +389,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 // UIResponder implementation
 // From the Apple UIView docs regarding [UIResponder nextResponder]:
 // "UIViewController similarly implements the method
-// and returns its view’s superview."
+// and returns its viewÃ¢â‚¬â„¢s superview."
 // https://developer.apple.com/documentation/uikit/uiresponder/next?language=objc
 - (id)nextResponder {
     let view = msg![env; this view];
@@ -447,4 +455,92 @@ fn check_nib_exists(env: &mut Environment, bundle: id, nib_name: id) -> bool {
     let type_: id = get_static_str(env, "nib");
     let res: id = msg![env; bundle pathForResource:nib_name ofType:type_];
     res != nil
+}
+
+#[cfg(test)]
+pub(crate) const SWAP_TEST: ClassExports = objc_classes! {
+    (env, this, _cmd);
+    @implementation RootAppearanceProbe: UIViewController
+    - (())viewWillAppear:(bool)_animated {
+        let view: id = msg![env; this view];
+        let window: id = msg![env; view superview];
+        let mode: NSInteger = msg![env; view tag];
+        () = msg![env; view setTag:(mode + 10)];
+        if mode == 1 {
+            () = msg![env; window addSubview:view];
+        } else if mode == 2 {
+            () = msg![env; window setRootViewController:nil];
+        } else if mode == 3 {
+            let other: id = msg_class![env; UIView new];
+            () = msg![env; this setView:other];
+            release(env, other);
+        } else if mode == 4 {
+            let other: id = msg_class![env; UIView new];
+            let nested: id = msg_class![env; RootAppearanceProbe new];
+            () = msg![env; window addSubview:other];
+            () = msg![env; nested setView:other];
+            () = msg![env; window setRootViewController:nested];
+            release(env, nested);
+            release(env, other);
+        }
+    }
+    - (())viewDidAppear:(bool)_animated {
+        let view: id = msg![env; this view];
+        let tag: NSInteger = msg![env; view tag];
+        () = msg![env; view setTag:(tag + 100)];
+    }
+    @end
+    @implementation LaunchRotationProbe: UIViewController
+    - (())willRotateToInterfaceOrientation:(UIInterfaceOrientation)target duration:(f64)duration {
+        assert_eq!(target, 3);
+        assert_eq!(duration, 0.0);
+        let view: id = msg![env; this view];
+        let tag: NSInteger = msg![env; view tag];
+        if tag == 1 {
+            let replacement: id = msg_class![env; UIView new];
+            () = msg![env; this setView:replacement];
+            release(env, replacement);
+        } else {
+            () = msg![env; view setTag:11i32];
+        }
+    }
+    - (())didRotateFromInterfaceOrientation:(UIInterfaceOrientation)previous {
+        assert_eq!(previous, UIInterfaceOrientationPortrait);
+        let view: id = msg![env; this view];
+        let tag: NSInteger = msg![env; view tag];
+        assert_eq!(tag, 12);
+        () = msg![env; view setTag:13i32];
+    }
+    @end
+    @implementation PhaseEightReplacingController: UIViewController
+    - (())loadView {
+        let initial: id = msg_class![env; UIView new];
+        () = msg![env; this setView:initial];
+        release(env, initial);
+    }
+    - (())viewDidLoad {
+        let original: id = msg![env; this view];
+        let owner: id = msg![env; original superview];
+        assert_eq!(owner, nil);
+        let replacement: id = msg_class![env; UIView new];
+        () = msg![env; this setView:replacement];
+        release(env, replacement);
+    }
+    @end
+};
+
+#[cfg(test)]
+#[test]
+fn phase8_view_getter_returns_current_view_after_load_callback() {
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let controller: id = msg_class![env; PhaseEightReplacingController new];
+    let first: id = msg![env; controller view];
+    let second: id = msg![env; controller view];
+    assert_ne!(first, nil);
+    assert_eq!(first, second);
+    release(env, controller);
+    release(env, pool);
 }

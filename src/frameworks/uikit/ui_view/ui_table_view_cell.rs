@@ -64,6 +64,10 @@ fn init_common(env: &mut crate::Environment, this: id, reuse_identifier: id) -> 
     let content_view: id = msg_class![env; UIView new];
     let text_label: id = msg_class![env; UILabel new];
     let detail_text_label: id = msg_class![env; UILabel new];
+    // UILabel defaults to white here. The cell owns the row background.
+    let clear: id = msg_class![env; UIColor clearColor];
+    () = msg![env; text_label setBackgroundColor:clear];
+    () = msg![env; detail_text_label setBackgroundColor:clear];
     let image_view: id = msg_class![env; UIImageView new];
 
     () = msg![env; content_view addSubview:image_view];
@@ -261,17 +265,18 @@ pub const CLASSES: ClassExports = objc_classes! {
         size: CGSize { width: image_width - 8.0, height: (bounds.size.height - 8.0).max(0.0) },
     })];
     let accessory_width = if accessory_view == nil { 0.0 } else { 40.0 };
+    let single_line = env.objc.borrow::<UITableViewCellHostObject>(this).style == 0;
     let label_frame = CGRect {
         origin: CGPoint { x: image_width, y: 0.0 },
         size: CGSize {
             width: (bounds.size.width - image_width - accessory_width).max(0.0),
-            height: bounds.size.height / 2.0,
+            height: if single_line { bounds.size.height } else { bounds.size.height / 2.0 },
         },
     };
     () = msg![env; text_label setFrame:label_frame];
     () = msg![env; detail_text_label setFrame:(CGRect {
         origin: CGPoint { x: label_frame.origin.x, y: label_frame.size.height },
-        size: label_frame.size,
+        size: CGSize { width: label_frame.size.width, height: bounds.size.height - label_frame.size.height },
     })];
     if accessory_view != nil {
         () = msg![env; accessory_view setFrame:(CGRect {
@@ -307,6 +312,29 @@ mod tests {
         release(env, cell);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);
+    }
+
+    #[test]
+    fn phase8_default_cell_uses_clear_labels_and_full_height_for_title() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let cell: id = msg_class![env; UITableViewCell alloc];
+        let cell: id = msg![env; cell initWithStyle:0i32 reuseIdentifier:nil];
+        () = msg![env; cell layoutIfNeeded];
+        let title: id = msg![env; cell textLabel];
+        let detail: id = msg![env; cell detailTextLabel];
+        for label in [title, detail] {
+            let color: id = msg![env; label backgroundColor];
+            let cg: id = msg![env; color CGColor];
+            assert_eq!(crate::frameworks::core_graphics::cg_color::to_rgba(&env.objc, cg).3, 0.0);
+        }
+        let frame: CGRect = msg![env; title frame];
+        let height = frame.size.height;
+        assert_eq!(height, 44.0);
+        release(env, cell);
+        release(env, pool);
     }
 
     #[test]

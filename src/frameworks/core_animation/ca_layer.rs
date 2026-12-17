@@ -483,9 +483,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (CGColorRef)backgroundColor {
     if let Some(bg_color) = env.objc.borrow::<CALayerHostObject>(this).background_color {
-        let class = env.objc.get_known_class("_touchHLE_CGColor", &mut env.mem);
-        let obj = env.objc.alloc_object(class, Box::new(bg_color), &mut env.mem);
-        autorelease(env, obj)
+        bg_color.autoreleased_snapshot(env)
     } else {
         nil
     }
@@ -495,7 +493,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let new_color = if new_color_ref == nil {
         None
     } else {
-        Some(*env.objc.borrow::<CGColorHostObject>(new_color_ref))
+        Some(env.objc.borrow::<CGColorHostObject>(new_color_ref).layer_value())
     };
     let host_object = env.objc.borrow_mut::<CALayerHostObject>(this);
     host_object.background_color = new_color;
@@ -519,9 +517,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (CGColorRef)borderColor {
     if let Some(color) = env.objc.borrow::<CALayerHostObject>(this).border_color {
-        let class = env.objc.get_known_class("_touchHLE_CGColor", &mut env.mem);
-        let obj = env.objc.alloc_object(class, Box::new(color), &mut env.mem);
-        autorelease(env, obj)
+        color.autoreleased_snapshot(env)
     } else {
         nil
     }
@@ -530,7 +526,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let color = if new_color_ref == nil {
         None
     } else {
-        Some(*env.objc.borrow::<CGColorHostObject>(new_color_ref))
+        Some(env.objc.borrow::<CGColorHostObject>(new_color_ref).layer_value())
     };
     env.objc.borrow_mut::<CALayerHostObject>(this).border_color = color;
     // Storage and query semantics are implemented. Border compositing remains
@@ -596,8 +592,6 @@ pub const CLASSES: ClassExports = objc_classes! {
         ..
     } = env.objc.borrow_mut(this);
 
-    *gles_texture_is_up_to_date = false;
-
     // The app picker draws at the screen's real resolution, so its text is
     // sharp. For apps this is 1.
     let scale = env.window.as_ref().map_or(1.0, |window| window.ui_scale());
@@ -605,6 +599,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     // TODO: more correctly handle non-integer sizes?
     let int_width = (size.width * scale).round() as GuestUSize;
     let int_height = (size.height * scale).round() as GuestUSize;
+
+    // Hidden or transitional views can have an empty pixel extent. Defer
+    // bitmap drawing without dropping a previous backing store. A resize
+    // must still redraw even if needsDisplayOnBoundsChange is false.
+    if int_width == 0 || int_height == 0 {
+        env.objc.borrow_mut::<CALayerHostObject>(this).needs_display = true;
+        return;
+    }
+    *gles_texture_is_up_to_date = false;
 
     let need_new_context = cg_context.is_none_or(|existing|
             CGBitmapContextGetWidth(env, existing) != int_width ||
@@ -979,9 +982,7 @@ fn presentation_value(env: &mut Environment, layer: id, key_path: &str) -> id {
             msg_class![env; NSNumber numberWithFloat:value]
         }
         "backgroundColor" => presentation.background_color.map_or(nil, |color| {
-            let class = env.objc.get_known_class("_touchHLE_CGColor", &mut env.mem);
-            let object = env.objc.alloc_object(class, Box::new(color), &mut env.mem);
-            autorelease(env, object)
+            color.autoreleased_snapshot(env)
         }),
         _ => unreachable!("unsupported implicit animation key path {key_path:?}"),
     }
@@ -1007,6 +1008,46 @@ fn is_implicit_animation_enabled(env: &mut Environment, layer: id) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase6_empty_layer_defers_until_drawable_and_preserves_backing() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let delegate: id = msg_class![env; UIView new];
+        let layer: id = msg_class![env; CALayer new];
+        () = msg![env; layer setDelegate:delegate];
+        let resize = |env: &mut Environment, width: f32, height: f32| {
+            let mut rect = CGRect::default();
+            rect.size.width = width;
+            rect.size.height = height;
+            () = msg![env; layer setBounds:rect];
+            () = msg![env; layer displayIfNeeded];
+            env.objc.borrow::<CALayerHostObject>(layer).cg_context
+        };
+        () = msg![env; layer setNeedsDisplay];
+        for (w, h) in [(320.0, 0.0),(0.0, 480.0),(0.25, 9.0),(0.0, 0.0)] {
+            assert!(resize(env, w, h).is_none());
+            let dirty: bool = msg![env; layer needsDisplay];
+            assert!(dirty);
+        }
+        let backing = resize(env, 24.0, 11.0).unwrap();
+        assert_eq!(CGBitmapContextGetWidth(env, backing), 24);
+        assert_eq!(CGBitmapContextGetHeight(env, backing), 11);
+        let dirty: bool = msg![env; layer needsDisplay];
+        assert!(!dirty);
+        () = msg![env; layer setNeedsDisplay];
+        assert_eq!(resize(env, 24.0, 0.0),Some(backing));
+        assert_eq!(CGBitmapContextGetHeight(env, backing), 11);
+        let resized = resize(env, 16.0, 8.0).unwrap();
+        assert_eq!(CGBitmapContextGetWidth(env, resized), 16);
+        assert_eq!(CGBitmapContextGetHeight(env, resized), 8);
+        () = msg![env; layer setDelegate:nil];
+        release(env, layer);
+        release(env, delegate);
+        release(env, pool);
+    }
 
     #[test]
     fn contents_scale_defaults_to_one_and_round_trips() {

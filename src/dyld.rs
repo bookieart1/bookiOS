@@ -564,9 +564,23 @@ impl Dyld {
                     trampoline_ptr
                 );
                 trampoline_ptr
-            } else if search_host_dylibs(|dylib| dylib.constant_exports, name).is_some() {
-                // Skip the constants from DYLD_INFO because we already
-                // handle the consts when reading the __nl_symbol_ptr section
+            } else if let Some((_, template)) =
+                search_host_dylibs(|dylib| dylib.constant_exports, name)
+            {
+                // Block literals in __data can carry a direct bind on their
+                // isa word. No non-lazy pointer slot represents this address.
+                // Reuse the same stable markers as indirect references.
+                if offset == 0
+                    && matches!(
+                        name.as_str(),
+                        "__NSConcreteGlobalBlock"
+                            | "__NSConcreteStackBlock"
+                            | "__NSConcreteMallocBlock"
+                    )
+                {
+                    self.constants_to_link_later.push((ptr_ptr, template));
+                }
+                // Other constants are handled through __nl_symbol_ptr.
                 continue;
             } else {
                 unhandled_relocations
@@ -943,6 +957,41 @@ mod tests {
 
     fn diagnostic_test_function(_env: &mut Environment) -> u32 {
         0
+    }
+
+    #[test]
+    fn phase3_global_block_literal_is_linked_without_a_pointer_table() {
+        use crate::objc::{id, msg};
+        let mut e = Environment::new_fake_for_test_with_thread();
+        let env = &mut e;
+        let addr = env.mem.calloc(24).to_bits();
+        let literal: id = Ptr::from_bits(addr);
+        env.mem.write(Ptr::from_bits(addr + 4), 1u32 << 28);
+        let bin = MachO {
+            name: "global-block".into(),
+            dynamic_libraries: vec![],
+            sections: vec![],
+            exported_symbols: HashMap::new(),
+            external_relocations: vec![(addr, "__NSConcreteGlobalBlock".into())],
+            entry_point_pc: None,
+            text_segment_base: None,
+            last_segment_end: 0,
+        };
+        env.dyld
+            .do_non_lazy_linking(&bin, &[], &mut env.mem, &mut env.objc, None);
+        Dyld::do_late_linking(env);
+        let isa: id = env.mem.read(literal.cast::<id>());
+        assert!(!isa.is_null());
+        assert_eq!(isa, env.objc.block_marker(1));
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let copy: id = msg![env;literal copy];
+        assert_eq!(copy, literal);
+        () = msg![env;copy release];
+        assert_eq!(
+            env.mem.read::<u32, true>(Ptr::from_bits(addr + 4)),
+            1u32 << 28
+        );
     }
 
     #[test]

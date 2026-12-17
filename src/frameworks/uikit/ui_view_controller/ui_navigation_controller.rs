@@ -14,9 +14,56 @@ use crate::objc::{
 };
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::Environment;
+
+    thread_local! {
+        static APPEARANCE: std::cell::RefCell<Vec<(id, bool)>> = Default::default();
+    }
+    pub(crate) const PROBES: ClassExports = objc_classes! {
+    (env, this, _cmd);
+    @implementation PhaseSevenNavigationProbe: UIViewController
+    - (())viewWillAppear:(bool)_animated {
+        APPEARANCE.with(|v| v.borrow_mut().push((this, false)));
+    }
+    - (())viewDidAppear:(bool)_animated {
+        APPEARANCE.with(|v| v.borrow_mut().push((this, true)));
+    }
+    @end
+    };
+
+    #[test]
+    fn phase7_pop_redisplays_only_final_controller() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let nav: id = msg_class![env; UINavigationController alloc];
+        let bar: id = msg_class![env; UINavigationBar new];
+        env.objc.borrow_mut::<UINavigationControllerHostObject>(nav).navigation_bar = bar;
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let vc: id = msg_class![env; PhaseSevenNavigationProbe new];
+            let view: id = msg_class![env; UIView new];
+            () = msg![env; vc setView:view];
+            release(env, view);
+            super::super::set_navigation_controller(env, vc, nav);
+            env.objc.borrow_mut::<UINavigationControllerHostObject>(nav).navigation_stack.push(vc);
+            ids.push(vc);
+        }
+        APPEARANCE.with(|v| v.borrow_mut().clear());
+        let last: id = msg![env; nav popViewControllerAnimated:true];
+        assert_eq!(last, ids[3]);
+        let _: id = msg![env; nav popToRootViewControllerAnimated:false];
+        let unchanged: id = msg![env; nav popViewControllerAnimated:false];
+        assert_eq!(unchanged, nil);
+        APPEARANCE.with(|v| assert_eq!(v.borrow().as_slice(), &[
+            (ids[2], false), (ids[2], true), (ids[0], false), (ids[0], true)
+        ]));
+        release(env, nav);
+        release(env, pool);
+    }
 
     #[test]
     fn controller_observes_container_and_stable_navigation_bar_state() {
@@ -250,56 +297,17 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; this topViewController]
 }
 
-- (id)popViewControllerAnimated:(bool)_animated {
-    let controller = {
-        let stack = &mut env
-            .objc
-            .borrow_mut::<UINavigationControllerHostObject>(this)
-            .navigation_stack;
-        if stack.len() <= 1 {
-            return nil;
-        }
-        stack.pop().unwrap()
-    };
-    let view = env
-        .objc
-        .borrow::<super::UIViewControllerHostObject>(controller)
-        .view;
-    if view != nil {
-        () = msg![env; controller viewWillDisappear:false];
-        () = msg![env; view removeFromSuperview];
-        () = msg![env; controller viewDidDisappear:false];
-    }
-    super::set_navigation_controller(env, controller, nil);
-    let navigation_bar: id = msg![env; this navigationBar];
-    let _: id = msg![env; navigation_bar popNavigationItemAnimated:false];
-    autorelease(env, controller)
+- (id)popViewControllerAnimated:(bool)animated {
+    pop_controllers(env, this, animated, false).first().copied().unwrap_or(nil)
 }
 
 - (id)popToRootViewControllerAnimated:(bool)animated {
-    if env
-        .objc
-        .borrow::<UINavigationControllerHostObject>(this)
-        .navigation_stack
-        .len()
-        <= 1
-    {
+    let popped = pop_controllers(env, this, animated, true);
+    if popped.is_empty() {
         return nil;
     }
-
-    let mut popped = Vec::new();
-    while env
-        .objc
-        .borrow::<UINavigationControllerHostObject>(this)
-        .navigation_stack
-        .len()
-        > 1
-    {
-        let controller: id = msg![env; this popViewControllerAnimated:animated];
-        // popViewControllerAnimated: balances the stack's ownership with an
-        // autorelease. Retain once for the returned NSArray's ownership.
+    for &controller in &popped {
         retain(env, controller);
-        popped.push(controller);
     }
     let popped = ns_array::from_vec(env, popped);
     autorelease(env, popped)
@@ -390,3 +398,43 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+// Earlier controllers remain attached below the visible view on push. Notify
+// the one being revealed exactly once, even if multiple items are removed.
+fn pop_controllers(env: &mut crate::Environment, nav: id, animated: bool, root: bool) -> Vec<id> {
+    let (popped, destination) = {
+        let stack = &mut env.objc.borrow_mut::<UINavigationControllerHostObject>(nav).navigation_stack;
+        if stack.len() <= 1 {
+            return Vec::new();
+        }
+        let keep = if root { 1 } else { stack.len() - 1 };
+        let popped: Vec<id> = stack.drain(keep..).rev().collect();
+        (popped, stack[keep - 1])
+    };
+    let outgoing = popped[0];
+    let visible = env.objc.borrow::<super::UIViewControllerHostObject>(outgoing).view != nil;
+    if visible {
+        retain(env, destination);
+        let _: id = msg![env; destination view];
+        () = msg![env; outgoing viewWillDisappear:animated];
+        () = msg![env; destination viewWillAppear:animated];
+    }
+    let bar: id = msg![env; nav navigationBar];
+    for &controller in &popped {
+        let view = env.objc.borrow::<super::UIViewControllerHostObject>(controller).view;
+        if view != nil {
+            () = msg![env; view removeFromSuperview];
+        }
+        let _: id = msg![env; bar popNavigationItemAnimated:false];
+    }
+    if visible {
+        () = msg![env; outgoing viewDidDisappear:animated];
+        () = msg![env; destination viewDidAppear:animated];
+        release(env, destination);
+    }
+    for &controller in &popped {
+        super::set_navigation_controller(env, controller, nil);
+        autorelease(env, controller);
+    }
+    popped
+}

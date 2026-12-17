@@ -229,6 +229,10 @@ pub trait GLES {
         pointer: *const GLvoid,
     );
 
+    // Desktop point arrays need checked guest-memory access at draw time.
+    unsafe fn point_array_draw(&mut self, _mem:&crate::mem::Mem, _first:GLint,
+        _count:GLsizei, _indices:Option<(GLenum,usize)>) -> bool { false }
+
     // Drawing
     unsafe fn DrawArrays(&mut self, mode: GLenum, first: GLint, count: GLsizei);
     unsafe fn DrawElements(

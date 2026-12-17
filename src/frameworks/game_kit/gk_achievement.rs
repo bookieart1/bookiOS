@@ -25,7 +25,7 @@ struct BlockLiteral {
 }
 unsafe impl SafeRead for BlockLiteral {}
 
-fn not_authenticated_error(env: &mut Environment) -> id {
+pub(super) fn not_authenticated_error(env: &mut Environment) -> id {
     let domain = ns_string::get_static_str(env, GK_ERROR_DOMAIN);
     msg_class![env; NSError errorWithDomain:domain
                               code:GK_ERROR_NOT_AUTHENTICATED

@@ -210,6 +210,16 @@ pub fn lookup_imp_for_class(
             let selector_name = selector.as_str(&env.mem).to_owned();
 
             if receiver != nil {
+                // Only ordinary instance sends can enter this bounded forwarding
+                // path. Keep reflection, super sends and missing hooks strict.
+                if !is_super && !is_metaclass
+                    && !matches!(selector_name.as_str(), "methodSignatureForSelector:" | "forwardInvocation:")
+                    && env.objc.class_has_method_named(orig_class, "forwardInvocation:")
+                    && env.objc.class_has_method_named(orig_class, "methodSignatureForSelector:")
+                    && crate::frameworks::foundation::ns_invocation::try_forward_void(env, receiver, selector)
+                {
+                    return None;
+                }
                 env.diagnostic_dispatch_failure(receiver, orig_class, &selector_name);
                 panic!(
                     "{} {:?} ({}class \"{}\", {:?}){} does not respond to selector \"{}\"!",
@@ -384,7 +394,7 @@ fn objc_msgSend_inner(
     // Traverse the chain of superclasses to find the method implementation.
     let Some(imp) = lookup_imp_for_class(env, orig_class, selector, receiver, super2.is_some())
     else {
-        // This is a faked method, return nil.
+        // A handled void forward or a faked method has no result to pass back.
         env.cpu.regs_mut()[0..2].fill(0);
         env.diagnostic_end(diagnostic_call, false);
         return;

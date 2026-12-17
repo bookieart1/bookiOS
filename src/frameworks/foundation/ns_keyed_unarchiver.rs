@@ -82,10 +82,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     let new: id = msg![env; new initForReadingWithData:data];
     let root_key = get_static_str(env, NSKeyedArchiveRootObjectKey);
     let result: id = msg![env; new decodeObjectForKey:root_key];
-    autorelease(env, result)
+    // decodeObjectForKey: already balances the caller's reference.
+    // Release the owner of the UID cache, not the returned object again.
+    () = msg![env; new finishDecoding];
+    release(env, new);
+    result
 }
 
 // TODO: other init methods.
+
+- (bool)allowsKeyedCoding {
+    true
+}
 
 - (id)initForReadingWithData:(id)data { // NSData *
     if data == nil {
@@ -372,6 +380,19 @@ fn unarchive_key(env: &mut Environment, unarchiver: id, key: Uid) -> id {
             host_obj.current_key = old_current_key;
 
             new_object
+        }
+        Value::Data(bytes) => {
+            // A primitive UID entry has no $class or NS.data wrapper.
+            let bytes = bytes.clone();
+            let data: id = msg_class![env; NSData alloc];
+            if bytes.is_empty() {
+                msg![env; data init]
+            } else {
+                let len: GuestUSize = bytes.len().try_into().unwrap();
+                let buf = env.mem.alloc(len);
+                env.mem.bytes_at_mut(buf.cast(), len).copy_from_slice(&bytes);
+                msg![env; data initWithBytesNoCopy:buf length:len freeWhenDone:true]
+            }
         }
         Value::String(s) => {
             let s = s.to_string();

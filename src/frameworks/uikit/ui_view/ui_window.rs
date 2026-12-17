@@ -10,6 +10,45 @@
 //! - [Technical Q&A QA1688: Why won't my UIViewController rotate with the device?](https://developer.apple.com/library/archive/qa/qa1688/_index.html)
 
 use super::UIViewHostObject;
+
+fn still_mounted(env: &crate::Environment, window: id, vc: id, view: id) -> bool {
+    let host = env.objc.borrow::<UIViewHostObject>(view);
+    host.superview == window && host.view_controller == vc
+}
+
+#[cfg(windows)]
+fn notify_launch_rotation(
+    env: &mut crate::Environment, window: id, vc: id, view: id,
+    orientation: UIInterfaceOrientation,
+    transform: impl FnOnce(&mut crate::Environment),
+) {
+    if !still_mounted(env, window, vc, view) { return; }
+    // Both callbacks can enter arbitrary application code, including setView:
+    // and removeFromSuperview. Never transform a displaced root or send a
+    // completion to its successor.
+    retain(env, vc);
+    retain(env, view);
+    let sel = env.objc.register_host_selector(
+        "willRotateToInterfaceOrientation:duration:".into(), &mut env.mem);
+    let supported: bool = msg![env; vc respondsToSelector:sel];
+    if supported && still_mounted(env, window, vc, view) {
+        let duration = 0.0f64;
+        () = msg![env; vc willRotateToInterfaceOrientation:orientation duration:duration];
+    }
+    if still_mounted(env, window, vc, view) {
+        transform(env);
+    }
+    if still_mounted(env, window, vc, view) {
+        let sel = env.objc.register_host_selector(
+            "didRotateFromInterfaceOrientation:".into(), &mut env.mem);
+        let supported: bool = msg![env; vc respondsToSelector:sel];
+        if supported && still_mounted(env, window, vc, view) {
+            () = msg![env; vc didRotateFromInterfaceOrientation:UIInterfaceOrientationPortrait];
+        }
+    }
+    release(env, view);
+    release(env, vc);
+}
 use crate::dyld::{ConstantExports, HostConstant};
 use crate::frameworks::core_graphics::cg_affine_transform::CGAffineTransform;
 use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect};
@@ -40,6 +79,29 @@ pub struct State {
     /// Bounded launch-time evidence for games which create a window but never
     /// produce a visible frame. This is diagnostic only.
     diagnostic_transition_count: u8,
+    // The root setter can promote a view already mounted by a nib. Only its
+    // matching addSubview: may re-evaluate the initial orientation.
+    installing: Option<(id, id, id)>,
+}
+
+// UIInterfaceOrientation names describe the UI rather than the handset.
+// If either landscape is allowed, preserve the actual interface reported
+// by statusBarOrientation and the bundle. Keep the legacy behavior when
+// the controller imposes a particular direction unless opted in.
+fn controller_orientation(
+    device: crate::window::DeviceOrientation,
+    align: bool,
+    supports: [bool; 4],
+) -> UIInterfaceOrientation {
+    let align = align || supports == [false, false, true, true];
+    match device {
+        crate::window::DeviceOrientation::Portrait => UIInterfaceOrientationPortrait,
+        crate::window::DeviceOrientation::PortraitUpsideDown => UIInterfaceOrientationPortraitUpsideDown,
+        crate::window::DeviceOrientation::LandscapeLeft if align => UIInterfaceOrientationLandscapeRight,
+        crate::window::DeviceOrientation::LandscapeRight if align => UIInterfaceOrientationLandscapeLeft,
+        crate::window::DeviceOrientation::LandscapeLeft => UIInterfaceOrientationLandscapeLeft,
+        crate::window::DeviceOrientation::LandscapeRight => UIInterfaceOrientationLandscapeRight,
+    }
 }
 
 fn choose_initial_controller_orientation(
@@ -229,6 +291,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // TODO: post UIWindowDidBecomeVisibleNotification
     () = msg![env; this setHidden:false];
+    // Probe only. Early layout may call guest drawing before activation.
+    // Keep the normal post-activation pass in ui_application unchanged.
+    #[cfg(windows)]
+    if env.options.layout_visible_window {
+        () = msg![env; this layoutIfNeeded];
+    }
 }
 
 - (id)rootViewController {
@@ -248,7 +316,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
-    retain(env, controller);
+    // A nested installation can relinquish the window's ownership while
+    // the original setter is still inside guest code.
+    retain(env, controller); // root property
+    retain(env, controller); // setter transaction
     let entry = env
         .framework_state
         .uikit
@@ -264,12 +335,26 @@ pub const CLASSES: ClassExports = objc_classes! {
         let old_view: id = msg![env; old view];
         () = msg![env; old_view removeFromSuperview];
     }
-    if controller != nil {
+    let current = |env: &crate::Environment| {
+        env.framework_state.uikit.ui_view.ui_window.root_view_controllers
+            .contains(&(this, controller))
+    };
+    if controller != nil && current(env) {
         let view: id = msg![env; controller view];
-        let bounds: CGRect = msg![env; this bounds];
-        () = msg![env; view setFrame:bounds];
-        () = msg![env; this addSubview:view];
+        if view != nil && current(env) {
+            retain(env, view);
+            let bounds: CGRect = msg![env; this bounds];
+            () = msg![env; view setFrame:bounds];
+            if current(env) {
+                let state = &mut env.framework_state.uikit.ui_view.ui_window;
+                let saved = state.installing.replace((this, controller, view));
+                () = msg![env; this addSubview:view];
+                env.framework_state.uikit.ui_view.ui_window.installing = saved;
+            }
+            release(env, view);
+        }
     }
+    release(env, controller);
     release(env, old);
     log_startup_window_transition(env, "setRootViewController", this, controller);
 }
@@ -313,84 +398,137 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
-    // Below we treat a special case of adding view controller's view
-    // to a window, in order to generate display related notifications
-
-    if env.objc.borrow::<UIViewHostObject>(this).subviews.contains(&view) {
-        // For the case of existing view hidden by another view,
-        // we need to delay a below sequence up until obstructions are removed
-        log!("TODO: case of existing view hidden by another view for sending view[Will,Did]Appear");
+    let state = &mut env.framework_state.uikit.ui_view.ui_window;
+    let is_root = state.root_view_controllers.contains(&(this, view_controller));
+    let installing = is_root && state.installing == Some((this, view_controller, view));
+    if installing {
+        state.installing = None;
+    }
+    let host = env.objc.borrow::<UIViewHostObject>(view);
+    let attached = host.superview == this;
+    let appeared = attached && host.window_appearance;
+    if attached && !installing {
+        () = msg_super![env; this addSubview:view];
+        return;
     }
 
+    if attached {
+        let event = if appeared { "promote-visible-root" } else { "install-attached-root" };
+        log_startup_window_transition(env, event, this, view);
+    }
     let vc = view_controller;
-    () = msg![env; vc viewWillAppear:false];
-    () = msg_super![env; this addSubview:view];
-    () = msg![env; vc viewDidAppear:false];
-
-    // Support initial auto-rotation. UIKit starts launch layout in portrait,
-    // then, on iOS 5 and below, asks the visible controller which interface
-    // orientations it accepts before showing the window. The Info.plist
-    // orientation remains a launch hint, not the controller's final answer.
-    // FIXME: It's unclear when and where this auto-rotation is supposed to
-    //        happen. It must have something to do with mounting the view
-    //        controller to a window, so we do it here. QA1688 (see top of file)
-    //        mentions a breaking behaviour change in iOS 6 that makes
-    //        auto-rotation rely on rootViewController (a property only found in
-    //        iOS 6), so the current implementation is specific to iOS <= 5.
-    // FIXME: Are we supposed to notify the view somehow of the rotation?
-    // FIXME: The device orientation stored on env.window can come from one of
-    //        three places (user/default options, setStatusBarOrientation: etc,
-    //        Info.plist UIInterfaceOrientation etc). It's not clear if these
-    //        are really equivalent and should all trigger autorotation.
-    let current_orientation = match env.window.as_ref().unwrap().current_rotation() {
-        crate::window::DeviceOrientation::Portrait => UIInterfaceOrientationPortrait,
-        crate::window::DeviceOrientation::PortraitUpsideDown => UIInterfaceOrientationPortraitUpsideDown,
-        crate::window::DeviceOrientation::LandscapeLeft => UIInterfaceOrientationLandscapeLeft,
-        crate::window::DeviceOrientation::LandscapeRight => UIInterfaceOrientationLandscapeRight,
+    #[cfg(windows)]
+    let first = env.options.launch_rotation_events &&
+        crate::frameworks::uikit::ui_view_controller::claim_first_mount(env, vc);
+    // Claim an attached root before callbacks, including reentrant reorders.
+    // A newly attached view gets its flag after removal from the old parent.
+    if attached {
+        env.objc.borrow_mut::<UIViewHostObject>(view).window_appearance = true;
+    }
+    retain(env, vc);
+    retain(env, view);
+    let current = |env: &crate::Environment| {
+        let host = env.objc.borrow::<UIViewHostObject>(view);
+        host.view_controller == vc && (!is_root ||
+            env.framework_state.uikit.ui_view.ui_window.root_view_controllers
+                .contains(&(this, vc)))
     };
-    let supports = [
-        msg![env; vc shouldAutorotateToInterfaceOrientation:UIInterfaceOrientationPortrait],
-        msg![env; vc shouldAutorotateToInterfaceOrientation:UIInterfaceOrientationPortraitUpsideDown],
-        msg![env; vc shouldAutorotateToInterfaceOrientation:UIInterfaceOrientationLandscapeRight],
-        msg![env; vc shouldAutorotateToInterfaceOrientation:UIInterfaceOrientationLandscapeLeft],
-    ];
-    if let Some(orientation) =
-        choose_initial_controller_orientation(current_orientation, supports)
-    {
-        if orientation != current_orientation {
-            let application: id = msg_class![env; UIApplication sharedApplication];
-            () = msg![env; application setStatusBarOrientation:orientation];
-        }
-        if orientation != UIInterfaceOrientationPortrait {
-            log_dbg!("App requested autorotation; applying orientation transform to view {:?}.", view);
-            let transform = match orientation {
-                UIInterfaceOrientationPortraitUpsideDown => CGAffineTransform::make_rotation(-std::f32::consts::PI),
-                UIInterfaceOrientationLandscapeLeft => CGAffineTransform::make_rotation(-std::f32::consts::FRAC_PI_2),
-                UIInterfaceOrientationLandscapeRight => CGAffineTransform::make_rotation(std::f32::consts::FRAC_PI_2),
-                _ => unimplemented!(),
-            };
-
-            let window_frame: CGRect = msg![env; this frame];
-            log_dbg!("Window frame: {window_frame:?}");
-            let view_frame: CGRect = msg![env; view frame];
-            log_dbg!("Old view frame: {view_frame:?}");
-
-            () = msg![env; view setTransform:transform];
-
-            // Re-apply the view's old frame to compensate for the rotation
-            // effectively offseting its center position and changing the size.
-            // FIXME: I have no idea if this is how this should be solved, but
-            //        it works for DMC4 Refrain at least.
-
-            let view_frame: CGRect = msg![env; view frame];
-            log_dbg!("Old view frame after transform: {view_frame:?}");
-
-            () = msg![env; view setFrame:window_frame];
-
-            let view_frame: CGRect = msg![env; view frame];
-            log_dbg!("New view frame after re-applying old view frame: {view_frame:?}");
+    if !appeared {
+        () = msg![env; vc viewWillAppear:false];
+    }
+    if current(env) && (!attached || still_mounted(env, this, vc, view)) {
+        () = msg_super![env; this addSubview:view];
+        if !appeared && current(env) && still_mounted(env, this, vc, view) {
+            env.objc.borrow_mut::<UIViewHostObject>(view).window_appearance = true;
+            () = msg![env; vc viewDidAppear:false];
         }
     }
+    // Orientation queries also enter guest code. Keep both objects alive
+    // until the last callback and stop as soon as either has been replaced.
+    let mounted = |env: &crate::Environment| current(env) && still_mounted(env, this, vc, view);
+    let rotate = |env: &mut crate::Environment| {
+        if !mounted(env) || env.window.is_none() { return; }
+
+        // Support initial auto-rotation. UIKit starts launch layout in portrait,
+        // then, on iOS 5 and below, asks the visible controller which interface
+        // orientations it accepts before showing the window. The Info.plist
+        // orientation remains a launch hint, not the controller's final answer.
+        // FIXME: It's unclear when and where this auto-rotation is supposed to
+        //        happen. It must have something to do with mounting the view
+        //        controller to a window, so we do it here. QA1688 (see top of file)
+        //        mentions a breaking behaviour change in iOS 6 that makes
+        //        auto-rotation rely on rootViewController (a property only found in
+        //        iOS 6), so the current implementation is specific to iOS <= 5.
+        // FIXME: Are we supposed to notify the view somehow of the rotation?
+        // FIXME: The device orientation stored on env.window can come from one of
+        //        three places (user/default options, setStatusBarOrientation: etc,
+        //        Info.plist UIInterfaceOrientation etc). It's not clear if these
+        //        are really equivalent and should all trigger autorotation.
+        let device = env.window().current_rotation();
+        let mut supports = [false; 4];
+        for (slot, orientation) in supports.iter_mut().zip([
+            UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown,
+            UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationLandscapeLeft,
+        ]) {
+            *slot = msg![env; vc shouldAutorotateToInterfaceOrientation:orientation];
+            if !mounted(env) { return; }
+        }
+        let current_orientation = controller_orientation(
+            device, env.options.align_controller_orientation, supports,
+        );
+        if let Some(orientation) =
+            choose_initial_controller_orientation(current_orientation, supports)
+        {
+            if orientation != current_orientation {
+                let application: id = msg_class![env; UIApplication sharedApplication];
+                () = msg![env; application setStatusBarOrientation:orientation];
+                if !mounted(env) { return; }
+            }
+            // Opt-in experiment. Keep physical rotation and orientation events,
+            // but leave frame and transform to a self-rotating guest.
+            if orientation != UIInterfaceOrientationPortrait && !env.options.preserve_controller_geometry {
+                let apply_orientation = |env: &mut crate::Environment| {
+                    log_dbg!("App requested autorotation; applying orientation transform to view {:?}.", view);
+                    let transform = match orientation {
+                        UIInterfaceOrientationPortraitUpsideDown => CGAffineTransform::make_rotation(-std::f32::consts::PI),
+                        UIInterfaceOrientationLandscapeLeft => CGAffineTransform::make_rotation(-std::f32::consts::FRAC_PI_2),
+                        UIInterfaceOrientationLandscapeRight => CGAffineTransform::make_rotation(std::f32::consts::FRAC_PI_2),
+                        _ => unimplemented!(),
+                    };
+
+                    let window_frame: CGRect = msg![env; this frame];
+                    log_dbg!("Window frame: {window_frame:?}");
+                    let view_frame: CGRect = msg![env; view frame];
+                    log_dbg!("Old view frame: {view_frame:?}");
+
+                    () = msg![env; view setTransform:transform];
+                    if !mounted(env) { return; }
+
+                    // Re-apply the view's old frame to compensate for the rotation
+                    // effectively offseting its center position and changing the size.
+                    // FIXME: I have no idea if this is how this should be solved, but
+                    //        it works for DMC4 Refrain at least.
+
+                    let view_frame: CGRect = msg![env; view frame];
+                    log_dbg!("Old view frame after transform: {view_frame:?}");
+
+                    () = msg![env; view setFrame:window_frame];
+
+                    let view_frame: CGRect = msg![env; view frame];
+                    log_dbg!("New view frame after re-applying old view frame: {view_frame:?}");
+                };
+                #[cfg(windows)]
+                if first {
+                    notify_launch_rotation(env, this, vc, view, orientation, apply_orientation);
+                    return;
+                }
+                apply_orientation(env);
+            }
+        }
+    };
+    rotate(env);
+    release(env, view);
+    release(env, vc);
 }
 
 - (CGPoint)convertPoint:(CGPoint)point
@@ -506,6 +644,127 @@ pub const CONSTANTS: ConstantExports = &[
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn phase13_launch_events_are_once_and_stop_on_replacement_or_detach() {
+        use crate::frameworks::uikit::ui_view_controller::claim_first_mount;
+        let env = &mut crate::Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        for mode in 0..3i32 {
+            let window: id = msg_class![env; UIWindow new];
+            let child: id = msg_class![env; UIView new];
+            let vc: id = msg_class![env; LaunchRotationProbe new];
+            () = msg![env; window addSubview:child];
+            () = msg![env; vc setView:child];
+            () = msg![env; child setTag:mode];
+            let before: u32 = msg![env; child retainCount];
+            assert!(claim_first_mount(env, vc));
+            notify_launch_rotation(env, window, vc, child, 3, |env| {
+                assert_ne!(mode, 1);
+                let tag: i32 = msg![env; child tag];
+                assert_eq!(tag, 11);
+                if mode == 2 {
+                    () = msg![env; child removeFromSuperview];
+                } else {
+                    () = msg![env; child setTag:12i32];
+                }
+            });
+            let final_tag: i32 = msg![env; child tag];
+            assert_eq!(final_tag, [13, 1, 11][mode as usize]);
+            let after: u32 = msg![env; child retainCount];
+            assert_eq!(after + u32::from(mode != 0), before);
+            assert!(!claim_first_mount(env, vc));
+            for item in [vc, child, window] { release(env, item); }
+        }
+        () = msg![env; pool drain];
+    }
+
+    #[test]
+    fn phase16_root_appearance_survives_reorders_and_stops_on_replacement() {
+        let env = &mut crate::Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        for mode in 0..=5i32 {
+            // Give each fixture an independent 24-event diagnostic budget.
+            env.framework_state.uikit.ui_view.ui_window.diagnostic_transition_count = 0;
+            let window: id = msg_class![env; UIWindow new];
+            let view: id = msg_class![env; UIView new];
+            let vc: id = msg_class![env; RootAppearanceProbe new];
+            let before: u32 = msg![env; vc retainCount];
+            () = msg![env; view setTag:mode];
+            if mode != 5 { () = msg![env; window addSubview:view]; }
+            () = msg![env; vc setView:view];
+            // Mode 5 installs a controller that has already appeared.
+            if mode == 5 { () = msg![env; window addSubview:view]; }
+            () = msg![env; window setRootViewController:vc];
+            let root: id = msg![env; window rootViewController];
+            if mode == 4 {
+                assert!(root != nil && root != vc);
+                let replacement: id = msg![env; root view];
+                let tag: i32 = msg![env; replacement tag];
+                assert_eq!(tag, 110);
+            } else if mode == 2 {
+                assert_eq!(root, nil);
+            } else if mode == 3 {
+                let replacement: id = msg![env; vc view];
+                let tag: i32 = msg![env; replacement tag];
+                assert_eq!(tag, 0);
+            } else {
+                assert_eq!(root, vc);
+                () = msg![env; window setRootViewController:vc];
+                () = msg![env; window addSubview:view];
+            }
+            let state = &env.framework_state.uikit.ui_view.ui_window;
+            assert!(state.installing.is_none());
+            assert_eq!(state.diagnostic_transition_count, [3, 3, 4, 3, 5, 3][mode as usize]);
+            let tag: i32 = msg![env; view tag];
+            assert_eq!(tag, [110, 111, 12, 13, 14, 115][mode as usize]);
+            () = msg![env; window setRootViewController:nil];
+            let after: u32 = msg![env; vc retainCount];
+            assert_eq!(after, before);
+            for item in [vc, view, window] { release(env, item); }
+        }
+        () = msg![env; pool drain];
+    }
+
+    #[test]
+    fn phase11_readding_attached_view_preserves_geometry_and_ownership() {
+        let env = &mut crate::Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let window: id = msg_class![env; UIWindow new];
+        let child: id = msg_class![env; UIView new];
+        let other: id = msg_class![env; UIView new];
+        let vc: id = msg_class![env; UIViewController new];
+        () = msg![env; window addSubview:child];
+        () = msg![env; window addSubview:other];
+        () = msg![env; vc setView:child];
+        let transform = CGAffineTransform::make_rotation(0.25);
+        () = msg![env; child setTransform:transform];
+        let count: u32 = msg![env; child retainCount];
+        () = msg![env; window addSubview:child];
+        () = msg![env; window addSubview:child];
+        let after: CGAffineTransform = msg![env; child transform];
+        let parent: id = msg![env; child superview];
+        let final_count: u32 = msg![env; child retainCount];
+        assert_eq!(parent, window);
+        assert_eq!(count, final_count);
+        assert_eq!(env.objc.borrow::<UIViewHostObject>(window).subviews, [other, child]);
+        let (a,b) = (after.a, transform.a);
+        assert_eq!(a, b);
+        for item in [vc, other, child, window] {
+            release(env, item);
+        }
+        () = msg![env; pool drain];
+    }
+
     #[test]
     fn development_255_landscape_only_controller_selects_landscape_at_launch() {
         assert_eq!(
@@ -538,4 +797,61 @@ mod tests {
             Some(UIInterfaceOrientationLandscapeRight)
         );
     }
+}
+
+#[test]
+fn phase4_controller_agrees_with_status_and_info_plist() {
+    use crate::window::DeviceOrientation::*;
+    for (device,expected) in [(Portrait,UIInterfaceOrientationPortrait),(PortraitUpsideDown,UIInterfaceOrientationPortraitUpsideDown),(LandscapeLeft,UIInterfaceOrientationLandscapeRight),(LandscapeRight,UIInterfaceOrientationLandscapeLeft)] {
+        assert_eq!(controller_orientation(device, true, [true; 4]),expected);
+    }
+}
+
+#[test]
+fn phase10_either_landscape_preserves_the_device_interface() {
+    use crate::window::DeviceOrientation::*;
+    let both = [false, false, true, true];
+    for (device, expected) in [
+        (LandscapeLeft, UIInterfaceOrientationLandscapeRight),
+        (LandscapeRight, UIInterfaceOrientationLandscapeLeft),
+    ] {
+        let current = controller_orientation(device, false, both);
+        assert_eq!(current, expected);
+        assert_eq!(choose_initial_controller_orientation(current, both), Some(expected));
+    }
+    for device in [Portrait, PortraitUpsideDown] {
+        assert_eq!(controller_orientation(device, false, both),
+                   controller_orientation(device, true, both));
+    }
+    for mask in 0..16 {
+        let supports = std::array::from_fn(|i| mask & (1 << i) != 0);
+        if supports != both {
+            assert_eq!(controller_orientation(LandscapeLeft, false, supports),
+                       UIInterfaceOrientationLandscapeLeft);
+            assert_eq!(controller_orientation(LandscapeRight, false, supports),
+                       UIInterfaceOrientationLandscapeRight);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn phase12_rotation_event_probe_is_independent() {
+    let mut options = crate::options::Options::default();
+    assert!(!options.launch_rotation_events);
+    assert_eq!(options.parse_argument("--launch-rotation-events"), Ok(true));
+    assert!(options.launch_rotation_events);
+    assert!(!options.layout_visible_window && !options.preserve_controller_geometry);
+}
+
+#[cfg(windows)]
+#[test]
+fn phase10_visible_layout_is_explicit_and_independent() {
+    let mut options = crate::options::Options::default();
+    assert!(!options.layout_visible_window);
+    assert_eq!(options.parse_argument("--align-controller-orientation"), Ok(true));
+    assert!(!options.layout_visible_window);
+    assert_eq!(options.parse_argument("--layout-visible-window"), Ok(true));
+    assert!(options.layout_visible_window);
+    assert!(!options.preserve_controller_geometry);
 }

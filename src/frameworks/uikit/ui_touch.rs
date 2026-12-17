@@ -205,6 +205,7 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
     };
 
     let touches: id = msg_class![env; NSMutableSet allocWithZone:(MutVoidPtr::null())];
+    autorelease(env, touches);
 
     for (finger_id, coords) in map {
         let current_touches = &mut env.framework_state.uikit.ui_touch.current_touches;
@@ -216,6 +217,7 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
                 "Warning: New touch {:?} initiated but current touch did not end yet, treating as movement.",
                 finger_id
             );
+            release(env, pool);
             return handle_touches_move(env, HashMap::from([(finger_id, coords)]));
         }
 
@@ -252,6 +254,7 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
     }
 
     let all_touches: id = msg_class![env; NSMutableSet allocWithZone:(MutVoidPtr::null())];
+    autorelease(env, all_touches);
     for &touch in env
         .framework_state
         .uikit
@@ -374,6 +377,7 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
         // won't end up with an empty set.
         if let Entry::Vacant(e) = view_touches.entry(view) {
             let touches: id = msg_class![env; NSMutableSet allocWithZone:(MutVoidPtr::null())];
+            autorelease(env, touches);
             e.insert(touches);
         }
         let touches: id = *view_touches.get(&view).unwrap();
@@ -419,6 +423,7 @@ fn handle_touches_move(env: &mut Environment, map: HashMap<FingerId, Coords>) {
     };
 
     let touches: id = msg_class![env; NSMutableSet allocWithZone:(MutVoidPtr::null())];
+    autorelease(env, touches);
 
     // view to set of touches for this view
     let mut view_touches: HashMap<id, id> = HashMap::new();
@@ -485,6 +490,7 @@ fn handle_touches_move(env: &mut Environment, map: HashMap<FingerId, Coords>) {
 
         if let Entry::Vacant(e) = view_touches.entry(view) {
             let touches: id = msg_class![env; NSMutableSet allocWithZone:(MutVoidPtr::null())];
+            autorelease(env, touches);
             e.insert(touches);
         }
         let touches: id = *view_touches.get(&view).unwrap();
@@ -492,6 +498,7 @@ fn handle_touches_move(env: &mut Environment, map: HashMap<FingerId, Coords>) {
     }
 
     let all_touches: id = msg_class![env; NSMutableSet allocWithZone:(MutVoidPtr::null())];
+    autorelease(env, all_touches);
     for &touch in env
         .framework_state
         .uikit
@@ -529,10 +536,12 @@ fn handle_touches_up(env: &mut Environment, map: HashMap<FingerId, Coords>) {
     };
 
     let touches: id = msg_class![env; NSMutableSet allocWithZone:(MutVoidPtr::null())];
+    autorelease(env, touches);
 
     // We need to construct all touches set _BEFORE_ removing touches!
     // (as removed one are reported as the part of the event)
     let all_touches: id = msg_class![env; NSMutableSet allocWithZone:(MutVoidPtr::null())];
+    autorelease(env, all_touches);
     for &touch in env
         .framework_state
         .uikit
@@ -582,6 +591,7 @@ fn handle_touches_up(env: &mut Environment, map: HashMap<FingerId, Coords>) {
         if view != nil {
             if let Entry::Vacant(e) = view_touches.entry(view) {
                 let touches: id = msg_class![env; NSMutableSet allocWithZone:(MutVoidPtr::null())];
+                autorelease(env, touches);
                 e.insert(touches);
             }
             let touches: id = *view_touches.get(&view).unwrap();
@@ -684,5 +694,135 @@ mod development_256_tests {
         release(env, window);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack.cast());
+    }
+}
+
+#[cfg(test)]
+mod phase1_ownership {
+    use super::*;
+    use crate::frameworks::core_graphics::CGSize;
+
+    fn setup() -> (Environment,id,id) {
+        let mut e=Environment::new_fake_for_test_with_thread();
+        e.bundle.set_fake_identity_for_test();
+        let env=&mut e;
+        let stack=env.mem.alloc(0x4000).cast::<u8>();
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP]=(stack+0x4000).to_bits();
+        let _:id=msg_class![env; NSAutoreleasePool new];
+        let rect=CGRect{origin:CGPoint{x:0., y:0.},size:CGSize{width:320.,height:480.}};
+        let w:id=msg_class![env; UIWindow alloc];
+        let w:id=msg![env; w initWithFrame:rect];
+        let v:id=msg_class![env; UIView alloc];
+        let v:id=msg![env; v initWithFrame:rect];
+        ()=msg![env; v setMultipleTouchEnabled:true];
+        ()=msg![env; w addSubview:v];
+        ()=msg![env; w setHidden:false];
+        (e,w,v)
+    }
+    fn depth(env:&mut Environment)->usize{
+        crate::frameworks::foundation::ns_autorelease_pool::phase1_depth(env)
+    }
+    #[test]
+    fn phase14_reordered_target_stays_live_until_retained_event_dies() {
+        let (mut e, w, v) = setup();
+        let env = &mut e;
+        let finger = FingerId::Touch(12);
+        let at = |x| HashMap::from([(finger, (x, 35.0))]);
+        () = msg![env; v setTag:42i32];
+        // Assign after attachment so re-adding enters the controller reorder path.
+        let vc: id = msg_class![env; UIViewController new];
+        () = msg![env; vc setView:v];
+        let start = env.objc.get_refcount(v).get();
+        let inner: id = msg_class![env; NSAutoreleasePool new];
+        handle_event(env, Event::TouchesDown(at(25.0)));
+        let touch = env.framework_state.uikit.ui_touch.current_touches[&finger];
+        let set: id = msg_class![env; NSMutableSet new];
+        () = msg![env; set addObject:touch];
+        let event = ui_event::new_event(env, set);
+        release(env, set);
+        () = msg![env; w addSubview:v];
+        let found: id = msg![env; w viewWithTag:42i32];
+        assert_eq!(found, v);
+        handle_event(env, Event::TouchesMove(at(105.0)));
+        assert_eq!(env.framework_state.uikit.ui_touch.current_touches[&finger], touch);
+        let point: CGPoint = msg![env; touch locationInView:v];
+        assert_eq!(point, CGPoint { x: 105.0, y: 35.0 });
+        handle_event(env, Event::TouchesUp(at(105.0)));
+        let subset: id = msg![env; event touchesForView:v];
+        let count: NSUInteger = msg![env; subset count];
+        assert_eq!(count, 1);
+        release(env, inner);
+        assert_eq!(env.objc.borrow::<UITouchHostObject>(touch).view, v);
+        assert!(env.framework_state.uikit.ui_touch.current_touches.is_empty());
+        release(env, event);
+        assert!(env.objc.get_host_object(touch).is_none());
+        assert_eq!(env.objc.get_refcount(v).get(), start);
+        release(env, vc);
+    }
+
+    #[test]
+    fn phase1_duplicate_down_balances_pool(){
+        let (mut e,_,_)=setup();
+        let down=||Event::TouchesDown(HashMap::from([(FingerId::Mouse,(20.,30.))]));
+        handle_event(&mut e,down());
+        let n=depth(&mut e);
+        handle_event(&mut e,down());
+        assert_eq!(depth(&mut e),n);
+    }
+    #[test]
+    fn phase1_retained_event_owns_until_final_release(){
+        let(mut e,_,v)=setup();
+        let env=&mut e;
+        let pool:id=msg_class![env; NSAutoreleasePool new];
+        let touch:id=msg_class![env; UITouch alloc];
+        retain(env,v);
+        env.objc.borrow_mut::<UITouchHostObject>(touch).view=v;
+        let set:id=msg_class![env; NSMutableSet new];
+        ()=msg![env;set addObject:touch];
+        let event=ui_event::new_event(env,set);
+        release(env,set);
+        let subset:id=msg![env;event touchesForView:v];
+        let count:NSUInteger=msg![env;subset count];
+        assert_eq!(count,1);
+        retain(env,event);
+        autorelease(env,event);
+        release(env,pool);
+        assert_eq!(env.objc.get_refcount(touch).get(),2);
+        let live:id=msg![env;event allTouches];
+        assert_eq!(live,set);
+        release(env,event);
+        assert!(env.objc.get_host_object(event).is_none());
+        assert_eq!(env.objc.get_refcount(touch).get(),1);
+        release(env,touch);
+    }
+    #[test]
+    fn phase1_sustained_drag_taps_and_two_fingers(){
+        let(mut e,w,v)=setup();
+        let env=&mut e;
+        let counts=|e:&mut Environment| (e.objc.get_refcount(w).get(),e.objc.get_refcount(v).get());
+        let before=counts(env);
+        let mut leaked=0;
+        for j in 0..128 {
+            let f=FingerId::Touch(4);
+            let mut map=HashMap::from([(f,(25.,35.))]);
+            if j%2==0 {map.insert(FingerId::Touch(7),(55.,75.));}
+            handle_event(env,Event::TouchesDown(map.clone()));
+            let touch=env.framework_state.uikit.ui_touch.current_touches[&f];
+            assert_eq!(env.objc.borrow::<UITouchHostObject>(touch).view,v);
+            if j%4!=1 {
+                for x in 26..46 {
+                    map.insert(f,(x as f32,35.));
+                    handle_event(env,Event::TouchesMove(map.clone()));
+                }
+            }
+            if j==127 {()=msg![env;v removeFromSuperview];}
+            handle_event(env,Event::TouchesUp(map));
+            assert!(env.framework_state.uikit.ui_touch.current_touches.is_empty());
+            if env.objc.get_host_object(touch).is_some(){leaked+=1;}
+        }
+        ()=msg![env; w addSubview:v];
+        eprintln!("phase1 primary touches still alive={leaked}/128 window/view before={before:?} after={:?}",counts(env));
+        assert_eq!(leaked,0);
+        assert_eq!(counts(env),before);
     }
 }

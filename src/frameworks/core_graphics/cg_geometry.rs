@@ -15,9 +15,22 @@ use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant}
 use crate::mem::SafeRead;
 use crate::Environment;
 
+// Atlas exporters often omit the spaces emitted by Display. Keep the
+// delimiters mandatory while allowing whitespace around the numbers.
+fn braced(s: &str) -> Result<&str, ()> {
+    s.trim()
+        .strip_prefix('{')
+        .ok_or(())?
+        .strip_suffix('}')
+        .ok_or(())
+}
+
 fn parse_tuple(s: &str) -> Result<(f32, f32), ()> {
-    let (a, b) = s.split_once(", ").ok_or(())?;
-    Ok((a.parse().map_err(|_| ())?, b.parse().map_err(|_| ())?))
+    let (a, b) = braced(s)?.split_once(',').ok_or(())?;
+    Ok((
+        a.trim().parse().map_err(|_| ())?,
+        b.trim().parse().map_err(|_| ())?,
+    ))
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -45,7 +58,6 @@ impl GuestArg for CGPoint {
 impl std::str::FromStr for CGPoint {
     type Err = ();
     fn from_str(s: &str) -> Result<CGPoint, ()> {
-        let s = s.strip_prefix('{').ok_or(())?.strip_suffix('}').ok_or(())?;
         let (x, y) = parse_tuple(s)?;
         Ok(CGPoint { x, y })
     }
@@ -120,7 +132,6 @@ impl GuestArg for CGSize {
 impl std::str::FromStr for CGSize {
     type Err = ();
     fn from_str(s: &str) -> Result<CGSize, ()> {
-        let s = s.strip_prefix('{').ok_or(())?.strip_suffix('}').ok_or(())?;
         let (w, h) = parse_tuple(s)?;
         Ok(CGSize {
             width: w,
@@ -201,17 +212,12 @@ impl GuestArg for CGRect {
 impl std::str::FromStr for CGRect {
     type Err = ();
     fn from_str(s: &str) -> Result<CGRect, ()> {
-        let s = s
-            .strip_prefix("{{")
-            .ok_or(())?
-            .strip_suffix("}}")
-            .ok_or(())?;
-        let (a, b) = s.split_once("}, {").ok_or(())?;
-        let (x, y) = parse_tuple(a)?;
-        let (width, height) = parse_tuple(b)?;
+        let inner = braced(s)?;
+        let (origin, rest) = inner.split_at(inner.find('}').ok_or(())? + 1);
+        let size = rest.trim_start().strip_prefix(',').ok_or(())?;
         Ok(CGRect {
-            origin: CGPoint { x, y },
-            size: CGSize { width, height },
+            origin: origin.parse()?,
+            size: size.parse()?,
         })
     }
 }
@@ -401,6 +407,20 @@ fn CGRectInset(_env: &mut Environment, rect: CGRect, dx: CGFloat, dy: CGFloat) -
     res
 }
 
+// Preserve the covered area. Each negative extent shifts just its own
+// axis to the opposite edge. Zero-sized axes and CGRectNull are unchanged.
+fn CGRectStandardize(_env: &mut Environment, mut rect: CGRect) -> CGRect {
+    if rect.size.width < 0.0 {
+        rect.origin.x += rect.size.width;
+        rect.size.width = -rect.size.width;
+    }
+    if rect.size.height < 0.0 {
+        rect.origin.y += rect.size.height;
+        rect.size.height = -rect.size.height;
+    }
+    rect
+}
+
 pub(super) fn CGRectIntegral(_env: &mut Environment, rect: CGRect) -> CGRect {
     if rect == CGRectNull {
         return rect;
@@ -443,6 +463,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGRectIsNull(_)),
     export_c_func!(CGRectOffset(_, _, _)),
     export_c_func!(CGRectInset(_, _, _)),
+    export_c_func!(CGRectStandardize(_)),
     export_c_func!(CGRectIntegral(_)),
 ];
 

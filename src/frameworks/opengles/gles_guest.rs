@@ -253,8 +253,11 @@ fn glGetIntegerv(env: &mut Environment, pname: GLenum, params: MutPtr<GLint>) {
 }
 fn glGetPointerv(env: &mut Environment, pname: GLenum, params: MutPtr<ConstVoidPtr>) {
     use crate::gles::gles1_on_gl2::{ArrayInfo, ARRAYS};
-    let &ArrayInfo { buffer_binding, .. } =
-        ARRAYS.iter().find(|info| info.pointer == pname).unwrap();
+    let buffer_binding = if pname == 0x898c { 0x8b9f } else {
+        let &ArrayInfo { buffer_binding, .. } =
+            ARRAYS.iter().find(|info| info.pointer == pname).unwrap();
+        buffer_binding
+    };
     with_ctx_and_mem(env, |gles, mem| {
         // params always points to just one pointer for this function
         let mut host_pointer_or_offset = std::ptr::null();
@@ -301,11 +304,27 @@ fn glFinish(env: &mut Environment) {
 fn glFlush(env: &mut Environment) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.Flush() })
 }
+// Preserve the historical GPU profile by default. Only offer the limited
+// extension in the opt-in experiment on a driver advertising suitable support.
+fn supports_limited_npot(extensions: &[u8]) -> bool {
+    extensions.split(|c| c.is_ascii_whitespace()).any(|token| matches!(token,
+        b"GL_APPLE_texture_2D_limited_npot" | b"GL_ARB_texture_non_power_of_two" | b"GL_OES_texture_npot"))
+}
+
+#[test]
+fn phase4_npot_exact_capability_tokens() {
+    assert!(supports_limited_npot(b"GL_X GL_ARB_texture_non_power_of_two GL_B"));
+    assert!(supports_limited_npot(b"GL_APPLE_texture_2D_limited_npot"));
+    assert!(!supports_limited_npot(b"GL_OES_texture_npot_extra GL_APPLE_texture_max_level"));
+    assert!(!supports_limited_npot(b""));
+}
+
 fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
     let res = if let Some(&str) = env.framework_state.opengles.strings_cache.get(&name) {
         str
     } else {
-        let new_str = with_ctx_and_mem(env, |_gles, mem| {
+        let limited = env.options.limited_npot && name == gles11::EXTENSIONS;
+        let new_str = with_ctx_and_mem(env, |gles, mem| {
             // Those values are extracted from the iPod touch 2nd gen, iOS 4.2.1
             let s: &[u8] = match name {
                 gles11::VENDOR => {
@@ -322,6 +341,17 @@ fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
                 }
                 _ => unreachable!(),
             };
+            if limited {
+                let ptr = unsafe { gles.GetString(gles11::EXTENSIONS) };
+                if !ptr.is_null() && supports_limited_npot(unsafe {
+                    std::ffi::CStr::from_ptr(ptr.cast()).to_bytes()
+                }) {
+                    let mut profile = s.to_vec();
+                    profile.extend_from_slice(b" GL_APPLE_texture_2D_limited_npot ");
+                    log!("Limited non-power-of-two texture profile enabled");
+                    return mem.alloc_and_write_cstr(&profile).cast_const();
+                }
+            }
             mem.alloc_and_write_cstr(s).cast_const()
         });
         env.framework_state
@@ -964,12 +994,14 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
         .framework_state
         .opengles
         .take_input_draw_diagnostic();
-    with_ctx_and_mem(env, |gles, _mem| unsafe {
+    with_ctx_and_mem(env, |gles, mem| unsafe {
         if let Some(sample) = diagnostic_sample {
             log_input_draw_state(gles, sample, "glDrawArrays", mode, count, first as u32);
         }
         let fog_state_backup = clamp_fog_state_values(gles);
-        gles.DrawArrays(mode, first, count);
+        if mode != gles11::POINTS || !gles.point_array_draw(mem, first, count, None) {
+            gles.DrawArrays(mode, first, count);
+        }
         restore_fog_state_values(gles, fog_state_backup);
     })
 }
@@ -1012,7 +1044,9 @@ fn glDrawElements(
             indices,
             gles11::ELEMENT_ARRAY_BUFFER_BINDING,
         );
-        gles.DrawElements(mode, count, type_, indices);
+        if mode != gles11::POINTS || !gles.point_array_draw(mem, 0, count, Some((type_, indices as usize))) {
+            gles.DrawElements(mode, count, type_, indices);
+        }
         restore_fog_state_values(gles, fog_state_backup);
     })
 }

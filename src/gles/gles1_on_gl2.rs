@@ -140,6 +140,24 @@ fn is_matrix_palette_array(array: GLenum) -> bool {
     array == gl21::MATRIX_INDEX_ARRAY_ARB || array == gl21::WEIGHT_ARRAY_ARB
 }
 
+// This adapter rejects enabling matrix palettes, so they are always off.
+// Disabling an already disabled guest capability must not issue an invalid
+// enum on desktop drivers without ARB_matrix_palette. If enable is implemented,
+// this rule and the presentation state backup must change together.
+fn always_disabled_palette(cap: GLenum) -> bool {
+    cap == gl21::MATRIX_PALETTE_ARB
+}
+
+#[test]
+fn phase11_palette_reset_is_limited_to_the_disabled_capability() {
+    assert!(always_disabled_palette(0x8840));
+    assert!(!CAPABILITIES.contains(&0x8840));
+    assert!(!GET_PARAMS.contains(0x8840));
+    for cap in [0x8841, gl21::MATRIX_INDEX_ARRAY_ARB, gl21::WEIGHT_ARRAY_ARB, gl21::BLEND] {
+        assert!(!always_disabled_palette(cap));
+    }
+}
+
 /// Table of `glGet` parameters shared by OpenGL ES 1.1 and OpenGL 2.1.
 const GET_PARAMS: ParamTable = ParamTable(&[
     (gl21::ACTIVE_TEXTURE, ParamType::Int, 1),
@@ -410,7 +428,10 @@ const TEX_PARAMS: ParamTable = ParamTable(&[
 const UNSUPPORTED_TEX_PARAMS: ParamTable =
     ParamTable(&[(gl21::TEXTURE_MAX_LEVEL, ParamType::Float, 1)]);
 
+mod points;
 pub struct GLES1OnGL2State {
+    point_sizes: points::Sizes,
+    inactive_sizes: std::collections::HashMap<GLuint, points::Sizes>,
     /// An error this layer raised itself, which glGetError() returns before
     /// any from the underlying OpenGL.
     pending_error: Option<GLenum>,
@@ -424,6 +445,36 @@ pub struct GLES1OnGL2Context {
     state: GLES1OnGL2State,
     is_loaded: bool,
 }
+// The generated GL 2.1 table only has APPLE VAO slots. On Windows,
+// resolve all four from one namespace, with matching signatures. Never mix
+// families within a context or report success for a missing operation.
+fn load_desktop_gl(mut get: impl FnMut(&'static str) -> *const std::ffi::c_void) {
+    #[cfg(windows)]
+    {
+        let apple = [
+            "glBindVertexArrayAPPLE", "glDeleteVertexArraysAPPLE",
+            "glGenVertexArraysAPPLE", "glIsVertexArrayAPPLE",
+        ];
+        let core = [
+            "glBindVertexArray", "glDeleteVertexArrays",
+            "glGenVertexArrays", "glIsVertexArray",
+        ];
+        let mut vao = apple.map(&mut get);
+        if vao.iter().any(|p| p.is_null()) {
+            let alternative = core.map(&mut get);
+            if alternative.iter().all(|p| !p.is_null()) {
+                vao = alternative;
+            }
+        }
+        gl21::load_with(|name| match apple.iter().position(|&s| s == name) {
+            Some(i) => vao[i],
+            None => get(name),
+        });
+    }
+    #[cfg(not(windows))]
+    gl21::load_with(get);
+}
+
 impl GLESContext for GLES1OnGL2Context {
     fn description() -> &'static str {
         "OpenGL ES 1.1 via touchHLE GLES1-on-GL2 layer"
@@ -433,6 +484,8 @@ impl GLESContext for GLES1OnGL2Context {
         Ok(Self {
             gl_ctx: window.create_gl_context(GLVersion::GL21Compat)?,
             state: GLES1OnGL2State {
+                point_sizes: Default::default(),
+                inactive_sizes: Default::default(),
                 pending_error: None,
                 pointer_is_fixed_point: [false; ARRAYS.len()],
                 fixed_point_texture_units: HashSet::new(),
@@ -455,7 +508,7 @@ impl GLESContext for GLES1OnGL2Context {
         unsafe {
             window.make_gl_context_current(&self.gl_ctx);
         }
-        gl21::load_with(|s| window.gl_get_proc_address(s));
+        load_desktop_gl(|s| window.gl_get_proc_address(s));
         self.is_loaded = true;
 
         Box::new(GLES1OnGL2 {
@@ -475,7 +528,7 @@ impl GLESContext for GLES1OnGL2Context {
         }
 
         make_current_fn(&self.gl_ctx);
-        gl21::load_with(loader_fn);
+        load_desktop_gl(loader_fn);
         self.is_loaded = true;
 
         Box::new(GLES1OnGL2 {
@@ -746,12 +799,19 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::Enable(cap);
     }
     unsafe fn IsEnabled(&mut self, cap: GLenum) -> GLboolean {
+        if always_disabled_palette(cap) {
+            return gl21::FALSE;
+        }
+        if cap == points::ARRAY { return self.state.point_sizes.enabled as _; }
         assert!(
             CAPABILITIES.contains(&cap) || ARRAYS.iter().any(|&ArrayInfo { name, .. }| name == cap)
         );
         gl21::IsEnabled(cap)
     }
     unsafe fn Disable(&mut self, cap: GLenum) {
+        if always_disabled_palette(cap) {
+            return;
+        }
         if CAPABILITIES.contains(&cap) {
             log_dbg!("glDisable{:#x}", cap);
         } else if ARRAYS.iter().any(|&ArrayInfo { name, .. }| name == cap) {
@@ -769,6 +829,7 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::ClientActiveTexture(texture);
     }
     unsafe fn EnableClientState(&mut self, array: GLenum) {
+        if array == points::ARRAY { self.state.point_sizes.enabled = true; return; }
         if CAPABILITIES.contains(&array) {
             log_dbg!(
                 "Tolerating glEnableClientState({:#x}) of a capability",
@@ -783,6 +844,7 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::EnableClientState(array);
     }
     unsafe fn DisableClientState(&mut self, array: GLenum) {
+        if array == points::ARRAY { self.state.point_sizes.enabled = false; return; }
         if CAPABILITIES.contains(&array) {
             log_dbg!(
                 "Tolerating glDisableClientState({:#x}) of a capability",
@@ -797,6 +859,7 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::DisableClientState(array);
     }
     unsafe fn GetBooleanv(&mut self, pname: GLenum, params: *mut GLboolean) {
+        if let Some(v) = self.state.point_sizes.param(pname) { *params=(v!=0) as _; return; }
         if self.reject_es2_only_get_param("glGetBooleanv", pname) {
             return;
         }
@@ -822,6 +885,7 @@ impl GLES for GLES1OnGL2<'_> {
     }
     // TODO: GetFixedv
     unsafe fn GetFloatv(&mut self, pname: GLenum, params: *mut GLfloat) {
+        if let Some(v) = self.state.point_sizes.param(pname) { *params=v as _; return; }
         if self.reject_es2_only_get_param("glGetFloatv", pname) {
             return;
         }
@@ -834,6 +898,7 @@ impl GLES for GLES1OnGL2<'_> {
         }
     }
     unsafe fn GetIntegerv(&mut self, pname: GLenum, params: *mut GLint) {
+        if let Some(v) = self.state.point_sizes.param(pname) { *params=v; return; }
         if self.reject_es2_only_get_param("glGetIntegerv", pname) {
             return;
         }
@@ -863,6 +928,7 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::GetTexEnvfv(target, pname, params);
     }
     unsafe fn GetPointerv(&mut self, pname: GLenum, params: *mut *const GLvoid) {
+        if pname == points::POINTER { *params=self.state.point_sizes.pointer as _; return; }
         assert!(ARRAYS
             .iter()
             .any(|&ArrayInfo { pointer, .. }| pname == pointer));
@@ -1126,9 +1192,20 @@ impl GLES for GLES1OnGL2<'_> {
         stride: GLsizei,
         pointer: *const GLvoid,
     ) {
-        unimplemented!(
-            "GL_POINT_SIZE_ARRAY_OES on the desktop compatibility backend: type={type_:#x} stride={stride} pointer={pointer:p}"
-        )
+        if !matches!(type_, gl21::FLOAT | gles11::FIXED) {
+            self.state.pending_error.get_or_insert(gl21::INVALID_ENUM);
+            return;
+        }
+        if stride < 0 {
+            self.state.pending_error.get_or_insert(gl21::INVALID_VALUE);
+            return;
+        }
+        let mut buffer = 0;
+        gl21::GetIntegerv(gl21::ARRAY_BUFFER_BINDING, &mut buffer);
+        self.state.point_sizes = points::Sizes {
+            enabled: self.state.point_sizes.enabled, format:type_, stride,
+            pointer:pointer as usize, buffer:buffer as _,
+        };
     }
     unsafe fn PointParameterf(&mut self, pname: GLenum, param: GLfloat) {
         gl21::PointParameterf(pname, param)
@@ -1272,6 +1349,14 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::GenBuffers(n, buffers)
     }
     unsafe fn DeleteBuffers(&mut self, n: GLsizei, buffers: *const GLuint) {
+        for i in 0..n {
+            let deleted = *buffers.add(i as usize);
+            if deleted == 0 { continue; }
+            self.state.inactive_sizes.retain(|_, sizes| sizes.buffer != deleted);
+            if deleted == self.state.point_sizes.buffer {
+                self.state.point_sizes = Default::default();
+            }
+        }
         gl21::DeleteBuffers(n, buffers)
     }
     unsafe fn BindBuffer(&mut self, target: GLenum, buffer: GLuint) {
@@ -1407,6 +1492,8 @@ impl GLES for GLES1OnGL2<'_> {
     // the current matrix mode while copying the model-view matrix into the
     // currently selected palette matrix.
     unsafe fn CurrentPaletteMatrixOES(&mut self, matrix_palette_index: GLuint) {
+        #[cfg(windows)]
+        assert!(gl21::CurrentPaletteMatrixARB::is_loaded(), "Windows GL entry unavailable: glCurrentPaletteMatrixARB");
         gl21::CurrentPaletteMatrixARB(matrix_palette_index as GLint)
     }
     unsafe fn LoadPaletteFromModelViewMatrixOES(&mut self) {
@@ -1425,6 +1512,8 @@ impl GLES for GLES1OnGL2<'_> {
         stride: GLsizei,
         pointer: *const GLvoid,
     ) {
+        #[cfg(windows)]
+        assert!(gl21::MatrixIndexPointerARB::is_loaded(), "Windows GL entry unavailable: glMatrixIndexPointerARB");
         gl21::MatrixIndexPointerARB(size, type_, stride, pointer)
     }
     unsafe fn WeightPointerOES(
@@ -1434,11 +1523,21 @@ impl GLES for GLES1OnGL2<'_> {
         stride: GLsizei,
         pointer: *const GLvoid,
     ) {
+        #[cfg(windows)]
+        assert!(gl21::WeightPointerARB::is_loaded(), "Windows GL entry unavailable: glWeightPointerARB");
         gl21::WeightPointerARB(size, type_, stride, pointer)
+    }
+
+    unsafe fn point_array_draw(&mut self, mem:&crate::mem::Mem, first:GLint, count:GLsizei,
+        indices:Option<(GLenum,usize)>) -> bool {
+        if !self.state.point_sizes.enabled { return false; }
+        self.draw_points(Some(mem), first, count, indices);
+        true
     }
 
     // Drawing
     unsafe fn DrawArrays(&mut self, mode: GLenum, first: GLint, count: GLsizei) {
+        if mode == gl21::POINTS && self.state.point_sizes.enabled { return self.draw_points(None, first, count, None); }
         assert!([
             gl21::POINTS,
             gl21::LINE_STRIP,
@@ -1463,6 +1562,7 @@ impl GLES for GLES1OnGL2<'_> {
         type_: GLenum,
         indices: *const GLvoid,
     ) {
+        if mode == gl21::POINTS && self.state.point_sizes.enabled { return self.draw_points(None, 0, count, Some((type_,indices as usize))); }
         assert!([
             gl21::POINTS,
             gl21::LINE_STRIP,
@@ -2192,15 +2292,33 @@ impl GLES for GLES1OnGL2<'_> {
 
     // OES_vertex_array_object -> APPLE_vertex_array_object
     unsafe fn BindVertexArrayOES(&mut self, array: GLuint) {
-        gl21::BindVertexArrayAPPLE(array)
+        #[cfg(windows)]
+        assert!(gl21::BindVertexArrayAPPLE::is_loaded(), "Windows GL entry unavailable: glBindVertexArrayAPPLE");
+        let old = points::active_array();
+        gl21::BindVertexArrayAPPLE(array);
+        self.switch_point_array(old);
     }
     unsafe fn DeleteVertexArraysOES(&mut self, n: GLsizei, arrays: *const GLuint) {
-        gl21::DeleteVertexArraysAPPLE(n, arrays)
+        #[cfg(windows)]
+        assert!(gl21::DeleteVertexArraysAPPLE::is_loaded(), "Windows GL entry unavailable: glDeleteVertexArraysAPPLE");
+        let old = points::active_array();
+        gl21::DeleteVertexArraysAPPLE(n, arrays);
+        self.switch_point_array(old);
+        for i in 0..n {
+            let name = *arrays.add(i as usize);
+            if name != 0 {
+                self.state.inactive_sizes.remove(&name);
+            }
+        }
     }
     unsafe fn GenVertexArraysOES(&mut self, n: GLsizei, arrays: *mut GLuint) {
+        #[cfg(windows)]
+        assert!(gl21::GenVertexArraysAPPLE::is_loaded(), "Windows GL entry unavailable: glGenVertexArraysAPPLE");
         gl21::GenVertexArraysAPPLE(n, arrays)
     }
     unsafe fn IsVertexArrayOES(&mut self, array: GLuint) -> GLboolean {
+        #[cfg(windows)]
+        assert!(gl21::IsVertexArrayAPPLE::is_loaded(), "Windows GL entry unavailable: glIsVertexArrayAPPLE");
         gl21::IsVertexArrayAPPLE(array)
     }
 

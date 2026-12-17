@@ -74,6 +74,9 @@ fn parse_signature(
     env: &mut Environment,
     sig: ConstPtr<u8>,
 ) -> (ConstPtr<u8>, Vec<(ConstPtr<u8>, GuestUSize)>) {
+    // A structure return needs an implicit destination pointer. The new
+    // value layout is supported only in argument position.
+    assert_ne!(env.mem.read(sig), b'{', "unsupported method structure return");
     // first parse return type and total size in bytes
     let (scanned, return_type_idx, total_size) = parse_signature_inner(env, sig);
     let return_type_str: ConstPtr<u8> = env.mem.calloc(return_type_idx + 1).cast().cast_const();
@@ -105,10 +108,54 @@ fn parse_signature(
     (return_type_str, res)
 }
 
+// Struct pointers have ordinary pointer ABI regardless of the layout of
+// their pointee. Preserve the type spelling and leave trailing offsets out
+// of the encoding. Never descend into a recursive struct definition.
+fn struct_pointer_extent(bytes: &[u8]) -> Option<usize> {
+    if !bytes.starts_with(b"^{") {
+        return None;
+    }
+    let mut depth = 0;
+    let mut quoted = false;
+    for (i, &c) in bytes.iter().enumerate().skip(1) {
+        match c {
+            b'"' => quoted = !quoted,
+            b'{' if !quoted => depth += 1,
+            b'}' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn parse_signature_inner(env: &mut Environment, curr: ConstPtr<u8>) -> (GuestUSize, u32, u32) {
     let mut idx = 0;
     let c = env.mem.read(curr);
     match c {
+        b'^' | b'{' if c == b'{' || env.mem.read(curr + 1) == b'{' => {
+            let bytes = env.mem.cstr_at(curr);
+            let extent = if c == b'{' {
+                let point = b"{CGPoint=ff}";
+                assert!(bytes.starts_with(point), "unsupported method structure argument");
+                point.len() as u32
+            } else {
+                struct_pointer_extent(bytes).expect("unterminated struct pointer encoding") as u32
+            };
+            idx = extent;
+            let mut offset: u32 = 0;
+            while let digit @ b'0'..=b'9' = env.mem.read(curr + idx) {
+                offset = offset.checked_mul(10)
+                    .and_then(|n| n.checked_add((digit - b'0') as u32))
+                    .expect("method argument offset overflow");
+                idx += 1;
+            }
+            (idx, extent, offset)
+        }
         b'^' => {
             // pointer
             let (scanned, read, size) = parse_signature_inner(env, curr + 1);
@@ -285,6 +332,13 @@ pub const FUNCTIONS: FunctionExports = &[export_c_func!(NSGetSizeAndAlignment(_,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase2_struct_pointer_requires_terminator() {
+        assert_eq!(struct_pointer_extent(b"^{Missing={Pair=ff}8@12"), None);
+        assert_eq!(struct_pointer_extent(b"{Value=ii}8"), None);
+        assert_eq!(struct_pointer_extent(b"^{A}8@12"), Some(4));
+    }
 
     #[test]
     fn size_and_alignment_handles_nested_types() {

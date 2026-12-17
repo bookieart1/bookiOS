@@ -74,13 +74,21 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ui_view::ui_progress_view::CLASSES,
         ui_view::ui_scroll_view::CLASSES,
         ui_view::ui_scroll_view::ui_table_view::CLASSES,
+        #[cfg(test)]
+        ui_view::ui_scroll_view::ui_table_view::TABLE_SOURCE,
         ui_view::ui_scroll_view::ui_text_view::CLASSES,
         ui_view::ui_table_view_cell::CLASSES,
         ui_view::ui_toolbar::CLASSES,
         ui_view::ui_web_view::CLASSES,
+        #[cfg(test)]
+        ui_view::ui_control::ui_text_field::RETURN_TEST,
         ui_view::ui_window::CLASSES,
         ui_view_controller::CLASSES,
         ui_view_controller::ui_navigation_controller::CLASSES,
+        #[cfg(test)]
+        ui_view_controller::ui_navigation_controller::tests::PROBES,
+        #[cfg(test)]
+        ui_view_controller::SWAP_TEST,
         ui_view_controller::ui_table_view_controller::CLASSES,
     ],
     constant_exports: &[

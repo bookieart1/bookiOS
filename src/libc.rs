@@ -138,6 +138,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
 /// Container for state of various child modules
 #[derive(Default)]
 pub struct State {
+    asl: asl::State,
     inet: arpa::inet::State,
     crypto: crypto::State,
     dirent: dirent::State,

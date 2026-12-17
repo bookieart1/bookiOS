@@ -116,6 +116,8 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ns_index_path::CLASSES,
         ns_index_set::CLASSES,
         ns_invocation::CLASSES,
+        #[cfg(test)]
+        ns_invocation::FORWARD_TEST_CLASSES,
         ns_keyed_archiver::CLASSES,
         ns_keyed_unarchiver::CLASSES,
         ns_locale::CLASSES,

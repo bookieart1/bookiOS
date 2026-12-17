@@ -775,6 +775,18 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 + (id)stringWithString:(id)string { // NSString*
+    // A copy of an immutable literal can share its static backing object.
+    // Only the base factory may substitute it. Mutable class factories,
+    // subclasses, nil and dynamic inputs keep their existing init path.
+    if string != nil && this == env.objc.get_known_class("NSString", &mut env.mem) {
+        let isa = ObjC::read_isa(string, &env.mem);
+        if isa == env.objc.get_known_class("_touchHLE_NSString_Static", &mut env.mem)
+            || isa == env.objc.get_known_class("_touchHLE_NSString_CFConstantString_UTF8", &mut env.mem)
+            || isa == env.objc.get_known_class("_touchHLE_NSString_CFConstantString_UTF16", &mut env.mem)
+        {
+            return string;
+        }
+    }
     let new: id = msg![env; this alloc];
     let new: id = msg![env; new initWithString:string];
     autorelease(env, new)
@@ -1332,16 +1344,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let Some(bytes) = encode_utf16_units(&units, encoding, false, false) else {
         return Ptr::null();
     };
-    let null_size: GuestUSize = match encoding {
-        NSUTF8StringEncoding
-        | NSASCIIStringEncoding
-        | NSMacOSRomanStringEncoding
-        | NSISOLatin1StringEncoding
-        | NSWindowsCP1252StringEncoding => 1,
-        NSUTF16LittleEndianStringEncoding => 2,
-        NSUTF32LittleEndianStringEncoding | NSUTF32BigEndianStringEncoding => 4,
-        _ => unimplemented!()
-    };
+    let null_size = c_string_terminator_width(encoding);
     let bytes_size = bytes.len() as GuestUSize;
     let total_size: GuestUSize = bytes_size + null_size;
     let c_string: MutPtr<u8> = env.mem.alloc(total_size).cast();
@@ -1812,6 +1815,31 @@ pub const CLASSES: ClassExports = objc_classes! {
     // TODO: check if rust methods are consistent with ObjC one
     let str = to_rust_string(env, this).to_lowercase();
     let res = from_rust_string(env, str);
+    autorelease(env, res)
+}
+
+- (id)capitalizedString {
+    // Locale-independent, like the neighboring NSString case conversions.
+    // Cover common case-ignorable punctuation and combining marks. Full Unicode
+    // titlecase, contextual mappings and extended ignorable sets remain partial.
+    let source = to_rust_string(env, this);
+    let mut out = String::with_capacity(source.len());
+    let mut cased = false;
+    for ch in source.chars() {
+        if cased {
+            out.extend(ch.to_lowercase());
+        } else {
+            let mut upper = ch.to_uppercase();
+            if let Some(first) = upper.next() {
+                out.push(first);
+                out.extend(upper.flat_map(char::to_lowercase));
+            }
+        }
+        if !matches!(ch, '\'' | '.' | ':' | '\u{2019}' | '\u{00ad}' | '\u{0300}'..='\u{036f}') {
+            cased = ch.is_lowercase() || ch.is_uppercase();
+        }
+    }
+    let res = from_rust_string(env, out);
     autorelease(env, res)
 }
 
@@ -3407,15 +3435,7 @@ pub fn get_bytes_buffer_inner(
         return false;
     };
     if include_null_terminator {
-        let terminator_width = match encoding {
-            NSUTF16StringEncoding
-            | NSUTF16BigEndianStringEncoding
-            | NSUTF16LittleEndianStringEncoding => 2,
-            NSUTF32StringEncoding
-            | NSUTF32BigEndianStringEncoding
-            | NSUTF32LittleEndianStringEncoding => 4,
-            _ => 1,
-        };
+        let terminator_width = c_string_terminator_width(encoding) as usize;
         encoded.resize(encoded.len() + terminator_width, 0);
     }
     let dest = env.mem.bytes_at_mut(buffer, buffer_size);
@@ -3495,6 +3515,16 @@ mod byte_buffer_tests {
         let remaining_length = remaining.length;
         assert_eq!(remaining_location, 6);
         assert_eq!(remaining_length, 34);
+    }
+}
+
+// Both C-string APIs use the same internal byte order and termination.
+// Only consulted after encode_utf16_units has accepted the encoding.
+fn c_string_terminator_width(encoding: NSStringEncoding) -> GuestUSize {
+    match encoding {
+        NSUTF16StringEncoding | NSUTF16BigEndianStringEncoding | NSUTF16LittleEndianStringEncoding => 2,
+        NSUTF32StringEncoding | NSUTF32BigEndianStringEncoding | NSUTF32LittleEndianStringEncoding => 4,
+        _ => 1,
     }
 }
 

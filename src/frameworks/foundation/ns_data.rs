@@ -356,6 +356,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; this initWithContentsOfFile:path]
 }
 
+- (bool)writeToURL:(id)url atomically:(bool)use_aux_file {
+    let local: bool = msg![env; url isFileURL];
+    if !local {
+        return false;
+    }
+    let path: id = msg![env; url path];
+    if path == nil {
+        return false;
+    }
+    msg![env; this writeToFile:path atomically:use_aux_file]
+}
+
 - (bool)writeToFile:(id)path // NSString*
          atomically:(bool)use_aux_file {
     let options = if use_aux_file { NS_DATA_WRITING_ATOMIC } else { 0 };

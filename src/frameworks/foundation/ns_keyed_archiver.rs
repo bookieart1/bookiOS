@@ -80,6 +80,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; data writeToFile:file atomically:true]
 }
 
+- (bool)allowsKeyedCoding {
+    true
+}
+
 - (id)initForWritingWithMutableData:(id)data { // NSMutableData *
     if data == nil {
         release(env, this);

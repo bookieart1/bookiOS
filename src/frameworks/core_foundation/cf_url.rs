@@ -335,7 +335,12 @@ fn CFURLHasDirectoryPath(env: &mut Environment, url: CFURLRef) -> bool {
         || msg![env; last isEqual:(get_static_str(env, ".."))]
 }
 
+fn CFURLGetString(env: &mut Environment, url: CFURLRef) -> CFStringRef {
+    crate::frameworks::foundation::ns_url::url_string(env, url)
+}
+
 pub const FUNCTIONS: FunctionExports = &[
+    export_c_func!(CFURLGetString(_)),
     export_c_func!(CFURLGetFileSystemRepresentation(_, _, _, _)),
     export_c_func!(CFURLCreatePropertyFromResource(_, _, _, _)),
     export_c_func!(CFURLCreateFromFileSystemRepresentation(_, _, _, _)),

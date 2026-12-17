@@ -112,6 +112,8 @@ pub struct UIViewHostObject {
     superview: id,
     /// The view controller that controls this view. This is a weak reference
     view_controller: id,
+    /// A UIWindow has begun appearance for this attachment and controller.
+    window_appearance: bool,
     /// Weak storage used by UIWebView's assign delegate property. Keeping this
     /// on the common view host object avoids a parallel side table for the
     /// subclass while leaving ordinary UIViews at nil.
@@ -138,6 +140,7 @@ impl Default for UIViewHostObject {
             subviews: Vec::new(),
             superview: nil,
             view_controller: nil,
+            window_appearance: false,
             ui_web_view_delegate: nil,
             tag: 0,
             content_mode: 0,
@@ -165,7 +168,10 @@ impl HostObject for UIViewAnimationDelegateHostObject {}
 
 pub fn set_view_controller(env: &mut Environment, view: id, controller: id) {
     let host_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
-    host_obj.view_controller = controller;
+    if host_obj.view_controller != controller {
+        host_obj.window_appearance = false;
+        host_obj.view_controller = controller;
+    }
 }
 
 /// Host-only, read-only state used by the bounded input recorder. Reading this
@@ -727,18 +733,15 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)viewWithTag:(NSInteger)tag {
-    let &UIViewHostObject {
-        ref subviews,
-        tag: view_tag,
-        ..
-    } = env.objc.borrow(this);
-    if view_tag == tag {
-        return this;
-    }
-    for view in subviews {
-        if env.objc.borrow::<UIViewHostObject>(*view).tag == tag {
-            return *view;
+    // Search the receiver and its full subtree in subview order.
+    // Iterative traversal keeps deep nib hierarchies off the call stack.
+    let mut pending = vec![this];
+    while let Some(view) = pending.pop() {
+        let node = env.objc.borrow::<UIViewHostObject>(view);
+        if node.tag == tag {
+            return view;
         }
+        pending.extend(node.subviews.iter().rev().copied());
     }
     nil
 }
@@ -1034,6 +1037,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if superview == nil {
         return;
     }
+    env.objc.borrow_mut::<UIViewHostObject>(this).window_appearance = false;
     () = msg![env; this_layer removeFromSuperlayer];
 
     let UIViewHostObject { ref mut subviews, .. } = env.objc.borrow_mut(superview);
@@ -1049,6 +1053,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         superview,
         subviews,
         view_controller,
+        window_appearance: _,
         ui_web_view_delegate: _,
         tag: _,
         content_mode: _,
@@ -1063,7 +1068,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     assert!(view_controller == nil);
     assert!(superview == nil);
     for subview in subviews {
-        env.objc.borrow_mut::<UIViewHostObject>(subview).superview = nil;
+        let child = env.objc.borrow_mut::<UIViewHostObject>(subview);
+        child.superview = nil;
+        child.window_appearance = false;
         release(env, subview);
     }
     for recognizer in gesture_recognizers {
@@ -1304,7 +1311,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 // UIResponder implementation
 // From the Apple UIView docs regarding [UIResponder nextResponder]:
 // "UIView implements this method and returns the UIViewController object that
-//  manages it (if it has one) or its superview (if it doesn’t)."
+//  manages it (if it has one) or its superview (if it doesnâ€™t)."
 - (id)nextResponder {
     let host_object = env.objc.borrow::<UIViewHostObject>(this);
     if host_object.view_controller != nil {
@@ -1486,6 +1493,33 @@ pub const CLASSES: ClassExports = objc_classes! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase7_find_nested_controls_and_forget_detached_subtrees() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let root: id = msg_class![env; UIView new];
+        let group: id = msg_class![env; UIView new];
+        let leaf: id = msg_class![env; UIView new];
+        () = msg![env; group addSubview:leaf];
+        () = msg![env; root addSubview:group];
+        () = msg![env; group setTag:10i32];
+        () = msg![env; leaf setTag:21i32];
+        let here: id = msg![env; root viewWithTag:0i32];
+        let direct: id = msg![env; root viewWithTag:10i32];
+        let nested: id = msg![env; root viewWithTag:21i32];
+        assert_eq!((here, direct, nested), (root, group, leaf));
+        () = msg![env; group removeFromSuperview];
+        let missing: id = msg![env; root viewWithTag:21i32];
+        assert_eq!(missing, nil);
+        let child: id = msg![env; group viewWithTag:21i32];
+        assert_eq!(child, leaf);
+        for obj in [leaf, group, root, pool] {
+            release(env, obj);
+        }
+    }
 
     #[test]
     fn development_255_legacy_view_transition_selector_is_exposed() {

@@ -68,6 +68,7 @@ const kAudioUnitProperty_ElementCount: AudioUnitPropertyID = 11;
 
 const kAudioUnitProperty_ShouldAllocateBuffer: AudioUnitPropertyID = 51;
 
+const kAudioOutputUnitProperty_IsRunning: AudioUnitPropertyID = 2001;
 const kAudioOutputUnitProperty_EnableIO: AudioUnitPropertyID = 2003;
 const kAudioOutputUnitProperty_SetInputCallback: AudioUnitPropertyID = 2005;
 
@@ -420,6 +421,20 @@ fn AudioUnitGetProperty(
     };
 
     match in_id {
+        kAudioOutputUnitProperty_IsRunning => {
+            if host_object.kind != audio_components::AudioComponentKind::Output
+                || in_scope != kAudioUnitScope_Global
+                || in_element != OUTPUT_ELEMENT
+                || io_data_size.is_null()
+                || out_data.is_null()
+                || env.mem.read(io_data_size) < guest_size_of::<u32>()
+            {
+                return paramErr;
+            }
+            let running = u32::from(host_object.started);
+            env.mem.write(out_data.cast(), running);
+            env.mem.write(io_data_size, guest_size_of::<u32>());
+        }
         kAudioUnitProperty_ElementCount => {
             if in_element != OUTPUT_ELEMENT {
                 return paramErr;
@@ -882,6 +897,36 @@ mod tests {
             render_sample_rate(None, None, &global_stream_format, 48_000.0),
             expected_sample_rate
         );
+    }
+
+    #[test]
+    fn phase2_output_running_reports_lifecycle_and_validates_capacity() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let unit = AudioUnit::from_bits(0x1234);
+        let output = audio_components::AudioComponentKind::Output;
+        let mixer = audio_components::AudioComponentKind::Mixer3D;
+        let global = kAudioUnitScope_Global;
+        for (kind, started, size, scope, expected) in [
+            (output, false, 4, global, Some(0u32)),
+            (output, true, 8, global, Some(1)),
+            (output, true, 2, global, None),
+            (output, true, 4, kAudioUnitScope_Input, None),
+            (mixer, false, 4, global, None),
+        ] {
+            let host = audio_components::AudioComponentInstanceHostObject {
+                kind, started, ..Default::default()
+            };
+            audio_components::State::get(&mut env.framework_state)
+                .audio_component_instances.insert(unit, host);
+            let value = env.mem.alloc_and_write(77u32);
+            let capacity = env.mem.alloc_and_write(size);
+            let code = AudioUnitGetProperty(
+                &mut env, unit, 2001, scope, OUTPUT_ELEMENT, value.cast_void(), capacity,
+            );
+            assert_eq!(code, if expected.is_some() { 0 } else { paramErr });
+            assert_eq!(env.mem.read(value), expected.unwrap_or(77));
+            assert_eq!(env.mem.read(capacity), if expected.is_some() { 4 } else { size });
+        }
     }
 
     #[test]

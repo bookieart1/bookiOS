@@ -25,14 +25,57 @@ enum NSURLHostObject {
     /// and NSString, which happen often, can be simple and efficient.
     FileURL {
         ns_string: id,
+        // A URL string is distinct from the decoded file system path.
+        spelling: id,
+        directory: bool,
         // Relative file URL save the working directory at the time of creation
         // At the moment, used in the description selector.
         working_directory: GuestPathBuf,
     },
     /// Non-file URL.
-    OtherURL { ns_string: id },
+    OtherURL { ns_string: id, spelling: id },
 }
 impl HostObject for NSURLHostObject {}
+
+/// Borrowed for the lifetime of the URL. Retain the unresolved spelling
+/// separately when the existing NSURL implementation resolves a base.
+pub(crate) fn url_string(env: &mut Environment, url: id) -> id {
+    use std::fmt::Write;
+    if url == nil {
+        return nil;
+    }
+    let (path, directory) = match *env.objc.borrow(url) {
+        NSURLHostObject::OtherURL { ns_string, spelling } => {
+            return if spelling == nil { ns_string } else { spelling };
+        }
+        NSURLHostObject::FileURL { ns_string, spelling, directory, .. } => {
+            if spelling != nil {
+                return spelling;
+            }
+            (ns_string, directory)
+        }
+    };
+    // Only path-based constructors need serialization. Never reinterpret
+    // literal percent signs in a file name as pre-existing escapes.
+    let path = to_rust_string(env, path);
+    let mut result = if path.starts_with('/') { "file://".to_owned() } else { String::new() };
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,=:@".contains(&byte) {
+            result.push(char::from(byte));
+        } else {
+            write!(result, "%{byte:02X}").unwrap();
+        }
+    }
+    if directory && !result.ends_with('/') {
+        result.push('/');
+    }
+    let value = from_rust_string(env, result);
+    let NSURLHostObject::FileURL { spelling, .. } = env.objc.borrow_mut(url) else {
+        unreachable!()
+    };
+    *spelling = value;
+    value
+}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -41,7 +84,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 @implementation NSURL: NSObject
 
 + (id)allocWithZone:(NSZonePtr)_zone {
-    let host_object = NSURLHostObject::FileURL { ns_string: nil, working_directory: env.fs.working_directory().into() };
+    let host_object = NSURLHostObject::FileURL { ns_string: nil, spelling: nil, directory: false, working_directory: env.fs.working_directory().into() };
     env.objc.alloc_object(this, Box::new(host_object), &mut env.mem)
 }
 
@@ -72,9 +115,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dealloc {
-    match *env.objc.borrow(this) {
-        NSURLHostObject::FileURL { ns_string, .. } => release(env, ns_string),
-        NSURLHostObject::OtherURL { ns_string } => release(env, ns_string),
+    let (value, spelling) = match *env.objc.borrow(this) {
+        NSURLHostObject::FileURL { ns_string, spelling, .. }
+        | NSURLHostObject::OtherURL { ns_string, spelling } => (ns_string, spelling),
+    };
+    release(env, value);
+    if spelling != nil {
+        release(env, spelling);
     }
     env.objc.dealloc_object(this, &mut env.mem)
 }
@@ -90,13 +137,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initFileURLWithPath:(id)path // NSString*
-              isDirectory:(bool)_is_dir {
+              isDirectory:(bool)is_dir {
     // FIXME: this does not resolve relative paths to be absolute!
     // TODO: this does not strip the file:/// prefix!
     assert!(!to_rust_string(env, path).starts_with("file:"));
     let path = msg![env; path stringByExpandingTildeInPath];
     let path: id = msg![env; path copy];
-    *env.objc.borrow_mut(this) = NSURLHostObject::FileURL { ns_string: path, working_directory: env.fs.working_directory().into() };
+    *env.objc.borrow_mut(this) = NSURLHostObject::FileURL { ns_string: path, spelling: nil, directory: is_dir, working_directory: env.fs.working_directory().into() };
     this
 }
 
@@ -108,8 +155,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     let url_string = to_rust_string(env, url);
     if let Some(path) = file_url_to_path(&url_string) {
         let ns_string = from_rust_string(env, path);
+        let spelling: id = msg![env; url copy];
         *env.objc.borrow_mut(this) = NSURLHostObject::FileURL {
             ns_string,
+            spelling,
+            directory: false,
             working_directory: env.fs.working_directory().into(),
         };
         return this;
@@ -117,7 +167,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // FIXME: non-file URLs are otherwise stored without full parsing.
     let url: id = msg![env; url copy];
-    *env.objc.borrow_mut(this) = NSURLHostObject::OtherURL { ns_string: url };
+    *env.objc.borrow_mut(this) = NSURLHostObject::OtherURL { ns_string: url, spelling: nil };
     this
 }
 
@@ -159,7 +209,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     // TODO: Keep the relative part and the base separate, for -baseURL,
     // -relativeString and -description. This stores the resolved URL.
     let base = match *env.objc.borrow(base_url) {
-        NSURLHostObject::FileURL { ns_string, ref working_directory } => {
+        NSURLHostObject::FileURL { ns_string, ref working_directory, .. } => {
             let working_directory = working_directory.as_str().to_string();
             let path = to_rust_string(env, ns_string);
             if path.starts_with('/') {
@@ -169,22 +219,26 @@ pub const CLASSES: ClassExports = objc_classes! {
                 format!("file://{}/{}", working_directory, path)
             }
         },
-        NSURLHostObject::OtherURL { ns_string } => {
+        NSURLHostObject::OtherURL { ns_string, .. } => {
             to_rust_string(env, ns_string).to_string()
         },
     };
     let reference = to_rust_string(env, url);
     let resolved = resolve_url_reference(&base, &reference);
+    let spelling: id = msg![env; url copy];
     let host_object = match resolved.strip_prefix("file://") {
         Some(path) if !path.contains(['?', '#']) => {
             let ns_string = from_rust_string(env, path.to_string());
             NSURLHostObject::FileURL {
                 ns_string,
+                spelling,
+                directory: false,
                 working_directory: env.fs.working_directory().into(),
             }
         },
         _ => NSURLHostObject::OtherURL {
             ns_string: from_rust_string(env, resolved),
+            spelling,
         },
     };
     *env.objc.borrow_mut(this) = host_object;
@@ -200,7 +254,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)description {
     match env.objc.borrow(this) {
-        NSURLHostObject::FileURL { ns_string, working_directory } => {
+        NSURLHostObject::FileURL { ns_string, working_directory, .. } => {
             let working_directory = working_directory.as_str().to_string();
             let mut description = to_rust_string(env, *ns_string).to_string().clone();
             if !description.starts_with('/') {
@@ -209,14 +263,14 @@ pub const CLASSES: ClassExports = objc_classes! {
             let desc = from_rust_string(env, description);
             autorelease(env, desc)
         },
-        NSURLHostObject::OtherURL { ns_string } => *ns_string,
+        NSURLHostObject::OtherURL { ns_string, .. } => *ns_string,
     }
 }
 
 - (id)host {
     let url = match *env.objc.borrow(this) {
         NSURLHostObject::FileURL { .. } => return nil,
-        NSURLHostObject::OtherURL { ns_string } => to_rust_string(env, ns_string).into_owned(),
+        NSURLHostObject::OtherURL { ns_string, .. } => to_rust_string(env, ns_string).into_owned(),
     };
     let Some(host) = url_host(&url) else {
         return nil;
@@ -228,7 +282,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)scheme {
     let url = match *env.objc.borrow(this) {
         NSURLHostObject::FileURL { .. } => return get_static_str(env, "file"),
-        NSURLHostObject::OtherURL { ns_string } => to_rust_string(env, ns_string).into_owned(),
+        NSURLHostObject::OtherURL { ns_string, .. } => to_rust_string(env, ns_string).into_owned(),
     };
     let Some(scheme) = url_scheme(&url) else {
         return nil;
@@ -240,7 +294,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)path {
     let url = match *env.objc.borrow(this) {
         NSURLHostObject::FileURL { ns_string, .. } => return ns_string,
-        NSURLHostObject::OtherURL { ns_string } => to_rust_string(env, ns_string).into_owned(),
+        NSURLHostObject::OtherURL { ns_string, .. } => to_rust_string(env, ns_string).into_owned(),
     };
     let Some(path) = url_path(&url) else {
         return nil;
@@ -252,7 +306,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)query {
     let url = match *env.objc.borrow(this) {
         NSURLHostObject::FileURL { .. } => return nil,
-        NSURLHostObject::OtherURL { ns_string } => to_rust_string(env, ns_string).into_owned(),
+        NSURLHostObject::OtherURL { ns_string, .. } => to_rust_string(env, ns_string).into_owned(),
     };
     let Some(query) = url_query(&url) else {
         return nil;
@@ -265,7 +319,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     match *env.objc.borrow(this) {
         // FIXME: don't assume URL is already absolute
         NSURLHostObject::FileURL { ns_string, .. } => ns_string,
-        NSURLHostObject::OtherURL { ns_string } => {
+        NSURLHostObject::OtherURL { ns_string, .. } => {
             // Non-file URLs include custom schemes, relative references and
             // occasionally an empty string. They are still valid NSURL
             // objects; `absoluteString` must return their stored spelling
@@ -301,7 +355,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             }
             return msg_class![env; NSURL fileURLWithPath:path];
         }
-        NSURLHostObject::OtherURL { ns_string } => ns_string,
+        NSURLHostObject::OtherURL { ns_string, .. } => ns_string,
     };
 
     let base = to_rust_string(env, stored_string).into_owned();

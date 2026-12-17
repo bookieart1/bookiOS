@@ -679,6 +679,10 @@ pub fn draw_in_rect(
     let context = UIGraphicsGetCurrentContext(env);
 
     let text_size = size_with_font(env, font, text, Some((rect.size, line_break_mode)));
+    // Empty labels have no glyphs to rasterize. Keep their measured size.
+    if text.is_empty() {
+        return text_size;
+    }
 
     let (kind, size) = font_properties(env, font);
 

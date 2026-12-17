@@ -73,7 +73,12 @@ fn bcopy(env: &mut Environment, src: ConstVoidPtr, dest: MutVoidPtr, count: Gues
     GenericChar::<u8>::memmove(env, dest.cast(), src.cast(), count, GuestUSize::MAX);
 }
 fn memset(env: &mut Environment, dest: MutVoidPtr, ch: i32, count: GuestUSize) -> MutVoidPtr {
-    GenericChar::<u8>::memset(env, dest.cast(), ch as u8, count, GuestUSize::MAX).cast()
+    // As with the old byte loop, a zero-length request never dereferences dest.
+    // Check the entire guest span once. Wide character fills remain separate.
+    if count != 0 {
+        env.mem.bytes_at_mut(dest.cast(), count).fill(ch as u8);
+    }
+    dest
 }
 fn __memset_chk(
     env: &mut Environment,
@@ -82,7 +87,32 @@ fn __memset_chk(
     count: GuestUSize,
     dest_count: GuestUSize,
 ) -> MutVoidPtr {
-    GenericChar::<u8>::memset(env, dest.cast(), ch as u8, count, dest_count).cast()
+    assert!(count <= dest_count, "buffer overflow!");
+    memset(env, dest, ch, count)
+}
+#[test]
+fn phase13_byte_fill_matches_reference_and_rejects_overrun() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let len = 65539;
+    let buf = env.mem.alloc(len).cast::<u8>();
+    let dest = (buf + 1).cast();
+    assert_eq!(memset(env, MutVoidPtr::null(), 7, 0), MutVoidPtr::null());
+    for (n, value) in [(0, 1), (1, -1), (19, 0x153), (len - 2, -128)] {
+        env.mem.bytes_at_mut(buf, len).fill(42);
+        assert_eq!(__memset_chk(env, dest, value, n, n), dest);
+        let bytes = env.mem.bytes_at(buf.cast_const(), len);
+        assert_eq!(bytes[0], 42);
+        assert!(bytes[1..1+n as usize].iter().all(|b| *b == value as u8));
+        assert!(bytes[1+n as usize..].iter().all(|b| *b == 42));
+    }
+    bzero(env, dest, 1);
+    assert_eq!(env.mem.read(buf + 1), 0);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        __memset_chk(env, dest, 4, 2, 1);
+    }));
+    assert!(failed.is_err());
+    assert_eq!(env.mem.read(buf + 1), 0);
+    env.mem.free(buf.cast());
 }
 fn memset_pattern4(env: &mut Environment, b: MutVoidPtr, pattern4: ConstVoidPtr, len: GuestUSize) {
     memset_pattern_inner(env, b, pattern4, len, 4)

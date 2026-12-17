@@ -140,7 +140,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         assert!(delegate != nil);
         let ui_nib_class: Class = msg_class![env; UINib class];
         let delegate_class: Class = msg![env; delegate class];
-        assert!(msg![env; delegate_class isKindOfClass:ui_nib_class]);
+        assert!(msg![env; delegate_class isSubclassOfClass:ui_nib_class]);
         let file_owner = env.objc.borrow::<UINibHostObject>(delegate).file_owner;
         assert!(file_owner != nil);
         release(env, this);
