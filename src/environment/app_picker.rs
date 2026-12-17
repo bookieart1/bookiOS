@@ -834,30 +834,10 @@ fn inspect_app_package(
     )
 }
 
-/// Development 2.57 physical validation, including comparison titles.
-/// These identifiers affect ordering only, never guest behavior.
-const DEVELOPMENT_257_VALIDATION_BUNDLE_IDENTIFIERS: &[&str] = &[
-    "COMAGHARTASTUDIOPROJECT1112E01",
-    "COMGEEKBEACHAMONSTERATEMYHOMEWORK",
-    "UBI063WW",
+/// Development 2.58 display diagnostic. Ordering only.
+const DEVELOPMENT_258_VALIDATION_BUNDLE_IDENTIFIERS: &[&str] = &[
     "COMGETSETGAMESADDICUS",
-    "COMGAMEVILAIRPENGUIN",
-    "COMBABYNINJABABYNINJA",
     "COMCHADTOWNSSTICKARMY",
-    "COMBIT101FALLINGBALLS",
-    "KLIKGAMESFASTBALLV2",
-    "COMROBTOPMAGEGAME",
-    "COMHANDYGAMESGUNSNGLORYADFREE",
-    "COMPROFUSIONSTUDIOSISTUNTPRO",
-    "COMFOUNDTHEFUTURELUMI",
-    "JPCOCAPCOMMONHUNIPUS",
-    "COMGAMEVILNOM4",
-    "COMPOPCAPPEGGLE",
-    "COMPAULSONAPPSPLANETONE",
-    "COMWANDAKEROBOKILLIPHONE",
-    "COMJOYSTICKGENERALSSTACTIONPIG",
-    "COMEASPYMOUSEBV",
-    "COMLAKEEFFECTAPPLICATIONSTRIGGERFIST",
     "9X8UEF6RBGCOMGRUMPYFACEWISPIN",
 ];
 
@@ -875,8 +855,9 @@ fn sort_picker_apps(apps: &mut [AppInfo], timing: &mut LibraryTiming) {
     // a tested IPA does not demote it. Do no extra I/O for single copies.
     let preferred = |id: &str, path: &Path| {
         let size = match id {
-            "COMBIT101FALLINGBALLS" => 1_501_976,
-            "COMPROFUSIONSTUDIOSISTUNTPRO" => 11_515_264,
+            "COMGETSETGAMESADDICUS" => 6_436_914,
+            "COMCHADTOWNSSTICKARMY" => 15_611_471,
+            "9X8UEF6RBGCOMGRUMPYFACEWISPIN" => 19_509_088,
             _ => return false,
         };
         path.metadata().is_ok_and(|m| m.is_file() && m.len() == size)
@@ -889,7 +870,7 @@ fn sort_picker_apps(apps: &mut [AppInfo], timing: &mut LibraryTiming) {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
             .collect();
-        if !DEVELOPMENT_257_VALIDATION_BUNDLE_IDENTIFIERS.contains(&id.as_str()) {
+        if !DEVELOPMENT_258_VALIDATION_BUNDLE_IDENTIFIERS.contains(&id.as_str()) {
             continue;
         }
         if let Some(previous) = selected.get_mut(&id) {
@@ -3025,34 +3006,15 @@ mod tests {
     }
 
     #[test]
-    fn development_257_validation_manifest_is_first_in_exact_alphabetical_order() {
+    fn development_258_validation_manifest_is_first_in_exact_alphabetical_order() {
         let campaign = [
-            ("com.aghartastudio.project1112e01", "1112 ep.01"),
-            ("com.geekbeach.amonsteratemyhomework", "A Monster"),
-            ("UBI-063-WW", "AC Rearmed"),
             ("com.getsetgames.addicus", "Addicus"),
-            ("com.gamevil.airpenguin", "Air Penguin"),
-            ("com.baby-ninja.baby-ninja", "Baby Ninja"),
             ("com.chadtowns.stickarmy", "Doodle Army"),
-            ("com.bit101.FallingBalls", "FallingBalls"),
-            ("klikgames.fastball.v2", "FastBall 2"),
-            ("com.robtop.magegame", "Forlorn"),
-            ("com.handy-games.gunsnglory.adfree", "GunsNGlory"),
-            ("com.profusionstudios.istuntpro", "iStunt Pro"),
-            ("com.foundthefuture.lumi", "Lumi"),
-            ("jp.co.capcom.monhunipus", "M.HUNTER"),
-            ("com.gamevil.NOM4", "NOM"),
-            ("com.popcap.Peggle", "Peggle"),
-            ("com.paulsonapps.planetone", "PlanetOne"),
-            ("com.wandake.robokilliphone", "Robokill"),
-            ("com.joystickgenerals.STActionPig", "S.T.ActionPig"),
-            ("com.ea.spymouse.bv", "SPYmouse"),
-            ("com.LakeEffectApplications.TriggerFist", "Trigger Fist"),
             ("9X8UEF6RBG.com.GrumpyFace.Wispin", "Wispin"),
         ];
-        assert_eq!(campaign.len(), 22);
+        assert_eq!(campaign.len(), 3);
         assert_eq!(
-            DEVELOPMENT_257_VALIDATION_BUNDLE_IDENTIFIERS.len(),
+            DEVELOPMENT_258_VALIDATION_BUNDLE_IDENTIFIERS.len(),
             campaign.len()
         );
         let mut apps: Vec<AppInfo> = campaign
@@ -3074,11 +3036,12 @@ mod tests {
     }
 
     #[test]
-    fn development_257_sort_keeps_alternate_copies_in_the_library() {
+    fn development_258_sort_keeps_alternate_copies_in_the_library() {
         let directory = snapshot_test_directory();
         for (id, len) in [
-            ("com.bit101.FallingBalls", 1_501_976),
-            ("com.profusionstudios.istuntpro", 11_515_264),
+            ("com.getsetgames.addicus", 6_436_914),
+            ("com.chadtowns.stickarmy", 15_611_471),
+            ("9X8UEF6RBG.com.GrumpyFace.Wispin", 19_509_088),
         ] {
             let mut other = test_app(id, "Game");
             other.path = directory.join("A.ipa");

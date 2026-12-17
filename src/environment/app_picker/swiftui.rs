@@ -68,6 +68,10 @@ pub struct ReloadState {
 }
 
 fn parse_picker_result(paths: &[PathBuf], result: String) -> Result<Picked, String> {
+    // A diagnostic action never indexes the game list or marks a game seen.
+    if result == "display-probe" {
+        return Ok(Picked::App(PathBuf::new(), vec!["--display-self-test".to_owned()]));
+    }
     let mut lines = result.lines();
     if result.starts_with("reload\n") {
         lines.next();

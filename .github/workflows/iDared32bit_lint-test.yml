@@ -6,7 +6,7 @@ name: Lint and test
 
 on:
   push:
-    branches: [ "idared32bit", "ci/unsigned-ipa-baseline", "phase2/persistent-cold-start-index", "compatibility/development-2.57-integrated" ]
+    branches: [ "idared32bit", "ci/unsigned-ipa-baseline", "phase2/persistent-cold-start-index", "compatibility/development-2.58-display-diagnostic" ]
   pull_request:
     branches: [ "idared32bit" ]
   workflow_dispatch:
@@ -87,7 +87,7 @@ jobs:
 
   fast-preflight-macos:
     name: Fast macOS preflight
-    if: ${{ !inputs.native_reference_only && (github.ref == 'refs/heads/ci/unsigned-ipa-baseline' || github.ref == 'refs/heads/phase2/persistent-cold-start-index' || github.ref == 'refs/heads/compatibility/development-2.57-integrated') }}
+    if: ${{ !inputs.native_reference_only && (github.ref == 'refs/heads/ci/unsigned-ipa-baseline' || github.ref == 'refs/heads/phase2/persistent-cold-start-index' || github.ref == 'refs/heads/compatibility/development-2.58-display-diagnostic') }}
     runs-on: macos-15-intel
     timeout-minutes: 30
     env:
@@ -192,7 +192,7 @@ jobs:
       - name: Compile and run the library tests
         id: host-cargo-test
         run: |
-          if [[ "$GITHUB_REF" == "refs/heads/compatibility/development-2.57-integrated" ]]; then
+          if [[ "$GITHUB_REF" == "refs/heads/compatibility/development-2.58-display-diagnostic" ]]; then
             cargo test --locked --lib --target x86_64-apple-darwin -- --test-threads=1
           else
             cargo test --lib --target x86_64-apple-darwin
@@ -265,7 +265,7 @@ jobs:
     # The development branch uses the smaller preflight above. Preserve this
     # full historical job for the release branch, pull requests and manual
     # validation on other refs.
-    if: ${{ !inputs.native_reference_only && github.ref != 'refs/heads/ci/unsigned-ipa-baseline' && github.ref != 'refs/heads/phase2/persistent-cold-start-index' && github.ref != 'refs/heads/compatibility/development-2.57-integrated' }}
+    if: ${{ !inputs.native_reference_only && github.ref != 'refs/heads/ci/unsigned-ipa-baseline' && github.ref != 'refs/heads/phase2/persistent-cold-start-index' && github.ref != 'refs/heads/compatibility/development-2.58-display-diagnostic' }}
 
     # Tests already target x86_64; use its native pool after repeated ARM64
     # capacity cancellations. The arm64 iOS IPA workflow remains unchanged.
@@ -348,7 +348,7 @@ jobs:
         run: cc tests/TestApp_source/cli_tests.m tests/TestApp_source/CGAffineTransform.c tests/TestApp_source/SyncTester.m tests/TestApp_source/RespondsToSelector.m tests/TestApp_source/AutoReleasePoolTest.m tests/TestApp_source/Initialize.m -framework CoreFoundation -framework Foundation -framework CoreGraphics -DDEFINE_ME_WHEN_BUILDING_ON_MACOS -DTestApp_cli_tests_main=main -ObjC && ./a.out
 
   lint-and-test-win:
-    if: ${{ !inputs.native_reference_only && !inputs.force_preflight_failure && github.ref != 'refs/heads/compatibility/development-2.57-integrated' }}
+    if: ${{ !inputs.native_reference_only && !inputs.force_preflight_failure && github.ref != 'refs/heads/compatibility/development-2.58-display-diagnostic' }}
 
     runs-on: windows-2022
     continue-on-error: ${{ github.ref == 'refs/heads/ci/unsigned-ipa-baseline' || github.ref == 'refs/heads/phase2/persistent-cold-start-index' }}
@@ -410,7 +410,7 @@ jobs:
         CMAKE: ${{ github.workspace }}\vendor\cmake\bin\cmake
 
   lint-android:
-    if: ${{ !inputs.native_reference_only && !inputs.force_preflight_failure && github.ref != 'refs/heads/compatibility/development-2.57-integrated' }}
+    if: ${{ !inputs.native_reference_only && !inputs.force_preflight_failure && github.ref != 'refs/heads/compatibility/development-2.58-display-diagnostic' }}
 
     runs-on: ubuntu-latest
     continue-on-error: ${{ github.ref == 'refs/heads/ci/unsigned-ipa-baseline' || github.ref == 'refs/heads/phase2/persistent-cold-start-index' }}
@@ -473,4 +473,4 @@ jobs:
     uses: ./.github/workflows/unsigned-ios-ipa.yml
     with:
       cold_cargo_cache: ${{ inputs.cold_cargo_cache || false }}
-      artifact_role: ${{ inputs.artifact_role || 'replacement' }}
+      artifact_role: display-diagnostic

@@ -516,6 +516,7 @@ final class PickerModel: ObservableObject {
     @Published var classificationApp: Int?
     var suppressNextPick = false
     @Published var showingSettings = false
+    var runDisplayProbeAfterDismissal = false
     @Published var showingCopyright = false
     @Published var copyrightPage = 0
     @Published var showingStartError: Bool
@@ -1354,10 +1355,15 @@ struct PickerView: View {
             } message: {
                 Text(model.importError ?? "")
             }
-            .sheet(isPresented: $model.showingSettings) {
+            .sheet(isPresented: $model.showingSettings, onDismiss: {
+                if model.runDisplayProbeAfterDismissal && model.result == nil {
+                    model.runDisplayProbeAfterDismissal = false
+                    model.result = "display-probe"
+                }
+            }) {
                 SettingsView(model: model)
             }
-            .alert("The Game Stopped", isPresented: $model.showingStartError) {
+            .alert((model.input.startError ?? "").hasPrefix("Display test ") ? "Display Test" : "The Game Stopped", isPresented: $model.showingStartError) {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text(model.input.startError ?? "")
@@ -1470,7 +1476,7 @@ struct Header: View {
         ZStack(alignment: .topLeading) {
             model.headerColor.color
                 .place(layout.header)
-            Text("v" + model.input.shortVersionText)
+            Text("v" + model.input.shortVersionText + " Diag")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(model.headerTextColor.color)
                 .lineLimit(1)
@@ -1949,6 +1955,18 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Button {
+                        model.runDisplayProbeAfterDismissal = true
+                        model.showingSettings = false
+                    } label: {
+                        Label("Run Display Test", systemImage: "display")
+                    }
+                } header: {
+                    Text("Display diagnostic")
+                } footer: {
+                    Text("The screen may flash or turn black briefly. Wait for the result, then test Wispin, Doodle Army and Addicus. Display tracing is automatic. Use File Manager to share Log.txt.")
+                }
                 // Game options change every launch, so they come first;
                 // themes are set once, so they're a tap away.
                 ForEach(model.input.quickOptions.indices, id: \.self) { i in

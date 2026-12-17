@@ -297,6 +297,30 @@ fn run_app(
         };
         let (bundle_path, mut extra_options) =
             environment::app_picker::app_picker(options, invocation)?;
+        #[cfg(target_os = "ios")]
+        if bundle_path.as_os_str().is_empty() && extra_options.len() == 1
+            && extra_options[0] == "--display-self-test"
+        {
+            // Swift has closed its sheet and hidden the picker window. This
+            // action creates no guest, makes no game selection and works even
+            // when no archives are installed.
+            let mut probe_options = options::Options::default();
+            probe_options.display_trace = true;
+            echo!("=== iDared {} display test begins ===", DISPLAY_VERSION);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                window::display_probe::run(&probe_options)
+            }));
+            let summary = if outcome.is_ok() {
+                "Display test passed. Results saved in Log.txt."
+            } else {
+                // Never attribute a caught probe panic to the next guest.
+                let _ = window::LAST_PANIC_LOCATION.lock().unwrap().take();
+                "Display test failed. Results saved in Log.txt."
+            };
+            echo!("{}", summary);
+            *window::START_ERROR.lock().unwrap() = Some(summary.to_owned());
+            return Ok(true);
+        }
         option_args.append(&mut extra_options);
         bundle_path
     };
@@ -451,6 +475,11 @@ fn run_app(
         return Err(message);
     }
 
+    #[cfg(target_os = "ios")]
+    {
+        options.display_trace = true;
+        echo!("iDared {} display diagnostic enabled", DISPLAY_VERSION);
+    }
     if options.display_self_test {
         if options.headless {
             return Err("The display self-test requires a window".into());
