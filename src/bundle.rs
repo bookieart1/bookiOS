@@ -647,7 +647,7 @@ mod tests {
         for (value, path) in [("Default.jpg", "Default.jpg"), ("Default.png", "Default.png"),
                               ("Opening", "Opening.png"), ("UI/Intro.PNG", "UI/Intro.PNG")] {
             app.plist.insert("UILaunchImageFile".into(), plist::Value::String(value.into()));
-            assert_eq!(app.launch_image_path(), app.path.join(path));
+            assert_eq!(app.launch_image_path().as_str(), app.path.join(path).as_str());
         }
     }
 
