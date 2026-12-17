@@ -30,6 +30,7 @@ pub mod core_audio_types;
 pub mod core_data;
 pub mod core_foundation;
 pub mod core_graphics;
+pub mod core_bluetooth;
 pub mod core_location;
 pub mod core_motion;
 pub mod core_telephony;
