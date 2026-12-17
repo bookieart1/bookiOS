@@ -857,8 +857,20 @@ unsafe fn composite_layer_recursive(
         );
     }
 
-    // Draw texture, if any
+    // Filter changes also affect already-uploaded textures. Layer textures
+    // have no mip chain, so trilinear uses linear sampling at the base level.
     if need_texture {
+        for (parameter, filter) in [
+            (gles11::TEXTURE_MIN_FILTER, host_obj.min_filter),
+            (gles11::TEXTURE_MAG_FILTER, host_obj.mag_filter),
+        ] {
+            let mode = if filter == super::ca_layer::kCAFilterNearest {
+                gles11::NEAREST
+            } else {
+                gles11::LINEAR
+            };
+            gles.TexParameteri(gles11::TEXTURE_2D, parameter, mode as _);
+        }
         let misc = env
             .framework_state
             .core_animation

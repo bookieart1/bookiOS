@@ -67,6 +67,8 @@ pub(super) struct CALayerHostObject {
     pub(super) contents_center: CGRect,
     pub(super) contents_rect: CGRect,
     pub(super) contents_gravity: ContentsGravity,
+    pub(super) min_filter: &'static str,
+    pub(super) mag_filter: &'static str,
     /// Optional media object retained by AVPlayerLayer. Core Animation owns
     /// the storage so AVFoundation subclasses keep the exact CALayer host
     /// representation required by inherited layer behavior.
@@ -190,6 +192,16 @@ impl CALayerHostObject {
     }
 }
 
+fn layer_filter(env: &mut Environment, filter: id) -> &'static str {
+    if filter == nil { return kCAFilterLinear; }
+    match to_rust_string(env, filter).as_ref() {
+        "linear" | kCAFilterLinear => kCAFilterLinear,
+        "nearest" | kCAFilterNearest => kCAFilterNearest,
+        "trilinear" | kCAFilterTrilinear => kCAFilterTrilinear,
+        other => panic!("unknown layer filter {other:?}"),
+    }
+}
+
 pub const kCAFilterLinear: &str = "kCAFilterLinear";
 pub const kCAFilterNearest: &str = "kCAFilterNearest";
 pub const kCAFilterTrilinear: &str = "kCAFilterTrilinear";
@@ -271,6 +283,8 @@ pub const CLASSES: ClassExports = objc_classes! {
             size: CGSize { width: 1.0, height: 1.0 }
         },
         contents_gravity: ContentsGravity::Resize,
+        min_filter: kCAFilterLinear,
+        mag_filter: kCAFilterLinear,
         media_player: nil,
         drawable_properties: nil,
         launch_storage: None,
@@ -785,12 +799,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     todo_objc_setter!(this, mask);
 }
 
+- (id)magnificationFilter {
+    get_static_str(env, env.objc.borrow::<CALayerHostObject>(this).mag_filter)
+}
 - (())setMagnificationFilter:(id)filter {
-    todo_objc_setter!(this, ns_string::to_rust_string(env, filter));
+    let value = layer_filter(env, filter);
+    env.objc.borrow_mut::<CALayerHostObject>(this).mag_filter = value;
 }
 
+- (id)minificationFilter {
+    get_static_str(env, env.objc.borrow::<CALayerHostObject>(this).min_filter)
+}
 - (())setMinificationFilter:(id)filter {
-    todo_objc_setter!(this, ns_string::to_rust_string(env, filter));
+    let value = layer_filter(env, filter);
+    env.objc.borrow_mut::<CALayerHostObject>(this).min_filter = value;
 }
 
 - (bool)containsPoint:(CGPoint)point {
@@ -1182,6 +1204,25 @@ mod tests {
         assert_eq!(width, 2.5);
         let cleared: id = msg![env; layer borderColor];
         assert_eq!(cleared, nil);
+        release(env, layer);
+    }
+
+    #[test]
+    fn phase24_layer_filter_independence() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let layer: id = msg_class![env; CALayer new];
+        let linear = get_static_str(env, kCAFilterLinear);
+        let nearest = get_static_str(env, kCAFilterNearest);
+        let initial: id = msg![env; layer magnificationFilter];
+        assert_eq!(initial, linear);
+        () = msg![env; layer setMagnificationFilter:nearest];
+        let mag: id = msg![env; layer magnificationFilter];
+        let min: id = msg![env; layer minificationFilter];
+        assert_eq!((mag, min), (nearest, linear));
+        () = msg![env; layer setMinificationFilter:nearest];
+        () = msg![env; layer setMagnificationFilter:linear];
+        let min: id = msg![env; layer minificationFilter];
+        assert_eq!(min, nearest);
         release(env, layer);
     }
 
