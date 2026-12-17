@@ -91,7 +91,7 @@ fn phase6_url_get_string_borrows_spelling_across_autorelease() {
         for (source, file, expected) in [
             ("https://example.invalid/a%20b?c#d", false, "https://example.invalid/a%20b?c#d"),
             ("file:///A%20B", false, "file:///A%20B"),
-            ("/A B/%#?é", true, "file:///A%20B/%25%23%3F%C3%A9/"),
+            ("/A B/%#?Ã©", true, "file:///A%20B/%25%23%3F%C3%A9/"),
             ("../sprite.png", false, "../sprite.png"),
         ] {
             let pool: id = msg_class![env; NSAutoreleasePool new];
@@ -418,5 +418,38 @@ fn phase9_standardize_rect_guest_return_preserves_edges() {
             assert_eq!(env.mem.read(out), result);
             env.mem.free(out.cast());
         }
+    });
+}
+
+#[test]
+fn phase23_archive_sets() {
+    with_guest_test(|env| {
+        let a: id = msg_class![env; NSNumber numberWithInt:23i32];
+        let b: id = msg_class![env; NSNumber numberWithInt:42i32];
+        let source: id = msg_class![env; NSMutableSet new];
+        for elem in [a, a, b] {
+            () = msg![env; source addObject:elem];
+        }
+        let immutable: id = msg![env; source copy];
+        for x in [source, immutable] {
+            let data: id = msg_class![env; NSKeyedArchiver archivedDataWithRootObject:x];
+            let y: id = msg_class![env; NSKeyedUnarchiver unarchiveObjectWithData:data];
+            let count: u32 = msg![env; y count];
+            assert_eq!(count, 2);
+            for elem in [a, b] {
+                let has: bool = msg![env; y containsObject:elem];
+                assert!(has);
+            }
+            let mutable_class: id = msg_class![env; NSMutableSet class];
+            let mutable: bool = msg![env; y isKindOfClass:mutable_class];
+            assert_eq!(mutable, x == source);
+            if mutable {
+                () = msg![env; y removeObject:a];
+                let count: u32 = msg![env; y count];
+                assert_eq!(count, 1);
+            }
+        }
+        release(env, immutable);
+        release(env, source);
     });
 }

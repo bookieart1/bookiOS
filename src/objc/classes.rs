@@ -1860,3 +1860,11 @@ pub(super) fn class_getMethodImplementation(env: &mut Environment, cls: Class, n
         class = next;
     }
 }
+
+#[test]
+fn phase23_class_prefix_collisions() {
+    assert!(should_substitute_class("FLStat", false));
+    assert!(!should_substitute_class("FLStatisticsScene", false));
+    assert!(!should_substitute_class("FLStatisticsSpriteBridge", true));
+    assert!(should_substitute_class("FlurryAnalytics", false));
+}

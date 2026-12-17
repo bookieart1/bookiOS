@@ -202,3 +202,32 @@ mod tests {
         assert!(UIGraphicsGetCurrentContext(env).is_null());
     }
 }
+
+#[test]
+fn phase23_image_view_pair() {
+    use crate::objc::{msg, release};
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let mut image = |width| {
+        UIGraphicsBeginImageContext(env, CGSize { width, height: 3.0 });
+        let snapshot = UIGraphicsGetImageFromCurrentImageContext(env);
+        UIGraphicsEndImageContext(env);
+        snapshot
+    };
+    let a = image(8.0);
+    let b = image(7.0);
+    let v: id = msg_class![env; UIImageView alloc];
+    let v: id = msg![env; v initWithImage:a highlightedImage:b];
+    let layer: id = msg![env; v layer];
+    for (state, expected) in [(false, a), (true, b), (false, a)] {
+        () = msg![env; v setHighlighted:state];
+        let contents: id = msg![env; layer contents];
+        let cg: id = msg![env; expected CGImage];
+        assert_eq!(contents, cg);
+        let frame: crate::frameworks::core_graphics::CGRect = msg![env; v frame];
+        let width = frame.size.width;
+        assert_eq!(width, 8.0);
+    }
+    release(env, v);
+    release(env, pool);
+}
