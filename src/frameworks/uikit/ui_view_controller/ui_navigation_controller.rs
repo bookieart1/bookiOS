@@ -39,6 +39,8 @@ pub(crate) mod tests {
     #[test]
     fn phase23_navigation_queries_visible_orientation() {
         let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
         let pool: id = msg_class![env; NSAutoreleasePool new];
         let nav: id = msg_class![env; UINavigationController alloc];
         for top in [nil, msg_class![env; PhaseSevenNavigationProbe new],
