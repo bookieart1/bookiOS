@@ -46,7 +46,13 @@ fn get_standard_color(
     }
 }
 
+pub(super) fn pattern_image(env: &Environment, color: id) -> id {
+    if color == nil { return nil; }
+    env.objc.borrow::<UIColorHostObject>(color).pattern
+}
+
 struct UIColorHostObject {
+    pattern: id,
     cg_color: CGColorRef,
 }
 impl HostObject for UIColorHostObject {}
@@ -60,6 +66,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::new(UIColorHostObject {
         cg_color: nil,
+        pattern: nil,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -94,6 +101,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, new)
 }
 
++ (id)colorWithPatternImage:(id)image {
+    assert_ne!(image, nil);
+    let color: id = msg![env; this alloc];
+    let image = crate::objc::retain(env, image);
+    env.objc.borrow_mut::<UIColorHostObject>(color).pattern = image;
+    autorelease(env, color)
+}
+
+// Solid approximation of the legacy grouped table background.
++ (id)groupTableViewBackgroundColor { get_standard_color(env, _cmd, 0.78, 0.80, 0.84, 1.0) }
 + (id)clearColor    { get_standard_color(env, _cmd, 0.0, 0.0, 0.0, 0.0) }
 + (id)blackColor    { get_standard_color(env, _cmd, 0.0, 0.0, 0.0, 1.0) }
 + (id)whiteColor    { get_standard_color(env, _cmd, 1.0, 1.0, 1.0, 1.0) }
@@ -188,6 +205,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initWithCoder:(id)coder {
+    let selector_key = get_static_str(env, "UIPatternSelector");
+    if msg![env; coder containsValueForKey:selector_key] {
+        let name: id = msg![env; coder decodeObjectForKey:selector_key];
+        if name != nil && crate::frameworks::foundation::ns_string::to_rust_string(env, name)
+            == "groupTableViewBackgroundColor" {
+            let color: id = msg_class![env; UIColor groupTableViewBackgroundColor];
+            let cg: id = msg![env; color CGColor];
+            return msg![env; this initWithCGColor:cg];
+        }
+    }
     let key_ns_string = get_static_str(env, "UIAlpha");
     let a: CGFloat = msg![env; coder decodeFloatForKey:key_ns_string];
 
@@ -264,6 +291,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dealloc {
     let color = env.objc.borrow_mut::<UIColorHostObject>(this).cg_color;
+    let pattern = env.objc.borrow::<UIColorHostObject>(this).pattern;
+    crate::objc::release(env, pattern);
     CGColorRelease(env, color);
 
     env.objc.dealloc_object(this, &mut env.mem)
@@ -302,6 +331,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::new(UIColorHostObject {
         cg_color: nil,
+        pattern: nil,
     });
     env.objc.alloc_static_object(this, host_object, &mut env.mem)
 }
