@@ -72,6 +72,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.framework_state.uikit.ui_application.shared_application.unwrap_or(nil)
 }
 
+// No background execution service is provided. Return the same invalid
+// token as the exported UIBackgroundTaskInvalid, without retaining the block.
+- (u32)beginBackgroundTaskWithExpirationHandler:(id)_handler {
+    u32::MAX
+}
+- (())endBackgroundTask:(u32)token {
+    assert_eq!(token, u32::MAX, "Unknown background task");
+}
+
 // This should only be called by UIApplicationMain
 - (id)init {
     assert!(env.framework_state.uikit.ui_application.shared_application.is_none());
@@ -348,7 +357,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 // UIResponder implementation
 // From the Apple UIView docs regarding [UIResponder nextResponder]:
 // "The shared UIApplication object normally returns nil, but it returns its
-//  app delegate if that object is a subclass of UIResponder and hasn’t
+//  app delegate if that object is a subclass of UIResponder and hasnÃ¢â‚¬â„¢t
 //  already been called to handle the event."
 - (id)nextResponder {
     let delegate = msg![env; this delegate];
@@ -794,6 +803,15 @@ pub const FUNCTIONS: FunctionExports = &[export_c_func!(UIApplicationMain(_, _, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase23_background_execution_unavailable() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let app: id = msg_class![env; UIApplication alloc];
+        let task: u32 = msg![env; app beginBackgroundTaskWithExpirationHandler:nil];
+        assert_eq!(task, u32::MAX);
+        () = msg![env; app endBackgroundTask:task];
+    }
 
     #[test]
     fn remote_notification_type_state_round_trips_and_clears() {
