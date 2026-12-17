@@ -120,6 +120,7 @@ pub fn CGBitmapContextCreate(
 
     assert!(bytes_per_row >= minimum_bytes_per_row);
     let host_object = CGContextHostObject {
+        shadow: None,
         subclass: CGContextSubclass::CGBitmapContext(CGBitmapContextData {
             data,
             data_is_owned,
@@ -611,6 +612,8 @@ pub fn draw_rect_with_line_cap(
 /// Abstract interface for use by host code that wants to draw in a bitmap
 /// context.
 pub struct CGBitmapContextDrawer<'a> {
+    shadow: Option<super::cg_context::Shadow>,
+    coverage: Option<Vec<f32>>,
     bitmap_info: CGBitmapContextData,
     rgb_fill_color: (CGFloat, CGFloat, CGFloat, CGFloat),
     blend_mode: CGBlendMode,
@@ -630,6 +633,7 @@ impl CGBitmapContextDrawer<'_> {
             transform,
             blend_mode,
             ref clip_paths,
+            shadow,
             ..
         } = objc.borrow(context);
 
@@ -637,6 +641,8 @@ impl CGBitmapContextDrawer<'_> {
 
         CGBitmapContextDrawer {
             bitmap_info,
+            shadow,
+            coverage: None,
             rgb_fill_color,
             blend_mode,
             transform,
@@ -657,6 +663,33 @@ impl CGBitmapContextDrawer<'_> {
         let CGAffineTransform { a, b, c, d, .. } = self.transform;
         a.hypot(b).max(c.hypot(d)).max(1.0)
     }
+    // A drawing operation casts one shadow, even for overlapping glyphs.
+    // Rasterize alpha before clipping, then clip the displaced mask and source
+    // independently. Device offsets are independent of the current transform.
+    pub fn paint(&mut self, mut rasterize: impl FnMut(&mut Self)) {
+        if let Some(shadow) = self.shadow.filter(|s| s.color.3 > 0.0 && self.blend_mode == kCGBlendModeNormal) {
+            let (w, h) = (self.width() as usize, self.height() as usize);
+            self.coverage = Some(vec![0.0; w * h]);
+            rasterize(self);
+            let mut mask = self.coverage.take().unwrap();
+            let radius = (shadow.blur.max(0.0) * 0.5).round() as usize;
+            if radius > 0 {
+                blur_mask(&mut mask, w, h, radius.min(w.max(h)));
+            }
+            let dx = shadow.offset.width.round() as i32;
+            let dy = shadow.offset.height.round() as i32;
+            let (r, g, b, a) = shadow.color;
+            for (i, coverage) in mask.into_iter().enumerate() {
+                if coverage <= 0.0 { continue; }
+                let x = ((i % w) as i32).saturating_add(dx);
+                let y = ((i / w) as i32).saturating_add(dy);
+                let color = self.linear_color((r, g, b, a * coverage));
+                self.put_pixel((x, y), color, true);
+            }
+        }
+        rasterize(self);
+    }
+
     /// Get the current fill color. The returned color is linear RGB, not sRGB.
     /// It has premultiplied alpha if the context does.
     pub fn rgb_fill_color(&self) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
@@ -707,6 +740,15 @@ impl CGBitmapContextDrawer<'_> {
         color: (CGFloat, CGFloat, CGFloat, CGFloat),
         blend: bool,
     ) {
+        if let Some(mask) = &mut self.coverage {
+            let (x, y) = coords;
+            let w = self.bitmap_info.width;
+            if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < self.bitmap_info.height {
+                let dst = &mut mask[y as usize * w as usize + x as usize];
+                *dst += (1.0 - *dst) * color.3.clamp(0.0, 1.0);
+            }
+            return;
+        }
         let point = CGPoint {
             x: coords.0 as CGFloat + 0.5,
             y: coords.1 as CGFloat + 0.5,
@@ -796,6 +838,8 @@ fn test_iter_transformed_pixels() {
             transform,
             clip_paths: Vec::new(),
             pixels: &mut [],
+            shadow: None,
+            coverage: None,
         }
     }
 
@@ -875,10 +919,14 @@ pub(super) fn fill_rect(env: &mut Environment, context: CGContextRef, rect: CGRe
     } else {
         drawer.rgb_fill_color()
     };
-    // TODO: correct anti-aliasing
-    for ((x, y), _) in drawer.iter_transformed_pixels(rect) {
-        drawer.put_pixel((x, y), color, /* blend: */ !clear)
-    }
+    if clear { drawer.shadow = None; }
+    drawer.paint(|drawer| {
+        // TODO: correct anti-aliasing
+        for ((x, y), _) in drawer.iter_transformed_pixels(rect) {
+            drawer.put_pixel((x, y), color, /* blend: */ !clear)
+        }
+    });
+
 }
 
 /// Implementation of `CGContextFillEllipseInRect`
@@ -886,15 +934,18 @@ pub(super) fn fill_ellipse(env: &mut Environment, context: CGContextRef, rect: C
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
     let color = drawer.rgb_fill_color();
 
-    for ((x, y), (u, v)) in drawer.iter_transformed_pixels(rect) {
-        let dx_sqr = (2.0 * u - 1.0).powi(2);
-        let dy_sqr = (2.0 * v - 1.0).powi(2);
+    drawer.paint(|drawer| {
+        for ((x, y), (u, v)) in drawer.iter_transformed_pixels(rect) {
+            let dx_sqr = (2.0 * u - 1.0).powi(2);
+            let dy_sqr = (2.0 * v - 1.0).powi(2);
 
-        // TODO: correct anti-aliasing
-        if dx_sqr + dy_sqr <= 1.0 {
-            drawer.put_pixel((x, y), color, /* blend: */ true);
+            // TODO: correct anti-aliasing
+            if dx_sqr + dy_sqr <= 1.0 {
+                drawer.put_pixel((x, y), color, /* blend: */ true);
+            }
         }
-    }
+    });
+
 }
 
 /// Implementation of `CGContextDrawImage` for `CGBitmapContext`.
@@ -930,15 +981,17 @@ pub(super) fn draw_image(
 
     // TODO: non-nearest-neighbour filtering? (what does CG actually do?)
 
-    for ((x, y), (texel_x, texel_y)) in drawer.iter_transformed_pixels(rect) {
-        let texel_x = (image_width as f32 * texel_x) as i32;
-        // Image is in top-to-bottom order, but the bitmap is bottom-to-top
-        let texel_y = (image_height as f32 * (1.0 - texel_y)) as i32;
-        // FIXME: might need alpha format conversion here
-        if let Some(color) = image.get_pixel((texel_x, texel_y)) {
-            drawer.put_pixel((x, y), color, /* blend: */ true)
+    drawer.paint(|drawer| {
+        for ((x, y), (texel_x, texel_y)) in drawer.iter_transformed_pixels(rect) {
+            let texel_x = (image_width as f32 * texel_x) as i32;
+            // Image is in top-to-bottom order, but the bitmap is bottom-to-top
+            let texel_y = (image_height as f32 * (1.0 - texel_y)) as i32;
+            // FIXME: might need alpha format conversion here
+            if let Some(color) = image.get_pixel((texel_x, texel_y)) {
+                drawer.put_pixel((x, y), color, /* blend: */ true)
+            }
         }
-    }
+    });
 
     //let _ = std::fs::write(
     //  format!(
@@ -1047,4 +1100,34 @@ mod blend_mode_tests {
             [0x20, 0x20, 0x20, 0xff, 0xe0, 0xe0, 0xe0, 0xff]
         );
     }
+}
+
+// Two separable box passes approximate a soft Gaussian falloff. Outside
+// pixels contribute zero. Scratch storage is a single scanline.
+fn blur_mask(mask: &mut [f32], w: usize, h: usize, radius: usize) {
+    let mut input = vec![0.0; w.max(h)];
+    for _ in 0..2 {
+        for (len, stride, lines, step) in [(w, 1, h, w), (h, w, w, 1)] {
+            for row in 0..lines {
+                let start = row * step;
+                for i in 0..len { input[i] = mask[start + i * stride]; }
+                let mut sum: f32 = input[..radius.min(len)].iter().sum();
+                for i in 0..len {
+                    if i + radius < len { sum += input[i + radius]; }
+                    if i > radius { sum -= input[i - radius - 1]; }
+                    mask[start + i * stride] = (sum / (2 * radius + 1) as f32).clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn phase24_blur_preserves_mass_and_softens_both_axes() {
+    let mut pixels = [0.0; 81];
+    pixels[40] = 1.0;
+    blur_mask(&mut pixels, 9, 9, 2);
+    assert!((pixels.iter().sum::<f32>() - 1.0).abs() < 0.0001);
+    assert!(pixels[40] > pixels[41] && pixels[41] > pixels[42] && pixels[42] > 0.0);
+    assert!((pixels[39] - pixels[49]).abs() < 0.00001);
 }

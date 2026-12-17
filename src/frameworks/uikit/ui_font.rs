@@ -646,23 +646,26 @@ pub fn draw_at_point(
     let fill_color = drawer.rgb_fill_color();
     let oversample = drawer.transform_scale();
 
-    font.draw(
-        size,
-        text,
-        (point.x, point.y),
-        width_and_line_break_mode,
-        TextAlignment::Left,
-        oversample,
-        |raster_glyph| {
-            draw_font_glyph(
-                &mut drawer,
-                raster_glyph,
-                fill_color,
-                clip_x.clone(),
-                /* clip_y: */ None,
-            )
-        },
-    );
+    drawer.paint(|drawer| {
+        font.draw(
+            size,
+            text,
+            (point.x, point.y),
+            width_and_line_break_mode,
+            TextAlignment::Left,
+            oversample,
+            |raster_glyph| {
+                draw_font_glyph(
+                    drawer,
+                    raster_glyph,
+                    fill_color,
+                    clip_x.clone(),
+                    /* clip_y: */ None,
+                )
+            },
+        );
+    });
+
 
     CGSize { width, height }
 }
@@ -699,23 +702,26 @@ pub fn draw_in_rect(
         _ => unimplemented!(),
     };
 
-    font.draw(
-        size,
-        text,
-        (rect.origin.x + origin_x_offset, rect.origin.y),
-        Some((rect.size.width, convert_line_break_mode(line_break_mode))),
-        alignment,
-        oversample,
-        |raster_glyph| {
-            draw_font_glyph(
-                &mut drawer,
-                raster_glyph,
-                fill_color,
-                /* clip_x: */ Some(rect.origin.x..(rect.origin.x + rect.size.width)),
-                /* clip_y: */ Some(rect.origin.y..(rect.origin.y + rect.size.height)),
-            )
-        },
-    );
+    drawer.paint(|drawer| {
+        font.draw(
+            size,
+            text,
+            (rect.origin.x + origin_x_offset, rect.origin.y),
+            Some((rect.size.width, convert_line_break_mode(line_break_mode))),
+            alignment,
+            oversample,
+            |raster_glyph| {
+                draw_font_glyph(
+                    drawer,
+                    raster_glyph,
+                    fill_color,
+                    /* clip_x: */ Some(rect.origin.x..(rect.origin.x + rect.size.width)),
+                    /* clip_y: */ Some(rect.origin.y..(rect.origin.y + rect.size.height)),
+                )
+            },
+        );
+    });
+
 
     text_size
 }

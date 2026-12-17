@@ -259,6 +259,13 @@ fn clip_path_from_elements(
     Some(ClipPath::from_subpaths(subpaths))
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Shadow {
+    pub offset: CGSize,
+    pub blur: CGFloat,
+    pub color: (CGFloat, CGFloat, CGFloat, CGFloat),
+}
+
 // TODO: keep more states saved once they are implemented
 type ContextState = (
     (CGFloat, CGFloat, CGFloat, CGFloat), // RGB fill color
@@ -275,9 +282,11 @@ type ContextState = (
     CGTextDrawingMode,                    // text drawing mode
     CGTextEncoding,                       // legacy byte-to-glyph encoding
     bool,                                 // should antialias
+    Option<Shadow>,
 );
 
 pub(super) struct CGContextHostObject {
+    pub(super) shadow: Option<Shadow>,
     pub(super) subclass: CGContextSubclass,
     pub(super) rgb_fill_color: (CGFloat, CGFloat, CGFloat, CGFloat),
     pub(super) font: CGFontRef,
@@ -365,42 +374,45 @@ fn CGContextDrawLinearGradient(
         return;
     }
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
-    for y in 0..drawer.height() as i32 {
-        for x in 0..drawer.width() as i32 {
-            let point = drawer.user_point_at_pixel(x, y);
-            let raw_t = ((point.x - start.x) * dx + (point.y - start.y) * dy) / length_squared;
-            if (raw_t < 0.0 && options & K_CG_GRADIENT_DRAWS_BEFORE_START_LOCATION == 0)
-                || (raw_t > 1.0 && options & K_CG_GRADIENT_DRAWS_AFTER_END_LOCATION == 0)
-            {
-                continue;
-            }
-            let t = raw_t.clamp(0.0, 1.0);
-            let mut lower = stops[0];
-            let mut upper = stops[stops.len() - 1];
-            for pair in stops.windows(2) {
-                if t >= pair[0].0 && t <= pair[1].0 {
-                    lower = pair[0];
-                    upper = pair[1];
-                    break;
+    drawer.paint(|drawer| {
+        for y in 0..drawer.height() as i32 {
+            for x in 0..drawer.width() as i32 {
+                let point = drawer.user_point_at_pixel(x, y);
+                let raw_t = ((point.x - start.x) * dx + (point.y - start.y) * dy) / length_squared;
+                if (raw_t < 0.0 && options & K_CG_GRADIENT_DRAWS_BEFORE_START_LOCATION == 0)
+                    || (raw_t > 1.0 && options & K_CG_GRADIENT_DRAWS_AFTER_END_LOCATION == 0)
+                {
+                    continue;
                 }
+                let t = raw_t.clamp(0.0, 1.0);
+                let mut lower = stops[0];
+                let mut upper = stops[stops.len() - 1];
+                for pair in stops.windows(2) {
+                    if t >= pair[0].0 && t <= pair[1].0 {
+                        lower = pair[0];
+                        upper = pair[1];
+                        break;
+                    }
+                }
+                let span = upper.0 - lower.0;
+                let u = if span > 0.0 {
+                    ((t - lower.0) / span).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let lerp = |a: CGFloat, b: CGFloat| a + (b - a) * u;
+                let srgb = (
+                    lerp(lower.1 .0, upper.1 .0),
+                    lerp(lower.1 .1, upper.1 .1),
+                    lerp(lower.1 .2, upper.1 .2),
+                    lerp(lower.1 .3, upper.1 .3),
+                );
+                let color = drawer.linear_color(srgb);
+                drawer.put_pixel((x, y), color, true);
             }
-            let span = upper.0 - lower.0;
-            let u = if span > 0.0 {
-                ((t - lower.0) / span).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let lerp = |a: CGFloat, b: CGFloat| a + (b - a) * u;
-            let srgb = (
-                lerp(lower.1 .0, upper.1 .0),
-                lerp(lower.1 .1, upper.1 .1),
-                lerp(lower.1 .2, upper.1 .2),
-                lerp(lower.1 .3, upper.1 .3),
-            );
-            let color = drawer.linear_color(srgb);
-            drawer.put_pixel((x, y), color, true);
         }
-    }
+    });
+
 }
 
 pub fn CGContextSelectFont(
@@ -526,20 +538,25 @@ fn CGContextSetRGBStrokeColor(
         .rgb_stroke_color = color;
 }
 
+// Store color components by value. The caller can release the CGColor
+// immediately, including when a saved state still refers to this shadow.
+fn CGContextSetShadow(env: &mut Environment, context: CGContextRef, offset: CGSize, blur: CGFloat) {
+    env.objc.borrow_mut::<CGContextHostObject>(context).shadow = Some(Shadow {
+        offset, blur, color: (0.0, 0.0, 0.0, 1.0 / 3.0),
+    });
+}
+
 fn CGContextSetShadowWithColor(
-    _env: &mut Environment,
+    env: &mut Environment,
     context: CGContextRef,
     offset: CGSize,
     blur: CGFloat,
     color: CGColorRef,
 ) {
-    log!(
-        "TODO: CGContextSetShadowWithColor({:?}, {}, {}, {:?})",
-        context,
-        offset,
-        blur,
-        color
-    );
+    let shadow = (!color.is_null()).then(|| Shadow {
+        offset, blur, color: cg_color::to_rgba(&env.objc, color),
+    });
+    env.objc.borrow_mut::<CGContextHostObject>(context).shadow = shadow;
 }
 
 pub fn CGContextFillRect(env: &mut Environment, context: CGContextRef, rect: CGRect) {
@@ -578,17 +595,20 @@ fn CGContextFillPath(env: &mut Environment, context: CGContextRef) {
     let max_y = (fill.bounds.origin.y + fill.bounds.size.height)
         .ceil()
         .min(drawer.height() as CGFloat) as i32;
-    for y in min_y..max_y {
-        for x in min_x..max_x {
-            let point = CGPoint {
-                x: x as CGFloat + 0.5,
-                y: y as CGFloat + 0.5,
-            };
-            if fill.contains(point) {
-                drawer.put_pixel((x, y), color, true);
+    drawer.paint(|drawer| {
+        for y in min_y..max_y {
+            for x in min_x..max_x {
+                let point = CGPoint {
+                    x: x as CGFloat + 0.5,
+                    y: y as CGFloat + 0.5,
+                };
+                if fill.contains(point) {
+                    drawer.put_pixel((x, y), color, true);
+                }
             }
         }
-    }
+    });
+
 }
 
 pub fn CGContextClearRect(env: &mut Environment, context: CGContextRef, rect: CGRect) {
@@ -749,6 +769,7 @@ pub fn CGContextSaveGState(env: &mut Environment, context: CGContextRef) {
         host_obj.text_drawing_mode,
         host_obj.text_encoding,
         host_obj.should_antialias,
+        host_obj.shadow,
     ));
     CGFontRetain(env, env.objc.borrow::<CGContextHostObject>(context).font);
 }
@@ -776,6 +797,7 @@ pub fn CGContextRestoreGState(env: &mut Environment, context: CGContextRef) {
     host_obj.text_drawing_mode = state.11;
     host_obj.text_encoding = state.12;
     host_obj.should_antialias = state.13;
+    host_obj.shadow = state.14;
 }
 
 fn CGContextSetInterpolationQuality(
@@ -1118,21 +1140,24 @@ fn CGContextShowGlyphIdsAtPoint(
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
     let fill_color = drawer.rgb_fill_color();
 
-    font.draw_glyphs(
-        font_size,
-        glyph_ids,
-        (x, y),
-        text_transform,
-        |raster_glyph| {
-            uikit::ui_font::draw_font_glyph(
-                &mut drawer,
-                raster_glyph,
-                fill_color,
-                /* clip_x: */ None,
-                /* clip_y: */ None,
-            )
-        },
-    );
+    drawer.paint(|drawer| {
+        font.draw_glyphs(
+            font_size,
+            glyph_ids.iter().copied(),
+            (x, y),
+            text_transform,
+            |raster_glyph| {
+                uikit::ui_font::draw_font_glyph(
+                    drawer,
+                    raster_glyph,
+                    fill_color,
+                    /* clip_x: */ None,
+                    /* clip_y: */ None,
+                )
+            },
+        );
+    });
+
 }
 
 fn CGContextShowGlyphsAtPositions(
@@ -1469,6 +1494,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGContextSetGrayStrokeColor(_, _, _)),
     export_c_func!(CGContextSetStrokeColorWithColor(_, _)),
     export_c_func!(CGContextSetRGBStrokeColor(_, _, _, _, _)),
+    export_c_func!(CGContextSetShadow(_, _, _)),
     export_c_func!(CGContextSetShadowWithColor(_, _, _, _)),
     export_c_func!(CGContextFillRect(_, _)),
     export_c_func!(CGContextFillPath(_)),
