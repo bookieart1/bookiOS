@@ -98,6 +98,10 @@ impl Drop for Allocation {
     }
 }
 
+pub(super) fn next_generation() -> u64 {
+    NEXT_ALLOCATION_GENERATION.load(Ordering::Relaxed)
+}
+
 pub(super) fn live_mapping_count() -> usize {
     LIVE_MAPPINGS.load(Ordering::SeqCst)
 }
@@ -138,7 +142,7 @@ unsafe extern "C" {
 }
 
 #[cfg(target_vendor = "apple")]
-fn host_virtual_memory_state() -> String {
+pub(super) fn host_virtual_memory_state() -> String {
     let mut info: libc::mach_task_basic_info = unsafe { std::mem::zeroed() };
     let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
     let status = unsafe {
@@ -156,9 +160,23 @@ fn host_virtual_memory_state() -> String {
         let virtual_size = info.virtual_size;
         let resident_size = info.resident_size;
         let resident_size_max = info.resident_size_max;
+        // The resident set includes reclaimable pages. Keep the footprint and
+        // allocator numbers separate so a later release can be attributed.
+        let mut usage: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
+        let mut heap: libc::malloc_statistics_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::malloc_zone_statistics(std::ptr::null_mut(), &mut heap);
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V0,
+                std::ptr::addr_of_mut!(usage).cast(),
+            )
+        };
+        let footprint = (rc == 0).then_some(usage.ri_phys_footprint);
         format!(
-            "virtual_size={} resident_size={} resident_size_max={}",
-            virtual_size, resident_size, resident_size_max
+            "virtual_size={} resident_size={} resident_size_max={} footprint={:?} heap_live={} heap_reserved={} blocks={}",
+            virtual_size, resident_size, resident_size_max, footprint,
+            heap.size_in_use, heap.size_allocated, heap.blocks_in_use
         )
     } else {
         format!("mach_task_basic_info_error={status}")
@@ -166,7 +184,37 @@ fn host_virtual_memory_state() -> String {
 }
 
 #[cfg(windows)]
-fn host_virtual_memory_state() -> String {
+pub(super) fn host_virtual_memory_state() -> String {
+    // PROCESS_MEMORY_COUNTERS_EX including the final PrivateUsage field.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        faults: u32,
+        peak: usize,
+        resident: usize,
+        quotas: [usize; 4],
+        pagefile: usize,
+        pagefile_peak: usize,
+        private: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            handle: *mut core::ffi::c_void, counters: *mut Counters, size: u32,
+        ) -> i32;
+    }
+    let mut process = Counters::default();
+    process.cb = std::mem::size_of::<Counters>() as u32;
+    let bytes = process.cb;
+    let available = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut process, bytes) };
+    let resources = if available != 0 {
+        format!("resident_size={} private_bytes={} resident_size_max={}",
+            process.resident, process.private, process.peak)
+    } else {
+        "process_counters=unavailable".to_owned()
+    };
     #[allow(non_snake_case)]
     #[repr(C)]
     struct MemoryStatusEx {
@@ -190,7 +238,7 @@ fn host_virtual_memory_state() -> String {
         let available_virtual = status.ullAvailVirtual;
         let memory_load = status.dwMemoryLoad;
         format!(
-            "total_virtual={} available_virtual={} memory_load_percent={}",
+            "total_virtual={} available_virtual={} memory_load_percent={} {resources}",
             total_virtual, available_virtual, memory_load
         )
     } else {
@@ -202,7 +250,7 @@ fn host_virtual_memory_state() -> String {
 }
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
-fn host_virtual_memory_state() -> String {
+pub(super) fn host_virtual_memory_state() -> String {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
         format!("max_resident_set={}", usage.ru_maxrss)

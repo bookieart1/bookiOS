@@ -145,7 +145,7 @@ Special options:
 pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     let _ = PERFORMANCE_PROCESS_START.get_or_init(std::time::Instant::now);
     echo!(
-        "iDared 32bit {}{}{} — https://idared32bit-emu.com/ (based on touchHLE)",
+        "iDared 32bit {}{}{} â€” https://idared32bit-emu.com/ (based on touchHLE)",
         branding(),
         if branding().is_empty() { "" } else { " " },
         VERSION,
@@ -213,6 +213,7 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     }
 
     loop {
+        let generation = mem::guest_attempt_start();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_app(
                 bundle_path.clone(),

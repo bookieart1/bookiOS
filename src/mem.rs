@@ -32,6 +32,53 @@ pub(crate) fn guest_memory_infrastructure_valid() -> bool {
 pub(crate) fn finish_guest_memory_lifecycle() {
     host::relieve_allocator_pressure_after_guest();
 }
+/// Each app attempt may leave by a normal return, a constructor error or
+/// unwinding. Take the boundary outside catch_unwind, after field destruction.
+/// A failed reservation must never be reported as a successful release.
+pub(crate) fn guest_attempt_start() -> u64 {
+    host::next_generation()
+}
+
+pub(crate) fn finish_guest_attempt(start: u64) -> bool {
+    if start == host::next_generation() || !host::infrastructure_valid()
+        || host::live_mapping_count() != 0
+    {
+        return false;
+    }
+    echo_no_panic!("Guest lifecycle after drop: generation_start={} {}",
+        start, host::host_virtual_memory_state());
+    finish_guest_memory_lifecycle();
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn phase23_repeated_environments() {
+    use crate::objc::{id, msg, msg_class, release};
+    assert!(!finish_guest_attempt(guest_attempt_start()));
+    for i in 0..32 {
+        let start = guest_attempt_start();
+        let res = std::panic::catch_unwind(|| {
+            let mut env = crate::Environment::new_fake_for_test_with_thread();
+            let env = &mut env;
+            assert!(!finish_guest_attempt(start));
+            let pool: id = msg_class![env; NSAutoreleasePool new];
+            let arr: id = msg_class![env; NSMutableArray new];
+            for j in 0..(32 + i % 4 * 256) {
+                let n: id = msg_class![env; NSNumber numberWithInt:(j as i32)];
+                () = msg![env; arr addObject:n];
+            }
+            release(env, arr);
+            release(env, pool);
+            if i % 4 == 3 { panic!("controlled guest unwind"); }
+        });
+        assert_eq!(res.is_err(), i % 4 == 3);
+        assert_eq!(host::live_mapping_count(), 0);
+        assert!(finish_guest_attempt(start));
+        println!("phase23-memory cycle={} unwind={} {}", i, res.is_err(), host::host_virtual_memory_state());
+    }
+}
+
 pub(crate) mod object_history;
 
 pub use allocator::{HeapAllocator, VMAllocError};
