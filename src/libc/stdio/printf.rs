@@ -258,62 +258,51 @@ pub fn printf_inner<const NS_LOG: bool, F: Fn(&Mem, GuestUSize) -> u8>(
             b'd' | b'i' | b'u' => {
                 // Note: on 32-bit system int and long are i32,
                 // so single length_modifier is ignored (but not double one!)
-                let int: i64 = if specifier == b'u' {
-                    if length_modifier == Some("ll") {
-                        let uint: u64 = args.next(env);
-                        uint.try_into().unwrap()
-                    } else if length_modifier == Some("hh") {
-                        let uint: u8 = args.next(env);
-                        uint.into()
-                    } else if length_modifier == Some("h") {
-                        let uint: u16 = args.next(env);
-                        uint.into()
-                    } else {
-                        assert!(length_modifier.is_none() || length_modifier == Some("l"));
-                        let uint: u32 = args.next(env);
-                        uint.into()
-                    }
-                } else if length_modifier == Some("ll") {
-                    args.next(env)
-                } else if length_modifier == Some("hh") {
-                    let int: i8 = args.next(env);
-                    int.into()
-                } else if length_modifier == Some("h") {
-                    let int: i16 = args.next(env);
-                    int.into()
+                let (sign, magnitude) = if specifier == b'u' {
+                    let value = match length_modifier {
+                        Some("ll") => args.next::<u64>(env),
+                        Some("hh") => u64::from(args.next::<u8>(env)),
+                        Some("h") => u64::from(args.next::<u16>(env)),
+                        None | Some("l") => u64::from(args.next::<u32>(env)),
+                        _ => unreachable!(),
+                    };
+                    (None, value)
                 } else {
-                    assert!(length_modifier.is_none() || length_modifier == Some("l"));
-                    let int: i32 = args.next(env);
-                    int.into()
+                    let value = match length_modifier {
+                        Some("ll") => args.next::<i64>(env),
+                        Some("hh") => i64::from(args.next::<i8>(env)),
+                        Some("h") => i64::from(args.next::<i16>(env)),
+                        None | Some("l") => i64::from(args.next::<i32>(env)),
+                        _ => unreachable!(),
+                    };
+                    let sign = if value < 0 {
+                        Some(b'-')
+                    } else {
+                        prepend_sign.then_some(b'+')
+                    };
+                    (sign, value.unsigned_abs())
                 };
 
-                let int_with_precision = if precision.is_some_and(|value| value > 0) {
-                    format!("{:01$}", int, precision.unwrap())
+                // Precision counts digits. Field width also includes the sign,
+                // which precedes any zero padding but follows space padding.
+                let digits = if magnitude == 0 && precision == Some(0) {
+                    String::new()
                 } else {
-                    format!("{int}")
+                    magnitude.to_string()
                 };
-
-                if pad_width > 0 {
-                    let pad_width = pad_width as usize;
-                    if pad_char == '0' && precision.is_none() {
-                        if prepend_sign {
-                            assert!(pad_width > 0);
-                            if int >= 0 {
-                                write!(&mut res, "+{:0>1$}", int, pad_width - 1).unwrap();
-                            } else {
-                                write!(&mut res, "-{:0>1$}", int.abs(), pad_width - 1).unwrap();
-                            }
-                        } else {
-                            write!(&mut res, "{int:0>pad_width$}").unwrap();
-                        }
-                    } else {
-                        assert!(!prepend_sign);
-                        write!(&mut res, "{int_with_precision:>pad_width$}").unwrap();
-                    }
+                let mut zeros = precision.unwrap_or(0).saturating_sub(digits.len());
+                let width = digits.len() + zeros + usize::from(sign.is_some());
+                let padding = (pad_width as usize).saturating_sub(width);
+                if pad_char == '0' && precision.is_none() {
+                    zeros += padding;
                 } else {
-                    assert!(!prepend_sign);
-                    res.extend_from_slice(int_with_precision.as_bytes());
+                    res.resize(res.len() + padding, b' ');
                 }
+                if let Some(sign) = sign {
+                    res.push(sign);
+                }
+                res.resize(res.len() + zeros, b'0');
+                res.extend_from_slice(digits.as_bytes());
             }
             b'@' if NS_LOG => {
                 assert!(!prepend_sign);
@@ -672,6 +661,7 @@ mod tests {
             ("%+ld", i32::MAX as i64, "+2147483647"),
             ("%+022lli", i64::MIN, "-009223372036854775808"),
             ("%u", -1, "4294967295"),
+            ("%llu", -1, "18446744073709551615"),
             ("%d", 42, "42"),
         ] {
             let format = env.mem.alloc_and_write_cstr(fmt.as_bytes());
