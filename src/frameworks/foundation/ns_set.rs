@@ -315,6 +315,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 // time being.
 @implementation _touchHLE_NSSet: NSSet
 
++ (id)allocWithZone:(NSZonePtr)_zone {
+    let host_object = Box::new(SetHostObject {
+        dict: Default::default(),
+    });
+    env.objc.alloc_object(this, host_object, &mut env.mem)
+}
+
 // Keyed sets and arrays both store NS.objects as a sequence of UIDs.
 // Use the public collection snapshot so callbacks can inspect the set.
 - (())encodeWithCoder:(id)coder {
@@ -328,13 +335,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     let result: id = msg![env; this initWithArray:members];
     release(env, members);
     result
-}
-
-+ (id)allocWithZone:(NSZonePtr)_zone {
-    let host_object = Box::new(SetHostObject {
-        dict: Default::default(),
-    });
-    env.objc.alloc_object(this, host_object, &mut env.mem)
 }
 
 - (id)initWithObject:(id)object {
@@ -414,6 +414,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 // the time being.
 @implementation _touchHLE_NSMutableSet: NSMutableSet
 
++ (id)allocWithZone:(NSZonePtr)_zone {
+    let host_object = Box::new(SetHostObject {
+        dict: Default::default(),
+    });
+    env.objc.alloc_object(this, host_object, &mut env.mem)
+}
+
 // Keyed sets and arrays both store NS.objects as a sequence of UIDs.
 // Use the public collection snapshot so callbacks can inspect the set.
 - (())encodeWithCoder:(id)coder {
@@ -427,13 +434,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     let result: id = msg![env; this initWithArray:members];
     release(env, members);
     result
-}
-
-+ (id)allocWithZone:(NSZonePtr)_zone {
-    let host_object = Box::new(SetHostObject {
-        dict: Default::default(),
-    });
-    env.objc.alloc_object(this, host_object, &mut env.mem)
 }
 
 - (id)initWithObject:(id)object {
