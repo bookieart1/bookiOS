@@ -495,6 +495,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     true
 }
 
+- (id)subarrayWithRange:(NSRange)range {
+    array_slice(env, this, range, true)
+}
+
 // Convenience behavior belongs to the public abstract class so genuine
 // NSArray and NSMutableArray subclasses inherit it. The implementation uses
 // only the documented primitive and copying surface.
@@ -732,23 +736,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     build_description(env, this)
 }
 
-- (id)subarrayWithRange:(NSRange)range {
-    let mut tmp = Vec::new();
-    tmp.extend_from_slice(
-        &env.objc.borrow::<ArrayHostObject>(this).array[range.location as usize..(range.location + range.length) as usize]
-    );
-    for &obj in &tmp {
-        retain(env, obj);
-    }
-    let res = from_vec(env, tmp);
-    autorelease(env, res)
-}
-
 @end
 
 // Special variant for use by CFArray with NULL callbacks: objects aren't
 // necessarily Objective-C objects and won't be retained/released.
 @implementation _touchHLE_NSArray_non_retaining: _touchHLE_NSArray
+
+- (id)subarrayWithRange:(NSRange)range {
+    // No object messages to opaque pointers from a NULL-callback CFArray.
+    array_slice(env, this, range, false)
+}
 
 - (())dealloc {
     env.objc.dealloc_object(this, &mut env.mem)
@@ -1155,6 +1152,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 // necessarily Objective-C objects and won't be retained/released.
 @implementation _touchHLE_NSMutableArray_non_retaining: _touchHLE_NSMutableArray
 
+- (id)subarrayWithRange:(NSRange)range {
+    // No object messages to opaque pointers from a NULL-callback CFArray.
+    array_slice(env, this, range, false)
+}
+
 - (())dealloc {
     env.objc.dealloc_object(this, &mut env.mem)
 }
@@ -1179,6 +1181,30 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+fn checked_slice(count: NSUInteger, range: NSRange) -> std::ops::Range<NSUInteger> {
+    let start = range.location;
+    let end = start.checked_add(range.length).expect("subarrayWithRange: range overflow");
+    assert!(end <= count, "subarrayWithRange: range out of bounds");
+    start..end
+}
+
+fn array_slice(env: &mut Environment, array: id, range: NSRange, retaining: bool) -> id {
+    let count: NSUInteger = msg![env; array count];
+    let mut items = Vec::new();
+    for index in checked_slice(count, range) {
+        let object: id = msg![env; array objectAtIndex:index];
+        items.push(if retaining { retain(env, object) } else { object });
+    }
+    let result = if retaining {
+        from_vec(env, items)
+    } else {
+        let result: id = msg_class![env; _touchHLE_NSArray_non_retaining alloc];
+        env.objc.borrow_mut::<ArrayHostObject>(result).array = items;
+        result
+    };
+    autorelease(env, result)
+}
 
 fn assert_can_grow(env: &mut Environment, array: id) {
     let host = env.objc.borrow::<ArrayHostObject>(array);
@@ -1373,7 +1399,7 @@ mod tests {
         let pool: id = msg_class![env; NSAutoreleasePool new];
         let a: id = msg_class![env; NSObject new];
         let b: id = msg_class![env; NSObject new];
-        let owned = [a,b,a,b,b].into_iter().map(|o| retain(env, o)).collect();
+        let owned = [a, b, a, b, b].into_iter().map(|o| retain(env, o)).collect();
         let source = mutable_from_vec(env, owned);
         let range = NSRange { location: 0, length: 4 };
         let result: id = msg![env; source subarrayWithRange:range];
@@ -1385,7 +1411,7 @@ mod tests {
         release(env, source);
         let count: NSUInteger = msg![env; result count];
         assert_eq!(count, 4);
-        for (index, expected) in [a,b,a,b].into_iter().enumerate() {
+        for (index, expected) in [a, b, a, b].into_iter().enumerate() {
             let i = index as u32;
             let found: id = msg![env; result objectAtIndex:i];
             assert_eq!(found, expected);
@@ -1395,12 +1421,36 @@ mod tests {
         let middle = NSRange { location: 1, length: 2 };
         let second: id = msg![env; result subarrayWithRange:middle];
         let first: id = msg![env; second objectAtIndex:0u32];
-        assert_eq!(first,b);
+        assert_eq!(first, b);
         release(env, pool);
-        for o in [a,b] {
+        for o in [a, b] {
             assert_eq!(env.objc.get_refcount(o).get(), 1);
             release(env, o);
         }
+    }
+
+    #[test]
+    fn phase18_slice_range_and_raw_pointers() {
+        for (location, length) in [(6, 0), (5, 1), (1, u32::MAX), (u32::MAX, 2)] {
+            assert!(std::panic::catch_unwind(|| checked_slice(5, NSRange { location, length })).is_err());
+        }
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let src: id = msg_class![env; _touchHLE_NSMutableArray_non_retaining new];
+        let raw: id = env.mem.alloc(4).cast();
+        () = msg![env; src addObject:raw];
+        let r = NSRange { location: 0, length: 1 };
+        let slice: id = msg![env; src subarrayWithRange:r];
+        release(env, src);
+        let copy: id = msg![env; slice subarrayWithRange:r];
+        let object: id = msg![env; copy objectAtIndex:0u32];
+        assert_eq!(object, raw);
+        let selector = env.objc.register_host_selector("addObject:".to_owned(), &mut env.mem);
+        let writable: bool = msg![env; copy respondsToSelector:selector];
+        assert!(!writable);
+        release(env, pool);
+        env.mem.free(raw.cast());
     }
 
     #[test]
