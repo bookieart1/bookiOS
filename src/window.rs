@@ -459,6 +459,7 @@ pub struct Window {
     internal_gl_ins: Option<Box<dyn GLESContext>>,
     internal_drawable: Option<u32>,
     display_budget: u8,
+    focus_budget: u8,
     display_geometry: Option<((u32, u32), (u32, u32))>,
     display_route: Option<bool>,
     trace_next_swap: bool,
@@ -683,6 +684,7 @@ impl Window {
             internal_gl_ins: None,
             internal_drawable: None,
             display_budget: if options.display_trace { 48 } else { 0 },
+            focus_budget: if options.display_trace { 36 } else { 0 },
             display_geometry: None,
             display_route: None,
             trace_next_swap: false,
@@ -2066,6 +2068,9 @@ impl Window {
         self.window.gl_swap_window();
         if sample {
             self.trace_surface("after");
+            if unsafe { sdl2_sys::SDL_IsTextInputActive() as i32 } != 0 {
+                self.trace_text_focus("after-swap", 0, 0);
+            }
         }
     }
 
@@ -2374,6 +2379,19 @@ impl Window {
             true => self.video_ctx.enable_screen_saver(),
             false => self.video_ctx.disable_screen_saver(),
         }
+    }
+
+    // SDL reports requested keyboard state on UIKit, not proof of native
+    // visibility. Correlate with keyboard notifications and attached view.
+    pub(crate) fn trace_text_focus(&mut self, stage: &str, field: u32, target: u32) {
+        if self.focus_budget == 0 { return; }
+        self.focus_budget -= 1;
+        let (active, requested, focused) = unsafe {
+            (sdl2_sys::SDL_IsTextInputActive() as i32,
+             sdl2_sys::SDL_IsScreenKeyboardShown(self.window.raw()) as i32,
+             sdl2_sys::SDL_GetKeyboardFocus() == self.window.raw())
+        };
+        echo!("focus-trace stage={stage} field={field:#x} recipient={target:#x} text_active={active} requested={requested} window_focused={focused}");
     }
 
     pub fn start_text_input(&self) {

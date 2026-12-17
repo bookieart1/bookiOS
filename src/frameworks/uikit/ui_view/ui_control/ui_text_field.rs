@@ -251,6 +251,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())touchesBegan:(id)_touches // NSSet* of UITouch*
          withEvent:(id)_event { // UIEvent*
+    if env.options.display_trace && env.window.is_some() {
+        let field = this.to_bits();
+        let editing = env.objc.borrow::<UITextFieldHostObject>(this).editing;
+        env.on_parent_stack_in_coroutine(move |w, _| {
+            w.trace_text_focus(if editing { "tap-editing" } else { "tap-inactive" }, field, field);
+        });
+    }
     let _: bool = msg![env; this becomeFirstResponder];
 }
 
@@ -291,7 +298,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     let _: () = msg![env; center postNotificationName:name object:this userInfo:nil];
 
     env.framework_state.uikit.ui_responder.first_responder = this;
-    env.on_parent_stack_in_coroutine(|window, _| window.start_text_input());
+    let field = this.to_bits();
+    env.on_parent_stack_in_coroutine(move |window, _| {
+        window.trace_text_focus("start-before", field, field);
+        window.start_text_input();
+        window.trace_text_focus("start-after", field, field);
+    });
 
     let name = ns_string::get_static_str(env, UIKeyboardDidShowNotification);
     // TODO: userInfo
@@ -329,7 +341,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     let _: () = msg![env; center postNotificationName:name object:this userInfo:nil];
 
     env.framework_state.uikit.ui_responder.first_responder = nil;
-    env.on_parent_stack_in_coroutine(|window, _| window.stop_text_input());
+    let field = this.to_bits();
+    env.on_parent_stack_in_coroutine(move |window, _| {
+        window.stop_text_input();
+        window.trace_text_focus("stop-after", field, field);
+    });
 
     let name = ns_string::get_static_str(env, UIKeyboardDidHideNotification);
     // TODO: userInfo

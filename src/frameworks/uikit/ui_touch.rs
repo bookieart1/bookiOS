@@ -312,6 +312,11 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
         };
 
         let view: id = msg![env; window hitTest:location_in_window withEvent:event];
+        if env.options.display_trace && env.window.is_some() {
+            let field = env.framework_state.uikit.ui_responder.first_responder.to_bits();
+            let target = view.to_bits();
+            env.on_parent_stack_in_coroutine(move |w, _| w.trace_text_focus("down", field, target));
+        }
         if view == nil {
             log!(
                 "Couldn't find a view for touch at {:?} in window {:?}, discarding",
