@@ -400,7 +400,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 // UIResponder implementation
 // From the Apple UIView docs regarding [UIResponder nextResponder]:
 // "UIViewController similarly implements the method
-// and returns its viewÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢s superview."
+// and returns its viewÃ¢â‚¬â„¢s superview."
 // https://developer.apple.com/documentation/uikit/uiresponder/next?language=objc
 - (id)nextResponder {
     let view = msg![env; this view];

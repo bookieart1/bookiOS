@@ -91,7 +91,7 @@ fn phase6_url_get_string_borrows_spelling_across_autorelease() {
         for (source, file, expected) in [
             ("https://example.invalid/a%20b?c#d", false, "https://example.invalid/a%20b?c#d"),
             ("file:///A%20B", false, "file:///A%20B"),
-            ("/A B/%#?Ã©", true, "file:///A%20B/%25%23%3F%C3%A9/"),
+            ("/A B/%#?é", true, "file:///A%20B/%25%23%3F%C3%A9/"),
             ("../sprite.png", false, "../sprite.png"),
         ] {
             let pool: id = msg_class![env; NSAutoreleasePool new];

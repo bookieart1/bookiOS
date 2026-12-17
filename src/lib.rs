@@ -145,7 +145,7 @@ Special options:
 pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     let _ = PERFORMANCE_PROCESS_START.get_or_init(std::time::Instant::now);
     echo!(
-        "iDared 32bit {}{}{} â€” https://idared32bit-emu.com/ (based on touchHLE)",
+        "iDared 32bit {}{}{} — https://idared32bit-emu.com/ (based on touchHLE)",
         branding(),
         if branding().is_empty() { "" } else { " " },
         VERSION,
@@ -224,6 +224,7 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
                 returning_to_picker,
             )
         }));
+        mem::finish_guest_attempt(generation);
         let return_to_app_picker = match res {
             Ok(res) => res?,
             Err(e) => {
@@ -581,10 +582,6 @@ fn run_app(
     );
     echo!("=== End iDared Game Launch Performance ===");
     let result = env.run();
-    // Environment::run consumes `env`, so all of its fields (including Mem)
-    // have been destroyed and the guest unmap result is known here. Relieve
-    // Apple allocator caches only at this verified process-lifecycle boundary.
-    mem::finish_guest_memory_lifecycle();
     echo!(
         "iDared Return Performance: guest run and Environment teardown returned at process t={:.3} ms",
         performance_process_elapsed_ms()
