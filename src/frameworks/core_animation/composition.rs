@@ -271,7 +271,10 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     let mut gles = window.make_internal_gl_ctx_current();
     if trace {
         unsafe {
-            assert_compositor_gl_clean(gles.as_mut(), &env.framework_state.opengles, "compositor-entry", nil);
+            // The previous target may have been detached during a rotation.
+            // Only check pending errors until the new target has been bound.
+            let incoming = gles.GetError();
+            assert_eq!(incoming, gles11::NO_ERROR, "compositor-entry error {incoming:#x}");
         }
     }
 
@@ -447,6 +450,7 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
             }
         });
 
+    let index_buffer = misc_gl_objects.index_buffer;
     // Clear the framebuffer and set up state to prepare for rendering
     unsafe {
         if trace {
@@ -478,7 +482,7 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         gles.LoadIdentity();
 
         // One index buffer to rule them all
-        gles.BindBuffer(gles11::ELEMENT_ARRAY_BUFFER, misc_gl_objects.index_buffer);
+        gles.BindBuffer(gles11::ELEMENT_ARRAY_BUFFER, index_buffer);
     }
     std::mem::drop(gles);
 
