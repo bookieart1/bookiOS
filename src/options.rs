@@ -152,6 +152,9 @@ pub struct Options {
     pub preferred_languages: Option<Vec<String>>,
     pub headless: bool,
     pub print_fps: bool,
+    /// Diagnostic-only synthetic display exercise. Never starts the selected guest.
+    pub display_self_test: bool,
+    pub display_trace: bool,
     pub fps_limit: Option<f64>,
     pub force_composition: bool,
     pub network_access: bool,
@@ -194,6 +197,8 @@ impl Default for Options {
             preferred_languages: None,
             headless: false,
             print_fps: false,
+            display_self_test: false,
+            display_trace: false,
             fps_limit: Some(60.0), // Original iPhone is 60Hz and uses v-sync,
             force_composition: false,
             network_access: false,
@@ -428,6 +433,10 @@ impl Options {
             self.headless = true;
             // Can't show the dialog box when headless!
             self.popup_errors = false;
+        } else if arg == "--display-self-test" {
+            self.display_self_test = true;
+        } else if arg == "--display-trace" {
+            self.display_trace = true;
         } else if arg == "--print-fps" {
             self.print_fps = true;
         } else if let Some(value) = arg.strip_prefix("--fps-limit=") {

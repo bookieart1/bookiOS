@@ -172,6 +172,7 @@ pub(crate) fn run(options: &Options) {
             echo!("display-probe pass rotation={orientation:?} corners={actual:?}");
         }
     }
+    // Return to the compositor before releasing either synthetic guest.
     drop(loader);
     drop(primary);
     echo!("display-probe complete contexts=3 passes=5 negatives=2");
@@ -181,4 +182,27 @@ pub(crate) fn run(options: &Options) {
 #[test]
 fn phase18_multi_context_pixels_and_stale_target_controls() {
     run(&Options::default());
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn phase18_real_window_landscape_tap_and_portrait_restore() {
+    let options = Options::default();
+    let mut w = Window::new("iDared orientation and input", None, None, &options);
+    for (orientation, size, expected) in [
+        (Portrait, (320, 480), (80., 120.)),
+        (LandscapeLeft, (480, 320), (240., 120.)),
+        (LandscapeRight, (480, 320), (80., 360.)),
+        (PortraitUpsideDown, (320, 480), (240., 360.)),
+        (Portrait, (320, 480), (80., 120.)),
+    ] {
+        w.rotate_device(orientation);
+        assert_eq!(w.window.drawable_size(), size);
+        let (x, y, width, height) = w.viewport();
+        assert_eq!((width, height), size);
+        let p = (x as f32 + width as f32 / 4., y as f32 + height as f32 / 4.);
+        assert_eq!(transform_input_coords(&w, p, false), expected);
+        let center = (x as f32 + width as f32 / 2., y as f32 + height as f32 / 2.);
+        assert_eq!(transform_input_coords(&w, center, false), (160., 240.));
+    }
 }

@@ -195,7 +195,7 @@ pub extern "C" fn idared_set_host_orientation(callback: HostOrientationFn) {
     let _ = HOST_ORIENTATION.set(callback);
 }
 
-/// Tell SDL2 what orientation we want. Only useful on Android.
+/// Update the SDL orientation mask and ask the iOS scene to rotate.
 fn set_sdl2_orientation(orientation: DeviceOrientation) {
     // Despite the name, this hint works on Android too.
     sdl2::hint::set(
@@ -236,16 +236,17 @@ pub enum FingerId {
 }
 pub type Coords = (f32, f32);
 
-#[cfg(test)]
-mod display_probe;
+pub(crate) mod display_probe;
 
-// Current UIKit behavior under a window whose visible view has not caught up.
-fn choose_screen_target(_owned: Option<u32>, attached: u32) -> u32 {
-    attached
+// SDL can keep a different view attached until swap. Its GL names have
+// meaning only in its own context. Capture the internal binding at creation,
+// the same way the direct presenter captures each game's target.
+fn choose_screen_target(owned: Option<u32>, desktop: u32) -> u32 {
+    owned.unwrap_or(desktop)
 }
 
-fn cycle_fullscreen(rotatable: bool, _has_native_rotation: bool) -> bool {
-    rotatable
+fn cycle_fullscreen(rotatable: bool, has_native_rotation: bool) -> bool {
+    rotatable && !has_native_rotation
 }
 
 #[cfg(test)]
@@ -259,6 +260,8 @@ fn phase18_keep_native_fullscreen_during_asynchronous_rotation() {
         }
     }
     assert_eq!(conflicts, 0);
+    assert_eq!(choose_screen_target(None, 0), 0);
+    assert_eq!(choose_screen_target(Some(1), 2), 1);
     assert!(cycle_fullscreen(true, false));
     assert!(!cycle_fullscreen(false, false));
 }
@@ -454,6 +457,7 @@ pub struct Window {
     fullscreen: bool,
     scale_hack: NonZeroU32,
     internal_gl_ins: Option<Box<dyn GLESContext>>,
+    internal_drawable: Option<u32>,
     splash_image: Option<Image>,
     device_family: DeviceFamily,
     /// The emulated screen's size in portrait, if it's not the device family's
@@ -647,6 +651,7 @@ impl Window {
             fullscreen,
             scale_hack,
             internal_gl_ins: None,
+            internal_drawable: None,
             splash_image: launch_image,
             device_family,
             screen_size: None,
@@ -685,10 +690,20 @@ impl Window {
         // because SDL2 won't let us use more than one graphics API in the same
         // window, and we also need OpenGL ES for the app's own rendering.
         let mut gl_ins = create_gles1_ctx_no_parent_stack(&mut window, options);
-        {
-            let gl_ctx = gl_ins.make_current(&mut window);
+        let drawable = {
+            let mut gl_ctx = gl_ins.make_current(&mut window);
             log!("Driver info: {}", unsafe { gl_ctx.driver_description() });
-        }
+            if cfg!(target_os = "ios") {
+                use crate::gles::gles11_raw as gl;
+                let mut fb = 0;
+                unsafe { gl_ctx.GetIntegerv(gl::FRAMEBUFFER_BINDING_OES, &mut fb) };
+                assert_ne!(fb, 0, "iOS compositor has no initial drawable");
+                Some(fb as u32)
+            } else {
+                None
+            }
+        };
+        window.internal_drawable = drawable;
         window.internal_gl_ins = Some(gl_ins);
 
         if window.splash_image.is_some() {
@@ -2023,36 +2038,17 @@ impl Window {
         }
     }
 
-    /// The framebuffer object that backs the internal (compositor) context's
-    /// own on-screen view, for use when presenting the composited frame through
-    /// that context (see `core_animation::composition`).
-    ///
-    /// On iOS every GL context owns a separate view with its own
-    /// FBO/renderbuffer, and framebuffer objects are never shared between
-    /// contexts, so the composite must be drawn into *this* framebuffer for
-    /// SDL's `swapBuffers` (which presents the current context's view
-    /// renderbuffer) to show it. SDL reports the framebuffer of whichever view
-    /// is currently attached to the window, and making the internal context
-    /// current is what attaches its view â€” so this makes the internal context
-    /// current first, then reads the value. On desktop GL there is no such
-    /// per-view framebuffer and 0 is the genuine default framebuffer.
-    pub fn internal_ctx_default_framebuffer(&mut self) -> u32 {
-        #[cfg(target_os = "ios")]
-        {
-            // Attach the internal context's view (drops immediately; the SDL
-            // context stays current afterwards).
-            let _ = self.make_internal_gl_ctx_current();
-            choose_screen_target(None, self.get_sys_wm_info_ios().framebuffer)
-        }
-        #[cfg(not(target_os = "ios"))]
-        0
+    /// SDL's UIKit view refreshes storage in place on resize. The framebuffer
+    /// name belongs to this context until its view is destroyed. Desktop uses 0.
+    pub fn internal_ctx_default_framebuffer(&self) -> u32 {
+        choose_screen_target(self.internal_drawable, 0)
     }
 
     pub fn rebind_framebuffer(&mut self) {
         #[cfg(target_os = "ios")]
         {
             use crate::gles::gles11_raw as gles11;
-            let framebuffer = self.get_sys_wm_info_ios().framebuffer;
+            let framebuffer = self.internal_ctx_default_framebuffer();
             unsafe {
                 self.make_internal_gl_ctx_current()
                     .BindFramebufferOES(gles11::FRAMEBUFFER_OES, framebuffer);
@@ -2099,6 +2095,9 @@ impl Window {
         if Self::rotatable_fullscreen() {
             set_sdl2_orientation(new_orientation);
         }
+        // On iOS, the scene update above can complete asynchronously.
+        // SDL's UIKit controller sends RESIZED from viewDidLayoutSubviews.
+        // Exclusive mode re-entry races the old physical screen dimensions.
         if cycle_fullscreen(Self::rotatable_fullscreen(), cfg!(target_os = "ios")) {
             // Hack: from reading SDL2's source code, it seems that SDL2 will
             // only re-do the orientation when changing whether a window is

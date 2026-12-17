@@ -451,6 +451,13 @@ fn run_app(
         return Err(message);
     }
 
+    if options.display_self_test {
+        if options.headless {
+            return Err("The display self-test requires a window".into());
+        }
+        window::display_probe::run(&options);
+        return Ok(cfg!(target_os = "ios"));
+    }
     let environment_started = std::time::Instant::now();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         Environment::new(
