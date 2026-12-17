@@ -175,6 +175,16 @@ pub fn maybe_initialize_class(env: &mut Environment, receiver: id) {
     }
 }
 
+// OpenFeint's offline orientation helper is a local membership test.
+// Preserve normal dispatch if the original SDK is loaded. Its overlay
+// restrictions are irrelevant when no OpenFeint UI is present.
+type OrientationHelper = fn(&mut Environment, id, SEL, i32, ConstPtr<i32>, u32) -> bool;
+const OFFLINE_ORIENTATION: OrientationHelper = |env, _, _, requested, list, count| {
+    if list.is_null() || !(1..=4).contains(&requested) { return false; }
+    assert!(count <= 1024, "implausible orientation list length {count}");
+    (0..count).any(|i| env.mem.read(list + i) == requested)
+};
+
 /// Lookup the implementation of a method for a given class.
 /// This does not (and cannot) perform type checking!
 /// The is_super arg skips the first class if set.
@@ -290,6 +300,10 @@ pub fn lookup_imp_for_class(
             is_metaclass,
         }) = host_object.as_any().downcast_ref()
         {
+            if is_metaclass && name == "OpenFeint"
+                && selector.as_str(&env.mem) == "shouldAutorotateToInterfaceOrientation:withSupportedOrientations:andCount:" {
+                return Some(IMP::Host(&OFFLINE_ORIENTATION));
+            }
             let name = name.clone();
             let occurrence = env.objc.next_fake_lookup_occurrence(class, selector);
             if occurrence <= 32 || occurrence.is_power_of_two() {
@@ -956,4 +970,22 @@ mod tests {
             1
         );
     }
+}
+
+#[test]
+fn phase24_offline_orientation_uses_supplied_values_only() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let sel = env.objc.register_host_selector(
+        "shouldAutorotateToInterfaceOrientation:withSupportedOrientations:andCount:".to_owned(), &mut env.mem);
+    let data = env.mem.alloc(8).cast::<i32>();
+    env.mem.write(data, 4);
+    env.mem.write(data + 1, 3);
+    let list: ConstPtr<i32> = data.cast_const();
+    for v in 0..=5 {
+        assert_eq!(OFFLINE_ORIENTATION(env, nil, sel, v, list, 2), v == 3 || v == 4);
+        assert_eq!(OFFLINE_ORIENTATION(env, nil, sel, v, list, 1), v == 4);
+    }
+    assert!(!OFFLINE_ORIENTATION(env, nil, sel, 4, list, 0));
+    assert!(!OFFLINE_ORIENTATION(env, nil, sel, 4, ConstPtr::null(), 1));
+    env.mem.free(data.cast());
 }
