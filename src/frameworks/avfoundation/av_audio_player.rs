@@ -126,8 +126,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     // Check for errors. Return nil and write them to error if there are
     let tmp_afi_ptr: MutPtr<AudioFileID> = env.mem.alloc(guest_size_of::<AudioFileID>()).cast();
     let status = AudioFileOpenURL(env, url, kAudioFileReadPermission, 0, tmp_afi_ptr) as NSInteger;
-    let audio_file_id = env.mem.read(tmp_afi_ptr);
-    env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).audio_file_id = Some(audio_file_id);
+    if status == 0 {
+        let audio_file_id = env.mem.read(tmp_afi_ptr);
+        env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).audio_file_id = Some(audio_file_id);
+    }
     env.mem.free(tmp_afi_ptr.cast());
     if status != 0 {
         if !out_error.is_null() {
@@ -142,6 +144,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
 
+    // Some legacy callers inspect the error slot even on success. Replace
+    // residual stack bits with nil, without reading or releasing their value.
+    if !out_error.is_null() {
+        env.mem.write(out_error, nil);
+    }
     log_pang_lifetime(env, this, "init-url-success");
     this
 }
@@ -161,6 +168,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         Ok(audio_file_id) => {
             assert!(env.objc.borrow::<AVAudioPlayerHostObject>(this).audio_file_id.is_none());
             env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).audio_file_id = Some(audio_file_id);
+            if !out_error.is_null() {
+                env.mem.write(out_error, nil);
+            }
             log_pang_lifetime(env, this, "init-data-success");
             this
         }
@@ -170,7 +180,9 @@ pub const CLASSES: ClassExports = objc_classes! {
             let code = -1; // TODO: set a proper code
             let error = msg![env; error initWithDomain:domain code:code userInfo:nil];
             autorelease(env, error);
-            env.mem.write(out_error, error);
+            if !out_error.is_null() {
+                env.mem.write(out_error, error);
+            }
 
             log_pang_lifetime(env, this, "init-data-error");
             release(env, this);
@@ -560,8 +572,9 @@ mod tests {
         let data: id = msg_class![env; NSData dataWithBytesNoCopy:bytes length:length];
         let player: id = msg_class![env; AVAudioPlayer alloc];
         let error: MutPtr<id> = env.mem.alloc(4).cast();
-        env.mem.write(error, nil);
+        env.mem.write(error, id::from_bits(16));
         let player: id = msg![env; player initWithData:data error:error];
+        assert_eq!(env.mem.read(error), nil);
         assert_ne!(player, nil);
         let url: id = msg![env; player url];
         assert_eq!(url, nil);
@@ -573,6 +586,26 @@ mod tests {
         env.mem.free(error.cast());
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);
+    }
+
+    #[test]
+    fn phase23_audio_missing_file_reports_error_only_if_requested() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let path = ns_string::get_static_str(env, "/definitely-absent-phase23.wav");
+        let url: id = msg_class![env; NSURL fileURLWithPath:path];
+        let slot: MutPtr<id> = env.mem.alloc(4).cast();
+        for out in [slot, MutPtr::null()] {
+            env.mem.write(slot, nil);
+            let player: id = msg_class![env; AVAudioPlayer alloc];
+            let player: id = msg![env; player initWithContentsOfURL:url error:out];
+            assert_eq!(player, nil);
+            assert_eq!(env.mem.read(slot) == nil, out.is_null());
+        }
+        release(env, pool);
+        env.mem.free(slot.cast());
     }
 
     #[test]
