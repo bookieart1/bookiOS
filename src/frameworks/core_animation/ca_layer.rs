@@ -62,6 +62,8 @@ pub(super) struct CALayerHostObject {
     /// `CGImageRef*`
     pub(super) contents: id,
     /// The part of `contents` to show, in unit co-ordinates.
+    pub(super) masks_to_bounds: bool,
+    pub(super) contents_center: CGRect,
     pub(super) contents_rect: CGRect,
     pub(super) contents_gravity: ContentsGravity,
     /// Optional media object retained by AVPlayerLayer. Core Animation owns
@@ -247,6 +249,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         needs_display: false,
         needs_display_on_bounds_change: false,
         contents: nil,
+        masks_to_bounds: false,
+        contents_center: CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: 1.0, height: 1.0 }
+        },
         contents_rect: CGRect {
             origin: CGPoint { x: 0.0, y: 0.0 },
             size: CGSize { width: 1.0, height: 1.0 }
@@ -706,6 +713,19 @@ pub const CLASSES: ClassExports = objc_classes! {
     let old_contents = std::mem::replace(&mut host_obj.contents, new_contents);
     retain(env, new_contents);
     release(env, old_contents);
+}
+
+- (bool)masksToBounds {
+    env.objc.borrow::<CALayerHostObject>(this).masks_to_bounds
+}
+- (())setMasksToBounds:(bool)mask {
+    env.objc.borrow_mut::<CALayerHostObject>(this).masks_to_bounds = mask;
+}
+- (CGRect)contentsCenter {
+    env.objc.borrow::<CALayerHostObject>(this).contents_center
+}
+- (())setContentsCenter:(CGRect)rect {
+    env.objc.borrow_mut::<CALayerHostObject>(this).contents_center = rect;
 }
 
 - (CGRect)contentsRect {

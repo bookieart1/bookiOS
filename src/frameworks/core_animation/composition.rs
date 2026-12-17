@@ -498,6 +498,10 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
                 cumulative_transform,
                 opacity,
                 diagnostic_layer_checks,
+                [fb_width as f32 / screen_bounds.size.width, fb_height as f32 / screen_bounds.size.height],
+                [0, 0, fb_width as i32, fb_height as i32],
+                fb_height as i32,
+                false,
             );
         }
     }
@@ -620,6 +624,10 @@ unsafe fn composite_layer_recursive(
     cumulative_transform: Matrix<4>,
     opacity: CGFloat,
     diagnostic_layer_checks: bool,
+    pixel_scale: [f32; 2],
+    parent_clip: [i32; 4],
+    fb_height: i32,
+    parent_masked: bool,
 ) {
     // TODO: back-to-front drawing is not efficient, could we use front-to-back?
 
@@ -672,6 +680,16 @@ unsafe fn composite_layer_recursive(
             layer,
         );
     }
+
+    let masked = host_obj.masks_to_bounds;
+    let clip = if masked {
+        let [x, y, right, bottom] = intersect_mask(
+            &cumulative_transform, host_obj.bounds, pixel_scale, parent_clip);
+        if right <= x || bottom <= y { return; }
+        gles.Enable(gles11::SCISSOR_TEST);
+        gles.Scissor(x, fb_height - bottom, right - x, bottom - y);
+        [x, y, right, bottom]
+    } else { parent_clip };
 
     // Draw background color, if any
     let have_background = if let Some(background_color) = host_obj.background_color {
@@ -1003,12 +1021,27 @@ unsafe fn composite_layer_recursive(
                 layer,
             );
         }
-        gles.DrawElements(
-            gles11::TRIANGLES,
-            SQUARE_INDICES.len() as _,
-            gles11::UNSIGNED_BYTE,
-            0 as *const GLvoid,
-        );
+        let center = host_obj.contents_center;
+        let nine_slice = host_obj.contents_gravity == ContentsGravity::Resize
+            && (center.origin.x != 0.0 || center.origin.y != 0.0 ||
+                center.size.width != 1.0 || center.size.height != 1.0);
+        if nine_slice {
+            // The element buffer already contains nine indexed quads. Preserve
+            // edge widths in points and stretch only the central span.
+            let (x, u) = stretch_edges(center.origin.x, center.size.width, natural_width,
+                                       destination.size.width, u0, u1);
+            let (y, v) = stretch_edges(center.origin.y, center.size.height, natural_height,
+                                       destination.size.height, tex_coords[3], tex_coords[1]);
+            let positions = make_9patch_coords(x, y);
+            let uv = make_9patch_coords(u, v);
+            gles.VertexPointer(2, gles11::FLOAT, 0, positions.as_ptr().cast());
+            gles.TexCoordPointer(2, gles11::FLOAT, 0, uv.as_ptr().cast());
+            gles.DrawElements(gles11::TRIANGLES, INDICES_PER_9PATCH as _,
+                              gles11::UNSIGNED_BYTE, 0 as *const GLvoid);
+        } else {
+            gles.DrawElements(gles11::TRIANGLES, SQUARE_INDICES.len() as _,
+                              gles11::UNSIGNED_BYTE, 0 as *const GLvoid);
+        }
         if diagnostic_layer_checks {
             assert_compositor_gl_clean(
                 gles.as_mut(),
@@ -1042,7 +1075,6 @@ unsafe fn composite_layer_recursive(
         a.total_cmp(&b)
     });
     for &child_layer in &sublayers {
-        // TODO: clipping/masksToBounds support
         composite_layer_recursive(
             env,
             animation_state,
@@ -1050,8 +1082,61 @@ unsafe fn composite_layer_recursive(
             cumulative_transform,
             opacity,
             diagnostic_layer_checks,
+            pixel_scale,
+            clip,
+            fb_height,
+            masked || parent_masked,
         )
     }
+    if masked {
+        let mut gl = env.window.as_mut().unwrap().make_internal_gl_ctx_current();
+        let [x, y, right, bottom] = parent_clip;
+        gl.Scissor(x, fb_height - bottom, right - x, bottom - y);
+        if !parent_masked { gl.Disable(gles11::SCISSOR_TEST); }
+    }
+}
+
+// Scissor coordinates are in the intermediate target before host rotation.
+// Exact for axis-aligned and quarter-turn rectangles. A skew or arbitrary
+// angle receives a conservative enclosing rectangle, not a curved stencil.
+fn intersect_mask(matrix: &Matrix<4>, bounds: CGRect, scale: [f32; 2], parent: [i32; 4]) -> [i32; 4] {
+    let mut low = [f32::INFINITY; 2];
+    let mut high = [f32::NEG_INFINITY; 2];
+    for dx in [0.0, bounds.size.width] {
+        for dy in [0.0, bounds.size.height] {
+            let p = matrix.transform([bounds.origin.x + dx, bounds.origin.y + dy, 0.0, 1.0]);
+            for axis in 0..2 {
+                let coord = p[axis] * scale[axis];
+                low[axis] = low[axis].min(coord);
+                high[axis] = high[axis].max(coord);
+            }
+        }
+    }
+    [parent[0].max(low[0].round() as i32), parent[1].max(low[1].round() as i32),
+     parent[2].min(high[0].round() as i32), parent[3].min(high[1].round() as i32)]
+}
+
+fn stretch_edges(start: f32, span: f32, natural: f32, dest: f32, lo: f32, hi: f32)
+    -> ([f32; 4], [f32; 4])
+{
+    let start = start.clamp(0.0, 1.0);
+    let end = (start + span).clamp(start, 1.0);
+    let ratio = natural / dest.max((start + 1.0 - end) * natural).max(f32::EPSILON);
+    ([0.0, start * ratio, 1.0 - (1.0 - end) * ratio, 1.0],
+     [lo, lo + (hi - lo) * start, lo + (hi - lo) * end, hi])
+}
+
+#[test]
+fn phase23_mask_intersection_and_caps() {
+    use crate::frameworks::core_graphics::{CGPoint, CGSize};
+    let rect = CGRect { origin: CGPoint { x: 2.0, y: 3.0 }, size: CGSize { width: 6.0, height: 9.0 } };
+    assert_eq!(intersect_mask(&Matrix::identity(), rect, [2.0, 2.0], [0, 8, 12, 25]), [4, 8, 12, 24]);
+    let transform = Matrix::translate_3d(-10.0, 0.0, 0.0);
+    assert!(intersect_mask(&transform, rect, [1.0, 1.0], [0, 0, 50, 50])[2] < 0);
+    let (pos, uv) = stretch_edges(0.25, 0.5, 20.0, 40.0, 1.0, 0.0);
+    assert_eq!(pos, [0.0, 0.125, 0.875, 1.0]);
+    assert_eq!(uv, [1.0, 0.75, 0.25, 0.0]);
+    assert_eq!(stretch_edges(0.25, 0.5, 20.0, 4.0, 0.0, 1.0).0, [0.0, 0.5, 0.5, 1.0]);
 }
 
 const FLOATS_PER_POINT: usize = 2;
