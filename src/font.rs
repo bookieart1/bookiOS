@@ -25,6 +25,7 @@ pub struct Font {
     scale_factor: f32,
 }
 
+#[derive(Clone, Copy)]
 pub enum TextAlignment {
     Left,
     Center,
