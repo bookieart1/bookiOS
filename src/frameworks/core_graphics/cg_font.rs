@@ -120,6 +120,13 @@ fn CGFontGetUnitsPerEm(env: &mut Environment, font: CGFontRef) -> i32 {
     font.units_per_em().into()
 }
 
+fn CGFontGetCapHeight(env: &mut Environment, font: CGFontRef) -> i32 {
+    env.objc.borrow::<CGFontHostObject>(font).font.letter_height(true)
+}
+fn CGFontGetXHeight(env: &mut Environment, font: CGFontRef) -> i32 {
+    env.objc.borrow::<CGFontHostObject>(font).font.letter_height(false)
+}
+
 fn CGFontGetAscent(env: &mut Environment, font: CGFontRef) -> i32 {
     let font = &env.objc.borrow::<CGFontHostObject>(font).font;
     font.ascent_unscaled() as i32
@@ -231,6 +238,8 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGFontCopyPostScriptName(_)),
     export_c_func!(CGFontGetGlyphsForUnichars(_, _, _, _)),
     export_c_func!(CGFontGetUnitsPerEm(_)),
+    export_c_func!(CGFontGetCapHeight(_)),
+    export_c_func!(CGFontGetXHeight(_)),
     export_c_func!(CGFontGetAscent(_)),
     export_c_func!(CGFontGetDescent(_)),
     export_c_func!(CGFontGetLeading(_)),
@@ -255,6 +264,9 @@ mod tests {
         let font = CGFontCreateWithFontName(&mut env, name);
         assert!(!font.is_null());
         assert!(CGFontGetNumberOfGlyphs(&mut env, font) > 0);
+        let cap = CGFontGetCapHeight(&mut env, font);
+        let x = CGFontGetXHeight(&mut env, font);
+        assert!(cap > 0 && x > 0 && x <= cap);
         let copied_name = CGFontCopyPostScriptName(&mut env, font);
         assert_eq!(ns_string::to_rust_string(&mut env, copied_name), "Helvetica");
         CFRelease(&mut env, copied_name);

@@ -276,6 +276,17 @@ impl Font {
         }
     }
 
+    pub fn letter_height(&self, capital: bool) -> i32 {
+        let face = self.as_face_ref();
+        let metric = if capital { face.capital_height() } else { face.x_height() };
+        metric.filter(|&height| height > 0)
+            .or_else(|| {
+                let glyph = face.glyph_index(if capital { 'H' } else { 'x' })?;
+                face.glyph_bounding_box(glyph).map(|r| r.y_max)
+            })
+            .unwrap_or(0).into()
+    }
+
     pub fn global_bounding_box(&self) -> (i16, i16, i16, i16) {
         let rect = self.as_face_ref().global_bounding_box();
         (rect.x_min, rect.y_min, rect.x_max, rect.y_max)
