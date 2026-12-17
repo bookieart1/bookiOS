@@ -315,6 +315,21 @@ pub const CLASSES: ClassExports = objc_classes! {
 // time being.
 @implementation _touchHLE_NSSet: NSSet
 
+// Keyed sets and arrays both store NS.objects as a sequence of UIDs.
+// Use the public collection snapshot so callbacks can inspect the set.
+- (())encodeWithCoder:(id)coder {
+    let members: id = msg![env; this allObjects];
+    () = msg![env; members encodeWithCoder:coder];
+}
+
+- (id)initWithCoder:(id)coder {
+    let members: id = msg_class![env; NSArray alloc];
+    let members: id = msg![env; members initWithCoder:coder];
+    let result: id = msg![env; this initWithArray:members];
+    release(env, members);
+    result
+}
+
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::new(SetHostObject {
         dict: Default::default(),
@@ -398,6 +413,21 @@ pub const CLASSES: ClassExports = objc_classes! {
 // Our private subclass that is the single implementation of NSMutableSet for
 // the time being.
 @implementation _touchHLE_NSMutableSet: NSMutableSet
+
+// Keyed sets and arrays both store NS.objects as a sequence of UIDs.
+// Use the public collection snapshot so callbacks can inspect the set.
+- (())encodeWithCoder:(id)coder {
+    let members: id = msg![env; this allObjects];
+    () = msg![env; members encodeWithCoder:coder];
+}
+
+- (id)initWithCoder:(id)coder {
+    let members: id = msg_class![env; NSArray alloc];
+    let members: id = msg![env; members initWithCoder:coder];
+    let result: id = msg![env; this initWithArray:members];
+    release(env, members);
+    result
+}
 
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::new(SetHostObject {
