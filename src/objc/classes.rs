@@ -608,7 +608,8 @@ fn should_substitute_class(name: &str, allow_guest_openfeint: bool) -> bool {
         || name.starts_with("Flurry")
         || name.starts_with("Mobclix")
         || (name.starts_with("OpenFeint") && !allow_guest_openfeint)
-        || name.starts_with("FLStat")
+        // A prefix also catches unrelated game-owned statistics screens.
+        || name == "FLStat"
         || name.starts_with("Tapjoy")
 }
 
