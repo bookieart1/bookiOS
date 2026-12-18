@@ -549,6 +549,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (())commitAnimations {
     log_dbg!("[UIView commitAnimations]");
+    // Windows comparison only. A guest can conditionally open a block,
+    // then commit unconditionally. Do not consume a lower-level CA transaction.
+    #[cfg(windows)]
+    if env.options.test_unpaired_view_commit && env.framework_state.uikit.ui_view.animation_block_count == 0 {
+        return;
+    }
 
     // TODO: What if there's interleaved UIView animations and CATransactions?
     let animations = ca_transaction::ThreadLocalState::get_current_transaction(env).unwrap().get_animations();
@@ -1544,6 +1550,34 @@ pub const CLASSES: ClassExports = objc_classes! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn phase26_unpaired_commit_does_not_consume_another_transaction() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        assert!(!env.options.test_unpaired_view_commit);
+        assert_eq!(env.options.parse_argument("--test-unpaired-view-commit"), Ok(true));
+        () = msg_class![env; UIView commitAnimations];
+        assert!(ca_transaction::ThreadLocalState::get_current_transaction(env).is_none());
+        () = msg_class![env; CATransaction begin];
+        () = msg_class![env; UIView commitAnimations];
+        assert!(ca_transaction::ThreadLocalState::get_current_transaction(env).is_some());
+        let ctx = ConstVoidPtr::null();
+        () = msg_class![env; UIView beginAnimations:nil context:ctx];
+        () = msg_class![env; UIView beginAnimations:nil context:ctx];
+        () = msg_class![env; UIView commitAnimations];
+        assert_eq!(env.framework_state.uikit.ui_view.animation_block_count, 1);
+        () = msg_class![env; UIView commitAnimations];
+        assert_eq!(env.framework_state.uikit.ui_view.animation_block_count, 0);
+        assert!(ca_transaction::ThreadLocalState::get_current_transaction(env).is_some());
+        () = msg_class![env; CATransaction commit];
+        assert!(ca_transaction::ThreadLocalState::get_current_transaction(env).is_none());
+        release(env, pool);
+        env.mem.free(stack);
+    }
 
     #[test]
     fn phase26b_animation_delegate_replacement_and_empty_commit_balance() {
