@@ -657,6 +657,23 @@ pub const CLASSES: ClassExports = objc_classes! {
     if let Some(sel) = env.objc.lookup_selector(&format!("set{camel_case_key_string}:")).filter(|&sel| env.objc.class_has_method(class, sel))
         .or_else(|| env.objc.lookup_selector(&format!("_set{camel_case_key_string}:"))).filter(|&sel| env.objc.class_has_method(class, sel)
     ) {
+        // KVC extracts a scalar according to the destination. XML loaders
+        // commonly supply numeric text. Passing the object itself to a float
+        // setter would instead reinterpret its address as a tiny float.
+        if value != nil && !is_ns_value {
+            let string = env.objc.get_known_class("NSString", &mut env.mem);
+            let actual = ObjC::read_isa(value, &env.mem);
+            if env.objc.class_is_subclass_of(actual, string) {
+                let method = env.objc.get_class_method(class, sel);
+                if matches!(method_type_tokens(&method.types).as_slice(),
+                    [TYPE_VOID, TYPE_ID | TYPE_CLASS, TYPE_SEL, TYPE_FLOAT])
+                {
+                    let number: f32 = msg![env; value floatValue];
+                    () = msg_send(env, (this, sel, number));
+                    return;
+                }
+            }
+        }
         if is_ns_value {
             // NSValue is also an object. Only scalar destinations unbox it.
             // Find the selector's first (and only) argument type:
