@@ -50,6 +50,19 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.alloc_object(this, Box::<Achievement>::default(), &mut env.mem)
 }
 
++ (())loadAchievementsWithCompletionHandler:(MutPtr<BlockLiteral>)completion_handler {
+    if completion_handler.is_null() {
+        return;
+    }
+    // touchHLE does not authenticate a Game Center local player. Native
+    // GameKit therefore completes this optional service request with
+    // GKErrorNotAuthenticated rather than inventing achievement data.
+    let error = not_authenticated_error(env);
+    let invoke = env.mem.read(completion_handler).invoke;
+    assert_ne!(invoke.addr_without_thumb_bit(), 0);
+    () = invoke.call_from_host(env, (completion_handler.cast_void(), nil, error));
+}
+
 - (id)initWithIdentifier:(id)identifier {
     if identifier == nil {
         release(env, this);
@@ -106,19 +119,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.dealloc_object(this, &mut env.mem);
 }
 
-
-+ (())loadAchievementsWithCompletionHandler:(MutPtr<BlockLiteral>)completion_handler {
-    if completion_handler.is_null() {
-        return;
-    }
-    // touchHLE does not authenticate a Game Center local player. Native
-    // GameKit therefore completes this optional service request with
-    // GKErrorNotAuthenticated rather than inventing achievement data.
-    let error = not_authenticated_error(env);
-    let invoke = env.mem.read(completion_handler).invoke;
-    assert_ne!(invoke.addr_without_thumb_bit(), 0);
-    () = invoke.call_from_host(env, (completion_handler.cast_void(), nil, error));
-}
 
 @end
 
