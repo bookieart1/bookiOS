@@ -6,7 +6,7 @@
 //! `NSNull`.
 
 use crate::frameworks::foundation::ns_string;
-use crate::objc::{id, objc_classes, ClassExports, TrivialHostObject};
+use crate::objc::{id, msg, objc_classes, ClassExports, NSZonePtr, TrivialHostObject};
 
 #[derive(Default)]
 pub struct State {
@@ -35,6 +35,13 @@ pub const CLASSES: ClassExports = objc_classes! {
    }
 }
 
+// The class entry is the entire payload. Decoding must recover the same
+// object as +null, distinct from the archive's nil reference (UID zero).
++ (id)allocWithZone:(NSZonePtr)_zone { msg![env; this null] }
+- (())encodeWithCoder:(id)_coder {}
+- (id)initWithCoder:(id)_coder { this }
+- (id)copyWithZone:(NSZonePtr)_zone { this }
+
 - (id)retain { this }
 - (())release {}
 - (id)autorelease { this }
@@ -55,6 +62,22 @@ mod tests {
     use super::*;
     use crate::objc::{msg, msg_class};
     use crate::Environment;
+
+    #[test]
+    fn phase24_null_roundtrip_preserves_singleton() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let null: id = msg_class![env; NSNull null];
+        let data: id = msg_class![env; NSKeyedArchiver archivedDataWithRootObject:null];
+        let decoded: id = msg_class![env; NSKeyedUnarchiver unarchiveObjectWithData:data];
+        assert_eq!(decoded, null);
+        crate::objc::release(env, pool);
+        let same: id = msg_class![env; NSNull null];
+        assert_eq!(same, decoded);
+        env.mem.free(stack);
+    }
 
     #[test]
     fn description_uses_foundation_null_representation() {
