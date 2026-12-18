@@ -320,6 +320,27 @@ forControlEvents:(UIControlEvents)events {
     env.objc.borrow_mut::<UIControlHostObject>(this).action_targets.push((target, action, events));
 }
 
+- (())removeTarget:(id)target
+            action:(SEL)action
+  forControlEvents:(UIControlEvents)events {
+    // A missing target or action is a wildcard. Other event bits for the
+    // same registration remain active. Targets are weak, even on removal.
+    if events == 0 {
+        return;
+    }
+    let control = env.objc.borrow_mut::<UIControlHostObject>(this);
+    control.action_targets.retain_mut(|(registered, selector, mask)| {
+        if (target == nil || target == *registered)
+            && (action.is_null() || action == *selector)
+        {
+            *mask &= !events;
+            *mask != 0
+        } else {
+            true
+        }
+    });
+}
+
 - (())sendActionsForControlEvents:(UIControlEvents)events {
     // Programmatic action dispatch has no originating UIEvent. Deliver every
     // registered target whose event mask intersects the requested mask.
@@ -443,6 +464,51 @@ mod tests {
         assert_eq!(vertical, UIControlContentVerticalAlignmentCenter);
 
         release(env, control);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
+    fn phase26_remove_control_actions_masks_weak_targets_and_wildcards() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let button: id = msg_class![env; UIButton new];
+        let parent: id = msg_class![env; UIView new];
+        () = msg![env; parent addSubview:button];
+        let first = env.objc.register_host_selector("removeFromSuperview".to_owned(), &mut env.mem);
+        let second = env.objc.register_host_selector("setNeedsDisplay".to_owned(), &mut env.mem);
+        let any = <SEL as crate::abi::GuestArg>::from_regs(&[0]);
+        let both = UIControlEventTouchDown | UIControlEventTouchUpInside;
+        let original = env.objc.get_refcount(parent).get();
+        for (target, action) in [(button,first), (button,first), (parent,first), (parent,second), (nil,second)] {
+            () = msg![env; button addTarget:target action:action forControlEvents:both];
+        }
+        () = msg![env; button removeTarget:button action:first forControlEvents:UIControlEventTouchUpInside];
+        let remaining = env.objc.borrow::<UIControlHostObject>(button).action_targets.clone();
+        assert_eq!(remaining, vec![
+            (button,first,UIControlEventTouchDown), (button,first,UIControlEventTouchDown),
+            (parent,first,both), (parent,second,both), (nil,second,both),
+        ]);
+        let all = UIControlEvents::MAX;
+        () = msg![env; button removeTarget:parent action:any forControlEvents:all];
+        assert_eq!(env.objc.get_refcount(parent).get(), original);
+        () = msg![env; button removeTarget:nil action:second forControlEvents:all];
+        let zero = 0u32;
+        () = msg![env; button removeTarget:nil action:any forControlEvents:zero];
+        () = msg![env; button sendActionsForControlEvents:UIControlEventTouchUpInside];
+        let current: id = msg![env; button superview];
+        assert_eq!(current, parent);
+        () = msg![env; button sendActionsForControlEvents:UIControlEventTouchDown];
+        let current: id = msg![env; button superview];
+        assert_eq!(current, nil);
+        () = msg![env; button removeTarget:nil action:any forControlEvents:all];
+        () = msg![env; button removeTarget:nil action:any forControlEvents:all];
+        assert!(env.objc.borrow::<UIControlHostObject>(button).action_targets.is_empty());
+        release(env, button);
+        release(env, parent);
+        release(env, pool);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);
     }
