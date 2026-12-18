@@ -14,6 +14,7 @@ use crate::frameworks::core_foundation::cf_allocator::{kCFAllocatorDefault, CFAl
 use crate::frameworks::core_foundation::cf_run_loop::{CFRunLoopMode, CFRunLoopRef};
 use crate::frameworks::core_foundation::time::{CFAbsoluteTime, CFTimeInterval};
 use crate::frameworks::core_foundation::CFIndex;
+use crate::frameworks::foundation::ns_timer;
 use crate::mem::{MutPtr, MutVoidPtr, SafeRead};
 use crate::objc::{
     id, msg, msg_class, nil, objc_classes, Class, ClassExports, HostObject, NSZonePtr,
@@ -73,12 +74,12 @@ fn CFRunLoopTimerCreate(
 
     let selector = env.objc.lookup_selector("timerFireMethod:").unwrap();
 
-    let repeats = interval > 0.0;
-    msg_class![env; NSTimer timerWithTimeInterval:interval
-                                           target:target
-                                         selector:selector
-                                         userInfo:nil
-                                          repeats:repeats]
+    // The CF Create rule gives the caller its own reference, independent of
+    // the run loop and any autorelease pool active during construction.
+    let class = env.objc.get_known_class("NSTimer", &mut env.mem);
+    let timer = ns_timer::new_timer(env, class, interval, target, selector, nil, interval > 0.0);
+    crate::objc::release(env, target); // The timer retained its callback adapter.
+    timer
 }
 
 fn CFRunLoopAddTimer(

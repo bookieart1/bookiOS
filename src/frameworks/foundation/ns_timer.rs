@@ -37,7 +37,8 @@ struct NSTimerHostObject {
 }
 impl HostObject for NSTimerHostObject {}
 
-fn new_timer(
+/// Caller owns the timer. Only the convenience factories autorelease it.
+pub(crate) fn new_timer(
     env: &mut Environment,
     class: id,
     ns_interval: NSTimeInterval,
@@ -45,10 +46,10 @@ fn new_timer(
     selector: SEL,
     user_info: id,
     repeats: bool,
-    due_by: Instant,
 ) -> id {
     let ns_interval = ns_interval.max(0.0001);
     let rust_interval = Duration::from_secs_f64(ns_interval);
+    let due_by = Instant::now().checked_add(rust_interval).unwrap();
 
     retain(env, target);
     retain(env, user_info);
@@ -97,8 +98,6 @@ pub const CLASSES: ClassExports = objc_classes! {
                    selector:(SEL)selector
                    userInfo:(id)user_info
                     repeats:(bool)repeats {
-    let delay = Duration::from_secs_f64(ns_interval.max(0.0001));
-    let due_by = Instant::now().checked_add(delay).unwrap();
     let new = new_timer(
         env,
         this,
@@ -107,7 +106,6 @@ pub const CLASSES: ClassExports = objc_classes! {
         selector,
         user_info,
         repeats,
-        due_by,
     );
 
     log_dbg!(
@@ -145,9 +143,7 @@ pub const CLASSES: ClassExports = objc_classes! {
                           invocation:(id)invocation
                              repeats:(bool)repeats {
     let selector = env.objc.lookup_selector("invoke").unwrap();
-    let delay = Duration::from_secs_f64(interval.max(0.0001));
-    let due_by = Instant::now().checked_add(delay).unwrap();
-    let timer = new_timer(env, this, interval, invocation, selector, nil, repeats, due_by);
+    let timer = new_timer(env, this, interval, invocation, selector, nil, repeats);
     env.objc.borrow_mut::<NSTimerHostObject>(timer).invokes_invocation = true;
     let timer = autorelease(env, timer);
     let run_loop: id = msg_class![env; NSRunLoop currentRunLoop];
