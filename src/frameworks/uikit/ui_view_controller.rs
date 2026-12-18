@@ -227,6 +227,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())viewDidLoad {
     log_dbg!("[(UIViewController*){:?} viewDidLoad]", this);
 }
+// Legacy notification after unloading. The code that discards the view
+// owns that release. An override can call super without a second release,
+// even if the controller has already installed another view.
+- (())viewDidUnload {
+    log_dbg!("[(UIViewController*){:?} viewDidUnload]", this);
+}
 - (())viewWillAppear:(bool)animated {
     log_dbg!("[(UIViewController*){:?} viewWillAppear:{}]", this, animated);
 }
@@ -552,6 +558,32 @@ fn phase8_view_getter_returns_current_view_after_load_callback() {
     let second: id = msg![env; controller view];
     assert_ne!(first, nil);
     assert_eq!(first, second);
+    release(env, controller);
+    release(env, pool);
+}
+
+#[cfg(test)]
+#[test]
+fn phase26_legacy_unload_notification_preserves_controller_state() {
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let controller: id = msg_class![env; PhaseEightReplacingController new];
+    () = msg![env; controller viewDidUnload];
+    let loaded: bool = msg![env; controller isViewLoaded];
+    assert!(!loaded);
+    let view: id = msg![env; controller view];
+    let count: u32 = msg![env; view retainCount];
+    () = msg![env; controller viewDidUnload];
+    let current: id = msg![env; controller view];
+    let after: u32 = msg![env; current retainCount];
+    assert_eq!(current, view);
+    assert_eq!(after, count);
+    () = msg![env; controller setView:nil];
+    () = msg![env; controller viewDidUnload];
+    let loaded: bool = msg![env; controller isViewLoaded];
+    assert!(!loaded);
     release(env, controller);
     release(env, pool);
 }
