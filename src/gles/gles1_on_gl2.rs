@@ -158,6 +158,24 @@ fn phase11_palette_reset_is_limited_to_the_disabled_capability() {
     }
 }
 
+// Both APIs expose these limits as two ordinary floating-point values.
+// Let desktop GL perform the integer conversion for a glGetIntegerv call.
+fn integer_range_query(pname: GLenum) -> bool {
+    matches!(pname, gl21::SMOOTH_POINT_SIZE_RANGE | gl21::ALIASED_POINT_SIZE_RANGE
+        | gl21::SMOOTH_LINE_WIDTH_RANGE | gl21::ALIASED_LINE_WIDTH_RANGE)
+}
+
+#[test]
+fn phase25_integer_point_and_line_queries_are_pairs() {
+    for name in [0x0b12, 0x0b22, 0x846d, 0x846e] {
+        assert!(integer_range_query(name));
+        assert_eq!(GET_PARAMS.get_type_info(name), (ParamType::Float, 2));
+    }
+    for name in [gl21::CURRENT_COLOR, gl21::MODELVIEW_MATRIX, gl21::POINT_SIZE, 0xffff] {
+        assert!(!integer_range_query(name));
+    }
+}
+
 /// Table of `glGet` parameters shared by OpenGL ES 1.1 and OpenGL 2.1.
 const GET_PARAMS: ParamTable = ParamTable(&[
     (gl21::ACTIVE_TEXTURE, ParamType::Int, 1),
@@ -919,7 +937,8 @@ impl GLES for GLES1OnGL2<'_> {
 
         // Float parameters that can be queried as integers.
         let allowed_float = type_ == ParamType::Float
-            && (pname == gl21::POINT_SIZE_MAX
+            && (integer_range_query(pname)
+                || pname == gl21::POINT_SIZE_MAX
                 || pname == gl21::MAX_TEXTURE_MAX_ANISOTROPY_EXT
                 || pname == gl21::MAX_TEXTURE_LOD_BIAS_EXT);
 
