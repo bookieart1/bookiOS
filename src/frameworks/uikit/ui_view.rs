@@ -1416,10 +1416,23 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())setContentScaleFactor:(CGFloat)factor {
-    todo_objc_setter!(this, factor);
+    let layer: id = msg![env; this layer];
+    let factor = if factor == 0.0 {
+        let screen: id = msg_class![env; UIScreen mainScreen];
+        msg![env; screen scale]
+    } else {
+        factor
+    };
+    let old: CGFloat = msg![env; layer contentsScale];
+    if old != factor {
+        () = msg![env; layer setContentsScale:factor];
+        () = msg![env; this setNeedsLayout];
+        () = msg![env; this setNeedsDisplay];
+    }
 }
 - (CGFloat)contentScaleFactor {
-    1.0 // TODO
+    let layer: id = msg![env; this layer];
+    msg![env; layer contentsScale]
 }
 
 @end
@@ -1520,6 +1533,30 @@ pub const CLASSES: ClassExports = objc_classes! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase24_view_scale_updates_its_own_backing_layer() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let view: id = msg_class![env; UIView new];
+        let other: id = msg_class![env; UIView new];
+        let layer: id = msg![env; view layer];
+        let bounds: CGRect = msg![env; view bounds];
+        for scale in [2.0f32, 2.0, 1.5, 1.0] {
+            () = msg![env; view setContentScaleFactor:scale];
+            let actual: CGFloat = msg![env; view contentScaleFactor];
+            let backing: CGFloat = msg![env; layer contentsScale];
+            let unchanged: CGFloat = msg![env; other contentScaleFactor];
+            let after: CGRect = msg![env; view bounds];
+            assert_eq!((actual, backing, unchanged, after), (scale, scale, 1.0, bounds));
+        }
+        for obj in [view, other, pool] {
+            release(env, obj);
+        }
+        env.mem.free(stack);
+    }
 
     #[test]
     fn phase7_find_nested_controls_and_forget_detached_subtrees() {

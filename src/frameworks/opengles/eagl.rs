@@ -98,6 +98,30 @@ pub(super) struct EAGLContextHostObject {
 }
 impl HostObject for EAGLContextHostObject {}
 
+// Drawable bounds are in points. The guest's backing scale is independent
+// of the optional host supersampling multiplier.
+fn drawable_pixels(size: CGSize, scale: f32, multiplier: u32) -> Option<(u32, u32)> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let dimension = |points: f32| {
+        let pixels = (f64::from(points) * f64::from(scale)).round() * f64::from(multiplier);
+        (points >= 0.0 && pixels <= f64::from(i32::MAX)).then_some(pixels as u32)
+    };
+    Some((dimension(size.width)?, dimension(size.height)?))
+}
+
+#[test]
+fn phase24_drawable_scale_is_applied_once_per_dimension() {
+    let size = CGSize { width: 480.0, height: 320.0 };
+    assert_eq!(drawable_pixels(size, 1.0, 1), Some((480, 320)));
+    assert_eq!(drawable_pixels(size, 2.0, 1), Some((960, 640)));
+    assert_eq!(drawable_pixels(size, 1.5, 2), Some((1440, 960)));
+    for bad in [f32::NAN, -1.0, f32::INFINITY, f32::MAX] {
+        assert_eq!(drawable_pixels(size, bad, 1), None);
+    }
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -310,11 +334,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     let (width, height) = {
         let bounds: CGRect = msg![env; drawable bounds];
-        let CGSize { width, height } = bounds.size;
-        assert!((0.0..(u32::MAX as f32)).contains(&width));
-        assert!((0.0..(u32::MAX as f32)).contains(&height));
-        let scale_hack = env.options.scale_hack.get();
-        (width.round() as u32 * scale_hack, height.round() as u32 * scale_hack)
+        let scale: f32 = msg![env; drawable contentsScale];
+        let Some(size) = drawable_pixels(bounds.size, scale, env.options.scale_hack.get()) else {
+            return false;
+        };
+        size
     };
 
     let window = env.window.as_mut().expect("OpenGL ES is not supported in headless mode");
