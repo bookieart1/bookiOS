@@ -100,6 +100,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ui_screen::CONSTANTS,
         ui_view::ui_control::ui_text_field::CONSTANTS,
         ui_view::ui_window::CONSTANTS,
+        ui_view::ui_scroll_view::CONSTANTS,
     ],
     function_exports: &[
         ui_application::FUNCTIONS,

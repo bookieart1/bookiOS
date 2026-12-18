@@ -18,6 +18,21 @@ use crate::Environment;
 
 type UIScrollViewIndicatorStyle = NSInteger;
 
+use crate::dyld::{ConstantExports, HostConstant};
+
+const NORMAL: CGFloat = 0.998;
+const FAST: CGFloat = 0.99;
+pub const CONSTANTS: ConstantExports = &[
+    (
+        "_UIScrollViewDecelerationRateNormal",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(NORMAL).cast().cast_const()),
+    ),
+    (
+        "_UIScrollViewDecelerationRateFast",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(FAST).cast().cast_const()),
+    ),
+];
+
 pub struct UIScrollViewHostObject {
     superclass: super::UIViewHostObject,
     /// UIScrollViewDelegate, weak reference
@@ -25,6 +40,8 @@ pub struct UIScrollViewHostObject {
     delays_content_touches: bool,
     can_cancel_content_touches: bool,
     bounces: bool,
+    // Configuration is observable even though inertial scrolling isn't simulated yet.
+    deceleration_rate: CGFloat,
     always_vertical: bool,
     always_horizontal: bool,
     elastic_drag: bool,
@@ -47,6 +64,7 @@ impl Default for UIScrollViewHostObject {
             delays_content_touches: true,
             can_cancel_content_touches: true,
             bounces: true,
+            deceleration_rate: NORMAL,
             always_vertical: false,
             always_horizontal: false,
             elastic_drag: false,
@@ -96,6 +114,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())setCanCancelContentTouches:(bool)can_cancel_content_touches {
     env.objc.borrow_mut::<UIScrollViewHostObject>(this).can_cancel_content_touches = can_cancel_content_touches;
+}
+
+- (CGFloat)decelerationRate {
+    env.objc.borrow::<UIScrollViewHostObject>(this).deceleration_rate
+}
+- (())setDecelerationRate:(CGFloat)value {
+    env.objc.borrow_mut::<UIScrollViewHostObject>(this).deceleration_rate = value;
 }
 
 - (bool)bounces {
@@ -390,6 +415,37 @@ fn finish_drag(env: &mut Environment, this: id) {
         () = msg![env; this setContentOffset:offset];
         tell_delegate(env, this, "scrollViewDidScroll:");
     }
+}
+
+#[test]
+fn phase26c_scroll_rates_are_guest_floats_and_independent() {
+    use crate::objc::{msg_class, release};
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    for (name, value) in CONSTANTS {
+        let HostConstant::Custom(make) = value else { panic!() };
+        let addr = make(env);
+        let float: f32 = env.mem.read(addr.cast());
+        assert_eq!(float, match *name {
+            "_UIScrollViewDecelerationRateNormal" => 0.998,
+            "_UIScrollViewDecelerationRateFast" => 0.99,
+            _ => panic!(),
+        });
+    }
+    let a: id = msg_class![env; UIScrollView new];
+    let b: id = msg_class![env; UIScrollView new];
+    for rate in [FAST, 0.994, NORMAL] {
+        () = msg![env; a setDecelerationRate:rate];
+        let result: f32 = msg![env; a decelerationRate];
+        let other: f32 = msg![env; b decelerationRate];
+        assert_eq!(result, rate);
+        assert_eq!(other, NORMAL);
+    }
+    release(env, a);
+    release(env, b);
+    () = msg![env; pool drain];
 }
 
 #[test]
