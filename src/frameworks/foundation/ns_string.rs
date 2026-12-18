@@ -1117,6 +1117,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (NSComparisonResult)compare:(id)other { // NSString*
+    // Historical ordering for nil is unspecified. Never apply this to
+    // compare:options:, equality, sorting by default, or a nil receiver.
+    if other == nil && env.options.compare_missing_string {
+        return NSOrderedDescending;
+    }
     msg![env; this compare:other options:NSLiteralSearch]
 }
 
@@ -2961,6 +2966,28 @@ fn line_range_helper(
 #[cfg(test)]
 mod ns_string_tests {
     use super::*;
+
+    #[test]
+    fn phase26_optional_missing_comparison_preserves_valid_order_and_nil_receiver() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        assert!(!env.options.compare_missing_string);
+        assert_eq!(env.options.parse_argument("--compare-missing-string"), Ok(true));
+        assert!(!env.options.keep_launch_landscape);
+        let a = from_rust_string(env, "a".to_owned());
+        let b = from_rust_string(env, "b".to_owned());
+        let missing: id = nil;
+        for (left, right, expected) in [
+            (a, missing, NSOrderedDescending),
+            (missing, a, NSOrderedSame),
+            (a, a, NSOrderedSame),
+            (a, b, NSOrderedAscending),
+            (b, a, NSOrderedDescending),
+        ] {
+            let actual: NSComparisonResult = msg![env; left compare:right];
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn development_255_combined_literal_case_insensitive_compare_contract() {

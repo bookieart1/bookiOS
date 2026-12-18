@@ -127,6 +127,10 @@ pub struct Options {
     pub align_controller_orientation: bool,
     /// Opt-in early layout for a pending change of drawable orientation at launch.
     pub layout_swapped_drawable: bool,
+    /// Diagnostic only. Preserve landscape during conflicting launch queries.
+    pub keep_launch_landscape: bool,
+    /// Diagnostic only. Treat a missing argument to plain compare: as unequal.
+    pub compare_missing_string: bool,
     /// Windows experiment for launch geometry sampled before the first frame.
     #[cfg(windows)]
     pub layout_visible_window: bool,
@@ -175,6 +179,8 @@ impl Default for Options {
             initial_orientation: DeviceOrientation::Portrait,
             align_controller_orientation: false,
             layout_swapped_drawable: false,
+            keep_launch_landscape: false,
+            compare_missing_string: false,
             #[cfg(windows)]
             layout_visible_window: false,
             #[cfg(windows)]
@@ -243,6 +249,14 @@ impl Options {
         #[cfg(windows)]
         if arg == "--compare-null-setters" {
             self.compare_null_setters = true;
+            return Ok(true);
+        }
+        if arg == "--keep-launch-landscape" {
+            self.keep_launch_landscape = true;
+            return Ok(true);
+        }
+        if arg == "--compare-missing-string" {
+            self.compare_missing_string = true;
             return Ok(true);
         }
         if arg == "--layout-swapped-drawable" {
