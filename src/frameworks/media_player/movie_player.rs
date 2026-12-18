@@ -414,6 +414,8 @@ mod tests {
     #[test]
     fn phase26c_movie_controller_owns_stable_player_and_cancels_preload() {
         let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
         let pool: id = msg_class![env; NSAutoreleasePool new];
         let path = ns_string::get_static_str(env, "/demo.mov");
         let url: id = msg_class![env; NSURL fileURLWithPath:path];
@@ -430,6 +432,9 @@ mod tests {
         assert!(State::get(env).pending_notifications.is_empty());
         handle_players(env);
         release(env, pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+
     }
 
     #[test]
