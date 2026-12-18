@@ -1786,6 +1786,19 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (f32)floatValue {
     float_value_common(env, this)
 }
+- (bool)boolValue {
+    let string = to_rust_string(env, this);
+    let string = string.trim_start_matches(|c: char| {
+        c.is_ascii_whitespace() || c == '-' || c == '+' || c == '0'
+    });
+
+    let matching_values = "YyTt123456789";
+    string.chars()
+        .next()
+        .map(|c| matching_values.contains(c))
+        .unwrap_or(false)
+}
+
 - (f64)doubleValue {
     float_value_common(env, this)
 }
@@ -2167,19 +2180,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     path.starts_with('/') || path.starts_with('~')
 }
 
-
-- (bool)boolValue {
-    let string = to_rust_string(env, this);
-    let string = string.trim_start_matches(|c: char| {
-        c.is_ascii_whitespace() || c == '-' || c == '+' || c == '0'
-    });
-
-    let matching_values = "YyTt123456789";
-    string.chars()
-        .next()
-        .map(|c| matching_values.contains(c))
-        .unwrap_or(false)
-}
 
 - (id)dataUsingEncoding:(NSStringEncoding)encoding
    allowLossyConversion:(bool)lossy {
@@ -2977,6 +2977,24 @@ mod ns_string_tests {
         let units = [0x0041, 0x03a9];
         let bytes = encode_utf16_units(&units, NSUTF16StringEncoding, false, true).unwrap();
         assert_eq!(bytes, vec![0xff, 0xfe, 0x41, 0x00, 0xa9, 0x03]);
+    }
+
+    #[test]
+    fn phase25_string_boolean_inherited_by_mutable_strings() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let mutable = mutable_from_rust_string(env, String::new());
+        for (text,expected) in [
+            ("",false), ("NO",false), ("true",true), ("0",false),
+            ("  -0002",true), ("Y",true), ("false",false),
+        ] {
+            let immutable = from_rust_string(env, text.to_owned());
+            () = msg![env; mutable setString:immutable];
+            let original: bool = msg![env; immutable boolValue];
+            let changed: bool = msg![env; mutable boolValue];
+            assert_eq!((original,changed), (expected,expected));
+            release(env, immutable);
+        }
+        release(env, mutable);
     }
 
     #[test]
