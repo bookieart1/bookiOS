@@ -152,3 +152,54 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frameworks::core_foundation::CFRelease;
+    use crate::frameworks::foundation::{ns_run_loop, ns_string};
+    use crate::objc::release;
+
+    #[test]
+    fn phase26e_timer_create_survives_the_factory_pool() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let timer = CFRunLoopTimerCreate(
+            env, kCFAllocatorDefault, 0.0, 0.1, 0, 0, GuestFunction::null_ptr(), MutPtr::null(),
+        );
+        release(env, pool);
+        assert!(env.objc.get_host_object(timer).is_some());
+        assert!(CFRunLoopTimerIsValid(env, timer));
+        CFRelease(env, timer);
+        assert!(env.objc.get_host_object(timer).is_none());
+    }
+
+    #[test]
+    fn phase26e_timer_invalidate_and_release_inside_callback() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let run_loop: id = msg_class![env; NSRunLoop currentRunLoop];
+        let mode = ns_string::get_static_str(env, ns_run_loop::NSDefaultRunLoopMode);
+        let timer = CFRunLoopTimerCreate(
+            env, kCFAllocatorDefault, 0.0, 0.1, 0, 0, GuestFunction::null_ptr(), MutPtr::null(),
+        );
+        CFRunLoopAddTimer(env, run_loop, timer, mode);
+        release(env, pool);
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        // Model the run-loop snapshot and the firing guard around guest code.
+        crate::objc::retain(env, timer);
+        crate::objc::retain(env, timer);
+        CFRunLoopTimerInvalidate(env, timer);
+        assert!(!ns_run_loop::contains_timer(env, run_loop, timer, mode));
+        CFRelease(env, timer);
+        release(env, timer);
+        assert!(env.objc.get_host_object(timer).is_some());
+        release(env, timer);
+        assert!(env.objc.get_host_object(timer).is_none());
+        release(env, pool);
+    }
+}
