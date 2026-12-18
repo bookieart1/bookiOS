@@ -187,9 +187,9 @@ jobs:
         run: cd "$GITHUB_WORKSPACE/tests" && curl -L https://github.com/touchHLE/common-3.0-sdk/releases/latest/download/common-3.0.sdk-macOS-universal.tar.gz | tar xzv
       - name: Install the x86_64 macOS Rust target
         run: rustup target add x86_64-apple-darwin
-      - name: Verify picker experiment selection and per-game filtering
+      - name: Verify picker session settings and per-game filtering
         run: |
-          swiftc -swift-version 5 iphone/iDared32bit/PickerExperiments.swift tests/PickerExperimentsTests.swift -o "$RUNNER_TEMP/picker-tests"
+          swiftc -swift-version 5 iphone/iDared32bit/PickerSessionSettings.swift tests/PickerSessionSettingsTests.swift -o "$RUNNER_TEMP/picker-tests"
           "$RUNNER_TEMP/picker-tests"
       - name: Start host Cargo compile timer
         run: echo "HOST_CARGO_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"

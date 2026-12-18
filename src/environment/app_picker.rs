@@ -2737,7 +2737,7 @@ const QUICK_OPTIONS: &[QuickOption] = &[
     },
     QuickOption {
         label: "Network access",
-        footer: "Off means games work as if in airplane mode.",
+        footer: "Off simulates airplane mode. If enabled, network access stays on for subsequent games until you turn it off, reset settings or quit iDared.",
         kind: QuickOptionKind::Switch {
             default: false,
             on: Some("--allow-network-access"),
@@ -3071,10 +3071,10 @@ fn phase27_all_experiments_remain_scoped_to_each_game() {
     let mut labels = std::collections::HashSet::new();
     let values: Vec<_> = quick_options()
         .map(|option| {
+            assert!(labels.insert(option.label));
             if comparison_games(option).is_empty() {
                 option.default_value()
             } else {
-                assert!(labels.insert(option.label));
                 1
             }
         })

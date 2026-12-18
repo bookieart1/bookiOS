@@ -68,7 +68,6 @@ pub enum Picked {
 /// What the picker keeps when it's shown again.
 pub struct ReloadState {
     page: usize,
-    quick_option_values: Vec<usize>,
 }
 
 fn parse_picker_result(paths: &[PathBuf], result: String) -> Result<Picked, String> {
@@ -80,11 +79,9 @@ fn parse_picker_result(paths: &[PathBuf], result: String) -> Result<Picked, Stri
     if result.starts_with("reload\n") {
         lines.next();
         let page = lines.next().and_then(|page| page.parse().ok()).unwrap_or(0);
-        let quick_option_values = lines.map(|value| value.parse().unwrap_or(0)).collect();
         echo!("The Games folder changed, so the app picker is shown again.");
         return Ok(Picked::Reload(ReloadState {
             page,
-            quick_option_values,
         }));
     }
     let app = lines
@@ -183,7 +180,7 @@ pub fn app_picker(
     let json = format!(
         "{{\"apps\":[{}],\"error\":{},\"wallpaperPath\":{},\
          \"wallpaperFolder\":{},\"wallpaperFiles\":[{}],\"appsFolder\":{},\
-         \"initialPage\":{},\"initialQuickOptionValues\":{},\"branding\":{},\
+         \"initialPage\":{},\"branding\":{},\
          \"shortVersionText\":{},\"copyright\":{},\
          \"fileManagerURL\":{},\"websiteURL\":{},\"quickOptions\":[{}],\
          \"startError\":{},\"performanceScanID\":{},\"performanceContext\":{},\
@@ -205,14 +202,6 @@ pub fn app_picker(
         state
             .as_ref()
             .map_or("null".to_owned(), |state| state.page.to_string()),
-        state.as_ref().map_or("null".to_owned(), |state| {
-            let values: Vec<String> = state
-                .quick_option_values
-                .iter()
-                .map(usize::to_string)
-                .collect();
-            format!("[{}]", values.join(","))
-        }),
         json_string(branding),
         json_string(crate::DISPLAY_VERSION),
         json_string(&crate::licenses::get_text()),
