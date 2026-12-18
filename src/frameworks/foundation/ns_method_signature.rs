@@ -140,9 +140,11 @@ fn parse_signature_inner(env: &mut Environment, curr: ConstPtr<u8>) -> (GuestUSi
         b'^' | b'{' if c == b'{' || env.mem.read(curr + 1) == b'{' => {
             let bytes = env.mem.cstr_at(curr);
             let extent = if c == b'{' {
-                let point = b"{CGPoint=ff}";
-                assert!(bytes.starts_with(point), "unsupported method structure argument");
-                point.len() as u32
+                [b"{CGPoint=ff}".as_slice(), b"{CGSize=ff}".as_slice()]
+                    .into_iter()
+                    .find(|kind| bytes.starts_with(kind))
+                    .expect("unsupported method structure argument")
+                    .len() as u32
             } else {
                 struct_pointer_extent(bytes).expect("unterminated struct pointer encoding") as u32
             };

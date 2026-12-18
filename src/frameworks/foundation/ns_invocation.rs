@@ -7,7 +7,7 @@
 
 use crate::abi::{extend_stack_for_args, write_next_arg, GuestArg};
 use crate::cpu::Cpu;
-use crate::frameworks::core_graphics::{CGPoint, CGRect};
+use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::{NSInteger, NSUInteger};
 use crate::libc::string::strdup;
 use crate::mem::{ConstPtr, MutPtr, MutVoidPtr};
@@ -339,6 +339,10 @@ pub const CLASSES: ClassExports = objc_classes! {
             .map(|selector| selector.as_str(&env.mem) == "initWithFrame:")
             .unwrap_or(false);
     let new: MutVoidPtr = match arg_type.as_str() {
+        "c" => {
+            let byte: u8 = env.mem.read(arg_loc.cast());
+            env.mem.alloc_and_write(byte).cast()
+        }
         "i" | "I" => {
             let bits: u32 = env.mem.read(arg_loc.cast());
             env.mem.alloc_and_write(bits).cast()
@@ -373,6 +377,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
         "{CGPoint=ff}" => {
             let p: CGPoint = env.mem.read(arg_loc.cast());
+            env.mem.alloc_and_write(p).cast()
+        }
+        "{CGSize=ff}" => {
+            let p: CGSize = env.mem.read(arg_loc.cast());
             env.mem.alloc_and_write(p).cast()
         }
         "?" if is_init_with_frame_rect => {
@@ -466,6 +474,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             "i" | "I" => <u32 as GuestArg>::REG_COUNT,
             "f" => <f32 as GuestArg>::REG_COUNT,
             "{CGPoint=ff}" => <CGPoint as GuestArg>::REG_COUNT,
+            "{CGSize=ff}" => <CGSize as GuestArg>::REG_COUNT,
             "c" => <u8 as GuestArg>::REG_COUNT,
             "*" => <MutPtr<u8> as GuestArg>::REG_COUNT,
             // pointer cases
@@ -508,6 +517,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         match arg_type {
             "{CGPoint=ff}" => {
                 let p: CGPoint = env.mem.read(arg_slot.cast());
+                write_next_arg(&mut reg_offset, env.cpu.regs_mut(), &mut env.mem, p);
+            }
+            "{CGSize=ff}" => {
+                let p: CGSize = env.mem.read(arg_slot.cast());
                 write_next_arg(&mut reg_offset, env.cpu.regs_mut(), &mut env.mem, p);
             }
             "@" => {
@@ -641,6 +654,12 @@ thread_local! {
 pub const FORWARD_TEST_CLASSES: ClassExports = objc_classes! {
 (env, this, _cmd);
 @implementation PhaseFiveSink: NSObject
+- (())recordSizeWith:(id)a other:(id)b size:(CGSize)size first:(i32)first second:(i32)second flag:(u8)flag {
+    assert_eq!((a, b), (this, nil));
+    assert_eq!((size.width, size.height), (84.0, -7.25));
+    assert_eq!((first, second, flag), (-18, 503, 1));
+    RECEIVED.with(|r| r.set(Some(70)));
+}
 - (())recordPoint:(CGPoint)p {
     assert_eq!((p.x, p.y), (-17.5, 231.25));
     RECEIVED.with(|r| r.set(Some(9)));
@@ -805,5 +824,48 @@ fn phase9_deferred_point_result_and_split_stack() {
         env.mem.free(raw);
         release(env, inv);
     }
+    env.mem.free(stack);
+}
+
+#[test]
+fn phase26_size_stack_with_two_objects_integers_and_byte() {
+    use crate::objc::msg_class;
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    let sp = stack.to_bits() + 0x10000;
+    env.cpu.regs_mut()[Cpu::SP] = sp;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let types = env.mem.alloc_and_write_cstr(b"v36@0:4@8@12{CGSize=ff}16i24i28c32").cast_const();
+    let sig: id = msg_class![env; NSMethodSignature signatureWithObjCTypes:types];
+    let inv: id = msg_class![env; NSInvocation invocationWithMethodSignature:sig];
+    env.mem.free(types.cast_mut().cast());
+    retain(env, inv);
+    let sink: id = msg_class![env; PhaseFiveSink new];
+    let sel = env.objc.register_host_selector(
+        "recordSizeWith:other:size:first:second:flag:".to_owned(), &mut env.mem);
+    () = msg![env; inv setTarget:sink];
+    () = msg![env; inv setSelector:sel];
+    let values: [MutVoidPtr; 6] = [
+        env.mem.alloc_and_write(sink).cast(),
+        env.mem.alloc_and_write(nil).cast(),
+        env.mem.alloc_and_write(CGSize { width: 84.0, height: -7.25 }).cast(),
+        env.mem.alloc_and_write(-18i32).cast(),
+        env.mem.alloc_and_write(503i32).cast(),
+        env.mem.alloc_and_write(1u8).cast(),
+    ];
+    for (i, slot) in values.into_iter().enumerate() {
+        let index = i as i32 + 2;
+        () = msg![env; inv setArgument:slot atIndex:index];
+        env.mem.free(slot);
+    }
+    () = msg![env; inv retainArguments];
+    release(env, sink);
+    release(env, pool);
+    RECEIVED.with(|r| r.set(None));
+    () = msg![env; inv invoke];
+    assert_eq!(env.cpu.regs()[Cpu::SP], sp);
+    assert_eq!(RECEIVED.with(|r| r.take()), Some(70));
+    release(env, inv);
+    env.cpu.regs_mut()[Cpu::SP] = 0;
     env.mem.free(stack);
 }
