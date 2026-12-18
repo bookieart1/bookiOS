@@ -124,7 +124,11 @@ fn calloc(env: &mut Environment, count: GuestUSize, size: GuestUSize) -> MutVoid
     set_errno(env, 0);
 
     let total = size.checked_mul(count).unwrap();
-    env.mem.calloc(total)
+    let p = env.mem.calloc(total);
+    if env.options.direct_instances && count == 1 && env.mem.measured_classes.contains_key(&size) {
+        env.mem.direct_blocks.insert(p.to_bits(), size);
+    }
+    p
 }
 
 fn valloc(env: &mut Environment, size: GuestUSize) -> MutVoidPtr {

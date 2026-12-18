@@ -401,6 +401,12 @@ fn objc_msgSend_inner(
             return;
         }
     }
+    if env.options.direct_instances && super2.is_none() && message_type_info.is_none()
+        && env.objc.lookup_selector("init") == Some(selector)
+        && env.objc.get_host_object(receiver).is_none()
+    {
+        env.objc.register_direct_instance(receiver, orig_class, &mut env.mem);
+    }
     if !skip_initialize {
         maybe_initialize_class(env, receiver);
     }

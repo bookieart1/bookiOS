@@ -276,6 +276,42 @@ impl super::ObjC {
         self.alloc_object_inner(isa, size, host_object, mem, None)
     }
 
+    // Some legacy class clusters construct an object in a calloc block,
+    // write isa via the runtime offset and send init. Require intact allocation
+    // provenance, an actual guest class with custom allocation and deallocation,
+    // and no payload before adopting it. Do not repair arbitrary receivers.
+    pub(super) fn register_direct_instance(&mut self, obj: id, cls: Class, mem: &mut Mem) -> bool {
+        if self.objects.contains_key(&obj) {
+            return false;
+        }
+        let Some(&size) = mem.direct_blocks.get(&obj.to_bits()) else { return false };
+        if size < 4 || !mem.measured_classes.get(&size).is_some_and(|v| v.contains(&cls.to_bits()))
+            || Self::try_read_isa(obj, mem) != Some(cls)
+            || !mem.bytes_at(obj.cast(), size)[4..].iter().all(|&x| x == 0) {
+            return false;
+        }
+        let Some(class) = self.get_host_object(cls)
+            .and_then(|h| h.as_any().downcast_ref::<ClassHostObject>()) else { return false };
+        let Some(meta) = self.get_host_object(Self::read_isa(cls, mem))
+            .and_then(|h| h.as_any().downcast_ref::<ClassHostObject>()) else { return false };
+        if class.is_metaclass || !meta.is_metaclass || class.instance_size != size
+            || !self.lookup_selector("allocWithZone:").is_some_and(|sel| meta.guest_method_signatures.contains_key(&sel))
+            || !self.lookup_selector("dealloc").is_some_and(|sel| class.guest_method_signatures.contains_key(&sel)) {
+            return false;
+        }
+        mem.direct_blocks.remove(&obj.to_bits());
+        if let Some(history) = &mut mem.object_history {
+            history.allocated(obj.to_bits(), cls.to_bits(), size);
+        }
+        self.objects.insert(obj, HostObjectEntry {
+            host_object: Box::new(TrivialHostObject),
+            static_lifetime: false,
+            refcount: NonZeroU32::new(1),
+            zero_refcount_origin: None,
+        });
+        true
+    }
+
     /// Associate a host object with an existing static-lifetime (guest) object
     /// (for example, a class).
     pub fn register_static_object(

@@ -344,6 +344,10 @@ pub struct Mem {
     /// A few games set this to `false` via a game-specific hack. See
     /// [crate::Environment] for more info.
     pub(super) zero_memory_on_free: bool,
+    // Experimental direct construction. Only single-item guest calloc
+    // blocks at previously measured sizes are eligible, until their free.
+    pub(crate) measured_classes: std::collections::HashMap<u32, Vec<u32>>,
+    pub(crate) direct_blocks: std::collections::HashMap<u32, u32>,
     /// Diagnostic copies only; never consulted to allow or reject memory
     /// access.
     pub(crate) object_history: Option<Box<object_history::ObjectHistory>>,
@@ -394,6 +398,8 @@ impl Mem {
             null_segment_size: 0,
             vm_allocator,
             heap_allocator: None,
+            measured_classes: Default::default(),
+            direct_blocks: Default::default(),
             zero_memory_on_free: true,
             object_history: None,
             diagnostic_watch_addresses: [0; 8],
@@ -810,6 +816,9 @@ impl Mem {
         // TODO: for a moment we always assume that we do not have enough size
         //       to realloc inplace
         let old_size = self.malloc_size_in_heap(heap.as_deref_mut(), old_ptr.cast_const());
+        if !self.direct_blocks.is_empty() {
+            self.direct_blocks.remove(&old_ptr.to_bits());
+        }
         if old_size >= size {
             return old_ptr;
         }
@@ -829,6 +838,9 @@ impl Mem {
     pub fn free_in_heap(&mut self, heap: Option<&mut HeapAllocator>, ptr: MutVoidPtr) {
         let (vm, heap) = self.allocators_mut(heap);
         let size = heap.free(vm, ptr.to_bits());
+        if !self.direct_blocks.is_empty() {
+            self.direct_blocks.remove(&ptr.to_bits());
+        }
 
         if let Some(history) = &mut self.object_history {
             history.heap_event(ptr.to_bits(), size, "heap-freed");
@@ -850,6 +862,9 @@ impl Mem {
     /// within the provided range are freed.
     pub fn vm_free(&mut self, ptr: MutVoidPtr, size: GuestUSize) {
         let freed = self.vm_allocator.deallocate(ptr.to_bits(), size);
+        if !self.direct_blocks.is_empty() {
+            self.direct_blocks.retain(|p, _| p.wrapping_sub(freed.base) >= freed.size.get());
+        }
         if let Some(history) = &mut self.object_history {
             history.vm_freed(freed.base, freed.size.get());
         }

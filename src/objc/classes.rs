@@ -1456,10 +1456,16 @@ pub(super) fn class_isMetaClass(env: &mut Environment, cls: Class) -> bool {
 
 pub(super) fn class_getInstanceSize(env: &mut Environment, cls: Class) -> GuestUSize {
     if cls == nil {
-        0
-    } else {
-        env.objc.borrow::<ClassHostObject>(cls).instance_size
+        return 0;
     }
+    let size = env.objc.borrow::<ClassHostObject>(cls).instance_size;
+    if env.options.direct_instances && size >= 4 {
+        let classes = env.mem.measured_classes.entry(size).or_default();
+        if !classes.contains(&cls.to_bits()) {
+            classes.push(cls.to_bits());
+        }
+    }
+    size
 }
 
 pub(super) fn class_getInstanceVariable(
@@ -1868,4 +1874,37 @@ fn phase23_class_prefix_collisions() {
     assert!(!should_substitute_class("FLStatisticsScene", false));
     assert!(!should_substitute_class("FLStatisticsSpriteBridge", true));
     assert!(should_substitute_class("FlurryAnalytics", false));
+}
+
+#[test]
+fn phase26c_direct_instance_requires_class_allocation_and_clean_payload() {
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let cls = env.objc.get_known_class("UIResponder", &mut env.mem);
+    let meta = ObjC::read_isa(cls, &env.mem);
+    let alloc = env.objc.register_host_selector("allocWithZone:".into(), &mut env.mem);
+    let dealloc = env.objc.register_host_selector("dealloc".into(), &mut env.mem);
+    env.objc.borrow_mut::<ClassHostObject>(cls).instance_size = 8;
+    let obj: id = env.mem.calloc(8).cast();
+    env.mem.write(obj.cast::<Class>(), cls);
+    env.mem.direct_blocks.insert(obj.to_bits(), 8);
+    assert_eq!(class_getInstanceSize(env, cls), 8);
+    assert!(env.mem.measured_classes.is_empty());
+    env.options.direct_instances = true;
+    assert_eq!(class_getInstanceSize(env, cls), 8);
+    assert!(!env.objc.register_direct_instance(obj, cls, &mut env.mem));
+    env.objc.borrow_mut::<ClassHostObject>(meta).guest_method_signatures.insert(alloc, Ptr::null());
+    env.objc.borrow_mut::<ClassHostObject>(cls).guest_method_signatures.insert(dealloc, Ptr::null());
+    env.mem.write(obj.cast::<u32>() + 1, 17u32);
+    assert!(!env.objc.register_direct_instance(obj, cls, &mut env.mem));
+    env.mem.write(obj.cast::<u32>() + 1, 0u32);
+    assert!(!env.objc.register_direct_instance(obj, meta, &mut env.mem));
+    assert!(env.objc.register_direct_instance(obj, cls, &mut env.mem));
+    assert!(!env.objc.register_direct_instance(obj, cls, &mut env.mem));
+    assert_eq!(env.objc.get_refcount(obj).get(), 1);
+    crate::objc::release(env, obj);
+    assert!(env.objc.get_host_object(obj).is_none());
+    let spare = env.mem.calloc(8);
+    env.mem.direct_blocks.insert(spare.to_bits(), 8);
+    env.mem.free(spare);
+    assert!(!env.mem.direct_blocks.contains_key(&spare.to_bits()));
 }
