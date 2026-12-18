@@ -191,7 +191,7 @@ pub(crate) fn construct_object_members(env: &mut Environment, obj: id, mut class
 
 /// Main type holding Objective-C runtime state.
 pub struct ObjC {
-    // Only for objects allocated through NSObject with the opt-in enabled.
+    // For participating NSObject, UIView and UIScrollView allocation paths.
     // Keep only those destructors whose class finished constructing.
     member_dtors: HashMap<id, Vec<(crate::abi::GuestFunction, SEL)>>,
     /// Known selectors (interned method name strings).

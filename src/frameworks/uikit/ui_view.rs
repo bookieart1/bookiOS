@@ -408,7 +408,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::<UIViewHostObject>::default();
-    env.objc.alloc_object(this, host_object, &mut env.mem)
+    let obj = env.objc.alloc_object(this, host_object, &mut env.mem);
+    if env.options.objc_cxx_members {
+        crate::objc::construct_object_members(env, obj, this)
+    } else {
+        obj
+    }
 }
 
 + (Class)layerClass {
@@ -1105,6 +1110,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         state.iter().position(|&v| v == this).unwrap()
     );
 
+    // These view factories bypass NSObject allocation and teardown. Only
+    // objects with completed member initialization have registered hooks.
+    if env.options.objc_cxx_members {
+        crate::objc::destroy_object_members(env, this);
+    }
     env.objc.dealloc_object(this, &mut env.mem);
 }
 

@@ -92,7 +92,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::<UIScrollViewHostObject>::default();
-    env.objc.alloc_object(this, host_object, &mut env.mem)
+    let obj = env.objc.alloc_object(this, host_object, &mut env.mem);
+    if env.options.objc_cxx_members {
+        crate::objc::construct_object_members(env, obj, this)
+    } else {
+        obj
+    }
 }
 
 - (id)delegate {
