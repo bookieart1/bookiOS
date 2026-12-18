@@ -269,6 +269,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 // implemented here yet (TODO).
 @implementation NSValue: NSObject
 
++ (id)value:(ConstVoidPtr)bytes withObjCType:(ConstPtr<u8>)obj_c_type {
+    msg![env; this valueWithBytes:bytes objCType:obj_c_type]
+}
+
 + (id)valueWithBytes:(ConstVoidPtr)bytes objCType:(ConstPtr<u8>)obj_c_type {
     let (_, size, _) = super::ns_method_signature::parse_type_layout(env, obj_c_type);
     let stored_bytes = env.mem.bytes_at(bytes.cast(), size).to_vec();
@@ -1005,6 +1009,30 @@ mod tests {
         release(env, pool);
         assert_eq!(env.objc.get_refcount(object).get(), before);
         release(env, object);
+    }
+
+    #[test]
+    fn phase25_legacy_value_copies_the_complete_point() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let bytes = env.mem.alloc(12);
+        let coords = bytes.cast::<f32>();
+        let encoding = env.mem.alloc_and_write_cstr(b"{GLPoint=fff}").cast_const();
+        let input: ConstVoidPtr = bytes.cast_const().cast();
+        for (n, value) in [1.0f32, -2.0, 3.25].into_iter().enumerate() {
+            env.mem.write(coords + n as u32, value);
+        }
+        let boxed: id = msg_class![env; NSValue value:input withObjCType:encoding];
+        env.mem.write(coords + 2, 0.0);
+        let output: MutVoidPtr = bytes.cast();
+        () = msg![env; boxed getValue:output];
+        assert_eq!(env.mem.read(coords), 1.0);
+        assert_eq!(env.mem.read(coords + 1), -2.0);
+        assert_eq!(env.mem.read(coords + 2), 3.25);
+        let saved: ConstPtr<u8> = msg![env; boxed objCType];
+        assert_eq!(env.mem.cstr_at(saved), b"{GLPoint=fff}");
+        release(env, pool);
+        env.mem.free(bytes);
     }
 
     #[test]
