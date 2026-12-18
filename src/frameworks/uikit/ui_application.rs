@@ -190,6 +190,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         UIDeviceOrientationLandscapeRight => DeviceOrientation::LandscapeRight,
         _ => unimplemented!("Orientation {} not handled yet", orientation),
     })});
+    if !env.framework_state.uikit.ui_view.ui_window.launch_layout_closed {
+        env.framework_state.uikit.ui_view.ui_window.requested_launch_rotation = Some(env.window().current_rotation());
+    }
     if prev_orientation != env.window().current_rotation() {
         generate_device_orientation_notification(env);
     }

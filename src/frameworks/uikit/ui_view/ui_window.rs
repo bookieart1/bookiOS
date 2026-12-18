@@ -95,6 +95,9 @@ pub struct State {
     // matching addSubview: may re-evaluate the initial orientation.
     installing: Option<(id, id, id)>,
     pub(crate) launch_layout_closed: bool,
+    // Only a status bar request from this guest during startup can supply
+    // missing declaration evidence. An emulator default is not an app request.
+    pub(crate) requested_launch_rotation: Option<crate::window::DeviceOrientation>,
 }
 
 // UIInterfaceOrientation names describe the UI rather than the handset.
@@ -115,6 +118,19 @@ fn controller_orientation(
         crate::window::DeviceOrientation::LandscapeLeft => UIInterfaceOrientationLandscapeLeft,
         crate::window::DeviceOrientation::LandscapeRight => UIInterfaceOrientationLandscapeRight,
     }
+}
+
+fn explicit_launch_conflict(
+    device: crate::window::DeviceOrientation,
+    supports: [bool; 4],
+    declarations: &[&str],
+    requested: Option<crate::window::DeviceOrientation>,
+) -> bool {
+    use crate::window::DeviceOrientation::{LandscapeLeft, LandscapeRight};
+    declarations.is_empty()
+        && supports == [true, false, false, false]
+        && matches!(device, LandscapeLeft | LandscapeRight)
+        && requested == Some(device)
 }
 
 fn conflicting_launch_policy(
@@ -542,10 +558,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
         if env.options.keep_launch_landscape
             && !env.framework_state.uikit.ui_view.ui_window.launch_layout_closed
-            && conflicting_launch_policy(device, supports, &env.bundle.supported_interface_orientations())
+            && (conflicting_launch_policy(device, supports, &env.bundle.supported_interface_orientations())
+                || explicit_launch_conflict(device, supports, &env.bundle.supported_interface_orientations(),
+                    env.framework_state.uikit.ui_view.ui_window.requested_launch_rotation))
         {
             if env.options.display_trace {
-                echo!("display-trace preserved declared launch landscape for portrait-only controller");
+                echo!("display-trace preserved requested or declared launch landscape for portrait-only controller");
             }
             return;
         }
@@ -954,6 +972,12 @@ mod tests {
         let portrait = [true, false, false, false];
         let left = "UIInterfaceOrientationLandscapeLeft";
         let right = "UIInterfaceOrientationLandscapeRight";
+        assert!(explicit_launch_conflict(LandscapeLeft, portrait, &[], Some(LandscapeLeft)));
+        assert!(!explicit_launch_conflict(LandscapeLeft, portrait, &[], None));
+        assert!(!explicit_launch_conflict(LandscapeLeft, portrait, &[], Some(LandscapeRight)));
+        assert!(!explicit_launch_conflict(Portrait, portrait, &[], Some(Portrait)));
+        assert!(!explicit_launch_conflict(LandscapeLeft, portrait, &["UIInterfaceOrientationPortrait"], Some(LandscapeLeft)));
+        assert!(!explicit_launch_conflict(LandscapeLeft, [true; 4], &[], Some(LandscapeLeft)));
         assert!(conflicting_launch_policy(LandscapeLeft, portrait, &[left, right]));
         assert!(conflicting_launch_policy(LandscapeRight, portrait, &[left]));
         assert!(!conflicting_launch_policy(LandscapeLeft, portrait, &[left]));
