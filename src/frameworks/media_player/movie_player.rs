@@ -11,7 +11,7 @@ use crate::frameworks::foundation::{ns_string, ns_url, NSInteger, NSTimeInterval
 use crate::frameworks::uikit::ui_device::UIDeviceOrientation;
 use crate::objc::{
     id, msg, msg_class, nil, objc_classes, release, retain, todo_objc_setter, ClassExports,
-    HostObject, NSZonePtr,
+    impl_HostObject_with_superclass, msg_super, HostObject, NSZonePtr,
 };
 use crate::Environment;
 use std::collections::VecDeque;
@@ -102,6 +102,13 @@ struct MPMoviePlayerControllerHostObject {
 }
 impl HostObject for MPMoviePlayerControllerHostObject {}
 
+#[derive(Default)]
+struct MovieViewController {
+    superclass: crate::frameworks::uikit::ui_view_controller::UIViewControllerHostObject,
+    player: id,
+}
+impl_HostObject_with_superclass!(MovieViewController);
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -149,6 +156,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         host_obj.view,
         host_obj.background_view,
     );
+    // Deferred notifications contain borrowed player identities.
+    State::get(env).pending_notifications.retain(|&(_, object, _)| object != this);
     release(env, url);
     release(env, view);
     release(env, background_view);
@@ -323,15 +332,47 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 @implementation MPMoviePlayerViewController: UIViewController
 
++ (id)allocWithZone:(NSZonePtr)_zone {
+    env.objc.alloc_object(this, Box::<MovieViewController>::default(), &mut env.mem)
+}
+
+// Expose the same underlying player to callers and the controller view.
+// This inherits the existing player's media limitations.
 - (id)initWithContentURL:(id)url {
-    log!(
-        "TODO: [(MPMoviePlayerViewController*){:?} initWithContentURL:{:?} ({:?})] -> nil",
-        this,
-        url,
-        ns_url::to_rust_path(env, url),
-    );
-    release(env, this);
-    nil // TODO
+    if url == nil {
+        release(env, this);
+        return nil;
+    }
+    let controller: id = msg_super![env; this initWithNibName:nil bundle:nil];
+    if controller == nil { return nil; }
+    let player: id = msg_class![env; MPMoviePlayerController alloc];
+    let player: id = msg![env; player initWithContentURL:url];
+    if player == nil {
+        release(env, controller);
+        return nil;
+    }
+    env.objc.borrow_mut::<MovieViewController>(controller).player = player;
+    controller
+}
+
+- (id)moviePlayer {
+    env.objc.borrow::<MovieViewController>(this).player
+}
+
+- (())loadView {
+    let player = env.objc.borrow::<MovieViewController>(this).player;
+    if player == nil {
+        () = msg_super![env; this loadView];
+        return;
+    }
+    let view: id = msg![env; player view];
+    () = msg![env; this setView:view];
+}
+
+- (())dealloc {
+    let player = env.objc.borrow::<MovieViewController>(this).player;
+    release(env, player);
+    msg_super![env; this dealloc]
 }
 
 @end
@@ -353,17 +394,43 @@ pub(super) fn handle_players(env: &mut Environment) {
             i += 1;
         }
     }
+    // A callback can dispose another controller due in this same batch.
+    for &(_, object) in &notifs_to_run {
+        retain(env, object);
+    }
     for (name_str, object) in notifs_to_run {
         let name = ns_string::get_static_str(env, name_str);
         let center: id = msg_class![env; NSNotificationCenter defaultCenter];
         // TODO: should there be some user info attached?
         let _: () = msg![env; center postNotificationName:name object:object];
+        release(env, object);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase26c_movie_controller_owns_stable_player_and_cancels_preload() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let path = ns_string::get_static_str(env, "/demo.mov");
+        let url: id = msg_class![env; NSURL fileURLWithPath:path];
+        let c: id = msg_class![env; MPMoviePlayerViewController alloc];
+        let c: id = msg![env; c initWithContentURL:url];
+        assert_ne!(c, nil);
+        let a: id = msg![env; c moviePlayer];
+        let b: id = msg![env; c moviePlayer];
+        let source: id = msg![env; a contentURL];
+        assert_eq!((a,source), (b,url));
+        assert_eq!(env.objc.refcount_for_diagnostics(a), Some(1));
+        assert_eq!(State::get(env).pending_notifications.len(), 1);
+        release(env, c);
+        assert!(State::get(env).pending_notifications.is_empty());
+        handle_players(env);
+        release(env, pool);
+    }
 
     #[test]
     fn phase3_movie_position_round_trip() {
