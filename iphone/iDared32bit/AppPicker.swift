@@ -36,6 +36,12 @@ struct PickerInput: Decodable {
         let footer: String
         let choices: [String]?
         let defaultValue: Int
+        struct Comparison: Decodable {
+            let identifier: String
+            let name: String
+            let action: String
+        }
+        let tests: [Comparison]
     }
     let apps: [App]
     let error: String?
@@ -983,14 +989,25 @@ final class PickerModel: ObservableObject {
         else {
             return
         }
-        let lines = ["reload", String(page)] + quickOptionValues.map(String.init)
+        // A changed library invalidates an armed comparison.
+        let values = input.quickOptions.indices.map { i in
+            input.quickOptions[i].tests.isEmpty ? quickOptionValues[i] : 0
+        }
+        let lines = ["reload", String(page)] + values.map(String.init)
         result = lines.joined(separator: "\n")
     }
 
     /// Rust turns the quick option values into option arguments.
     func pick(_ app: Int) {
         markSeen(app)
-        let lines = [String(app)] + quickOptionValues.map(String.init)
+        let identifier = input.apps[app].identifier.lowercased()
+        let values = input.quickOptions.indices.map { i -> Int in
+            let tests = input.quickOptions[i].tests
+            if tests.isEmpty { return quickOptionValues[i] }
+            return tests.contains(where: { $0.identifier.lowercased() == identifier })
+                ? quickOptionValues[i] : 0
+        }
+        let lines = [String(app)] + values.map(String.init)
         result = lines.joined(separator: "\n")
     }
 
@@ -2052,12 +2069,23 @@ struct SettingsView: View {
                 } header: {
                     Text("Display diagnostic")
                 } footer: {
-                    Text("The screen may flash or turn black briefly. Wait for the result, then test Wispin, Doodle Army and Addicus. Display tracing is automatic. Use File Manager to share Log.txt.")
+                    Text("The screen may flash or turn black briefly. Wait for the result before launching a game. Display tracing is automatic. Use File Manager to share Log.txt.")
                 }
                 // Game options change every launch, so they come first;
                 // themes are set once, so they're a tap away.
                 ForEach(model.input.quickOptions.indices, id: \.self) { i in
-                    section(i)
+                    if model.input.quickOptions[i].tests.isEmpty {
+                        section(i)
+                    }
+                }
+                Section {
+                    NavigationLink {
+                        comparisonPage
+                    } label: {
+                        Label("Experimental settings", systemImage: "switch.2")
+                    }
+                } footer: {
+                    Text("For the next game only. Open a switch’s test list to see which games it applies to.")
                 }
                 Section {
                     NavigationLink {
@@ -2236,6 +2264,28 @@ struct SettingsView: View {
         .accessibilityLabel(name)
     }
 
+    private var comparisonPage: some View {
+        Form {
+            Section {
+                Text("Play once with the switch off. Return here, turn it on, then repeat the same action with the same save and phone direction. Change one thing at a time.")
+                Text("Only listed games use each switch. Opening another game or refreshing the library clears the selection. Your saved settings stay unchanged.")
+                    .foregroundStyle(.secondary)
+                Button("Turn off all experiments") {
+                    for i in model.input.quickOptions.indices where !model.input.quickOptions[i].tests.isEmpty {
+                        model.quickOptionValues[i] = 0
+                    }
+                }
+            }
+            ForEach(model.input.quickOptions.indices, id: \.self) { i in
+                if !model.input.quickOptions[i].tests.isEmpty {
+                    section(i)
+                }
+            }
+        }
+        .navigationTitle("Experimental settings")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
     @ViewBuilder
     private func section(_ i: Int) -> some View {
         let option = model.input.quickOptions[i]
@@ -2260,8 +2310,24 @@ struct SettingsView: View {
                     get: { value.wrappedValue != 0 },
                     set: { value.wrappedValue = $0 ? 1 : 0 }
                 ))
+                if !option.tests.isEmpty {
+                    Text(option.footer)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    DisclosureGroup("Which games should I test?") {
+                        ForEach(option.tests, id: \.identifier) { test in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(test.name).font(.headline)
+                                Text(test.action).font(.subheadline)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
             } footer: {
-                footer(option)
+                if option.tests.isEmpty { footer(option) }
             }
         }
     }

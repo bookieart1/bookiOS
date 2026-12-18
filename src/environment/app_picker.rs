@@ -834,11 +834,56 @@ fn inspect_app_package(
     )
 }
 
-/// Development 2.58 display diagnostic. Ordering only.
-const DEVELOPMENT_258_VALIDATION_BUNDLE_IDENTIFIERS: &[&str] = &[
-    "COMGETSETGAMESADDICUS",
-    "COMCHADTOWNSSTICKARMY",
-    "9X8UEF6RBGCOMGRUMPYFACEWISPIN",
+/// Diagnostic ordering only. Keep alternate copies in the normal group.
+const DEVELOPMENT_259_VALIDATION_BUNDLE_IDENTIFIERS: &[(&str, u64)] = &[
+    ("COMGETSETGAMESADDICUS", 6_436_914),
+    ("COMTURNERSURGEON2", 113_298_942),
+    ("COMBABYNINJABABYNINJA", 14_054_326),
+    ("COMMAJESTICSOFTWAREBLOT", 18_874_484),
+    ("COMMAXNICKBOXBATTLEFULL", 23_815_530),
+    ("COMSEMISECRETSOFTWARECANABALT", 14_144_945),
+    ("COMXMGSTUDIOCANNONCADETS", 118_444_938),
+    ("COMTAYASUICATAGUGL", 9_254_685),
+    ("COMSEGACHUCHU", 24_394_582),
+    ("COMCHILLINGOVISHINDO", 16_181_870),
+    ("COMCHILLINGOCONTREJOURHD", 28_519_231),
+    ("EUUKANDODECOLOROIPHONE", 6_319_960),
+    ("COMCHADTOWNSSTICKARMY", 15_611_471),
+    ("COMCHILLINGODREAMTRACKNATION", 17_491_079),
+    ("COMBOOYAHBIRDSWITHFRIENDS", 19_051_120),
+    ("EDEN", 30_384_508),
+    ("KLIKGAMESFASTBALLV2", 19_235_679),
+    ("COMARMORGAMESFLIGHT", 54_620_798),
+    ("COMROBTOPMAGEGAME", 56_979_731),
+    ("COMIUGOPINBALL", 31_143_913),
+    ("COMKONAMIGESUND", 167_977_466),
+    ("COMNATENAIGLOWHOCKEY", 29_897_739),
+    ("COMMUMBOJUMBOGF", 66_827_476),
+    ("COMTEAMPHOBICGRAVBOT", 18_215_627),
+    ("COMHANDYGAMESGUNSNGLORYADFREE", 22_929_495),
+    ("COMYOYOGAMESKAROSHI", 39_224_031),
+    ("COMHYPERDEVBOXLOVECATCH", 9_500_938),
+    ("COMFOUNDTHEFUTURELUMI", 167_882_459),
+    ("COMLAUNCHINGPADGAMESMIGHTYFIN", 94_047_664),
+    ("COMCHADTOWNSDA2", 12_697_674),
+    ("JPCOCAPCOMMONHUNIPUS", 75_692_197),
+    ("COMBIGDADDYSCREATIONSNEUROSHIMAHEX", 111_292_033),
+    ("COMSULAKENIKO", 19_595_796),
+    ("COMGAMEVILNOM4", 18_216_544),
+    ("COMCHILLINGONXYQUESTIPHONECOM", 143_648_982),
+    ("COMDARKREALMSTUDIOSPANDEMIC2P5", 11_771_385),
+    ("COMPOPCAPPEGGLE", 117_035_879),
+    ("COMYOYOGAMESPOLLUSHOT", 26_237_897),
+    ("COMLEMONDOORAGEWARS", 16_849_845),
+    ("COMWANDAKEROBOKILLIPHONE", 41_126_742),
+    ("COMRAPTISOFTRWK", 3_208_087),
+    ("COMJOYSTICKGENERALSSTACTIONPIG", 5_728_523),
+    ("COMRAPTISOFTSOLOMONSBONEYARD", 14_348_840),
+    ("COMEASPYMOUSEBV", 127_852_340),
+    ("COMMENTALSTAPTHEFROG", 12_901_630),
+    ("NETMOBIGAMETRUCKERS", 12_183_821),
+    ("COMUSTWOWHALETRAIL", 18_967_059),
+    ("9X8UEF6RBGCOMGRUMPYFACEWISPIN", 19_509_088),
 ];
 
 fn sort_picker_apps(apps: &mut [AppInfo], timing: &mut LibraryTiming) {
@@ -854,12 +899,9 @@ fn sort_picker_apps(apps: &mut [AppInfo], timing: &mut LibraryTiming) {
     // Use file size only to break ties between known variants, so renaming
     // a tested IPA does not demote it. Do no extra I/O for single copies.
     let preferred = |id: &str, path: &Path| {
-        let size = match id {
-            "COMGETSETGAMESADDICUS" => 6_436_914,
-            "COMCHADTOWNSSTICKARMY" => 15_611_471,
-            "9X8UEF6RBGCOMGRUMPYFACEWISPIN" => 19_509_088,
-            _ => return false,
-        };
+        let Some(&(_, size)) = DEVELOPMENT_259_VALIDATION_BUNDLE_IDENTIFIERS
+            .iter().find(|&&(key, _)| key == id) else { return false };
+        if size == 0 { return false; }
         path.metadata().is_ok_and(|m| m.is_file() && m.len() == size)
     };
     let mut selected = std::collections::HashMap::<String, PathBuf>::new();
@@ -870,7 +912,7 @@ fn sort_picker_apps(apps: &mut [AppInfo], timing: &mut LibraryTiming) {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
             .collect();
-        if !DEVELOPMENT_258_VALIDATION_BUNDLE_IDENTIFIERS.contains(&id.as_str()) {
+        if !DEVELOPMENT_259_VALIDATION_BUNDLE_IDENTIFIERS.iter().any(|&(key, _)| key == id) {
             continue;
         }
         if let Some(previous) = selected.get_mut(&id) {
@@ -2657,9 +2699,9 @@ impl QuickOption {
 
     fn arg(&self, value: usize) -> Option<&'static str> {
         match self.kind {
-            QuickOptionKind::Choice(choices) => choices[value].1,
+            QuickOptionKind::Choice(choices) => choices.get(value).and_then(|c| c.1),
             QuickOptionKind::Switch { on, off, .. } => {
-                if value != 0 {
+                if value == 1 {
                     on
                 } else {
                     off
@@ -2737,10 +2779,131 @@ const QUICK_OPTIONS: &[QuickOption] = &[
     #[cfg(any(target_os = "ios", test))]
     QuickOption {
         label: "Try full height at startup",
-        footer: "Experimental. Next game only. In Glow Hockey, check the small copyright line below Continue and the bottom goal. This may fix a strip along the bottom. Leave it off if the picture stretches or touches land in the wrong place.",
+        footer: "Fills a strip beneath games that request the whole screen. Watch for a stretched picture or misplaced touches.",
         kind: QuickOptionKind::Switch {
             default: false,
             on: Some("--fit-legacy-gl-root"),
+            off: None,
+        },
+        desktop_only: false,
+    },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Center the opening picture",
+        footer: "Refits the opening screen after a turn. Watch for a jumping menu or taps that miss.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--layout-swapped-drawable"),
+            off: None,
+        },
+        desktop_only: false,
+    },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Fit the game to landscape",
+        footer: "Helps wide games squeezed into a tall rectangle. Buttons may move away from their touch targets.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--rotate-indexed-window"),
+            off: None,
+        },
+        desktop_only: false,
+    },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Keep the opening direction",
+        footer: "Keeps a wide game facing the same way while it starts. Rotation may stick or the picker may turn on exit.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--keep-launch-landscape"),
+            off: None,
+        },
+        desktop_only: false,
+    },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Set up game objects before play",
+        footer: "Can prevent crashes during an action or retry. Watch for slower loading, a freeze or a crash on exit.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--objc-cxx-members"),
+            off: None,
+        },
+        desktop_only: false,
+    },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Resize controls with the screen",
+        footer: "Refits flexible panels. Buttons could overlap, move or stop responding.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--resize-flexible-views"),
+            off: None,
+        },
+        desktop_only: false,
+    },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Continue when text is missing",
+        footer: "Helps a game choose a first theme or mode. Check for wrong names, order or selections.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--compare-missing-string"),
+            off: None,
+        },
+        desktop_only: false,
+    },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Try alternate object creation",
+        footer: "May help a level start. It might also cause a later crash during play or when leaving.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--direct-instances"),
+            off: None,
+        },
+        desktop_only: false,
+    },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Skip unavailable optional features",
+        footer: "Lets a game notice when an optional feature is missing. A button or feature may disappear.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--weak-class-refs"),
+            off: None,
+        },
+        desktop_only: false,
+    },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Show a missing Back button",
+        footer: "Supplies a return button. Watch for duplicate buttons or a return to the wrong screen.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--navigation-back-control"),
+            off: None,
+        },
+        desktop_only: false,
+    },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Try alternate texture support",
+        footer: "May restore missing artwork. Watch for blank shapes, wrong colors or a slower game.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--limited-npot"),
+            off: None,
+        },
+        desktop_only: false,
+    },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Hold the opening picture steady",
+        footer: "Changes how the first still turns. A logo might remain upside down longer.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--stable-launch-art"),
             off: None,
         },
         desktop_only: false,
@@ -2772,19 +2935,135 @@ pub(super) fn quick_option_args(values: &[usize]) -> impl Iterator<Item = String
         .filter_map(|(option, &value)| option.arg(value).map(ToOwned::to_owned))
 }
 
+#[cfg(any(target_os = "ios", test))]
+fn comparison_games(option: &QuickOption) -> &'static [(&'static str, &'static str, &'static str)] {
+    let QuickOptionKind::Switch { on: Some(arg), .. } = option.kind else { return &[] };
+    match arg {
+        "--fit-legacy-gl-root" => &[
+            ("com.natenai.glowhockey", "Glow Hockey", "Read the copyright line below Continue. Start One Player on Easy. Check both lower rails and drag the red paddle."),
+            ("com.sega.chuchu", "ChuChu Rocket!", "Check that the SEGA and Sonic Team logos still fit after rotation."),
+            ("com.raptisoft.solomonsboneyard", "Solomon’s Boneyard", "The menu should be unchanged. Check the Play button and both corners."),
+        ],
+        "--layout-swapped-drawable" => &[
+            ("com.foundthefuture.lumi", "Lumi", "Check the entire device instruction and the Play button. No need to replay the tutorial."),
+            ("9X8UEF6RBG.com.GrumpyFace.Wispin", "Wispin", "Check the edges of the loading picture. Move the joystick and try scoring."),
+        ],
+        "--rotate-indexed-window" => &[
+            ("com.teamphobic.gravbot", "GravBot", "Check Play, level selection, Back and both arrows in Starting Out. Keep the phone facing the same way."),
+            ("com.yoyogames.pollushot", "Pollushot", "Compare the studio logo and white margin. The earlier Windows test showed no change."),
+        ],
+        "--keep-launch-landscape" => &[
+            ("net.mobigame.Truckers", "Truckers Delight", "Read the menu, start a race and try steering."),
+            ("com.ea.spymouse.bv", "Spy Mouse", "Check the mission path and return to the map. Both should still work."),
+            ("com.booyah.birdswithfriends", "Early Bird", "Keep object creation unchanged and compare the level selector."),
+            ("com.lemondoo.RageWars", "Rage Wars", "Keep game object setup unchanged. Compare menu and both joysticks."),
+            ("com.chillingo.contrejourhd", "Contre Jour", "Keep the text and object settings fixed. Compare the logo, level and touch alignment."),
+            ("Eden", "Eden", "Read the title and check where Play responds."),
+        ],
+        "--objc-cxx-members" => &[
+            ("com.teamphobic.gravbot", "GravBot", "Keep landscape fixed. Open Options and tap Done. Check the end of Starting Out and Next if available."),
+            ("com.armorgames.flight", "Flight!", "Throw the plane, wait for the reward and try another throw."),
+            ("com.lemondoo.RageWars", "Rage Wars", "Keep direction fixed. Move and fire, lose, then retry twice."),
+            ("com.chillingo.contrejourhd", "Contre Jour", "Keep missing text on and direction fixed. Drag the ground and start level two."),
+        ],
+        "--resize-flexible-views" => &[
+            ("com.teamphobic.gravbot", "GravBot", "Keep landscape and game object setup on for both runs. Open Options, check the right edge and tap Done."),
+            ("com.maxnick.boxbattlefull", "Box Battle Pro", "Keep orientation fixed. Open Options, return to the menu and start a round."),
+        ],
+        "--compare-missing-string" => &[
+            ("com.iugo.Pinball", "Freeballin'", "Pick a theme and check that the correct table and ball appear."),
+            ("com.chillingo.vishindo", "Collision Effect", "Pick Classic then Easy and try a moving orb."),
+            ("com.chillingo.contrejourhd", "Contre Jour", "Keep object setup off at first. Compare progress after the logos. Then keep this on to test object setup."),
+            ("com.tayasui.catagugl", "CataGugl", "Check the first score only. Record any error separately."),
+            ("com.chillingo.dreamtracknation", "Dream Track", "Check whether the first track opens. Compare the ground position with the pedals."),
+            ("com.bigdaddyscreations.NeuroshimaHex", "Neuroshima Hex", "Open Quick Game, play a tile and watch the next hand."),
+        ],
+        "--direct-instances" => &[
+            ("com.booyah.birdswithfriends", "Early Bird", "Keep direction fixed. Choose Breezy Meadow 1, try level 2 and check stars on return."),
+            ("com.booyah.birdswithfriendsHD", "Early Bird HD", "Repeat Breezy Meadow 1 separately. Its crash looked similar on 2.58, but the HD layout may differ."),
+        ],
+        "--weak-class-refs" => &[
+            ("com.turner.Surgeon2", "Amateur Surgeon 2", "Tap Play, skip the scene, select the first tool and try treating a wound. Check the artwork separately."),
+        ],
+        "--navigation-back-control" => &[
+            ("eu.ukando.decoloroiphone", "Decoloro", "Open a submenu and return to the board. Check for overlapping controls."),
+        ],
+        "--limited-npot" => &[
+            ("com.robtop.magegame", "Forlorn", "Compare both torches, the map and the forest. Try moving past a landmark, then go back."),
+        ],
+        "--stable-launch-art" => &[
+            ("com.semisecretsoftware.Canabalt", "Canabalt", "Watch the headphones and first menu without turning the phone. The flip persisted on Windows."),
+        ],
+        _ => &[],
+    }
+}
+
+// Picker values live for one game. Ignore a selection for any unlisted bundle.
+// Preserve unrelated defaults and report pre-existing file overrides explicitly.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn filter_comparisons(app_id: &str, args: &mut Vec<String>) {
+    args.retain(|arg| {
+        let Some(option) = quick_options().find(|o| o.arg(1) == Some(arg.as_str())) else { return true };
+        let games = comparison_games(option);
+        let accepted = games.is_empty() || games.iter().any(|g| g.0.eq_ignore_ascii_case(app_id));
+        if !accepted { echo!("Skipping unrelated comparison {} for {}", arg, app_id); }
+        accepted
+    });
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn log_comparisons(app_id: &str, args: &[String], opts: &Options) {
+    macro_rules! trace {
+        ($arg:literal, $field:ident) => {{
+            let requested = args.iter().any(|a| a == $arg);
+            if requested || opts.$field {
+                echo!("comparison {} {} requested={} effective={}", app_id, $arg, requested, opts.$field);
+            }
+        }};
+    }
+    echo!("comparison {} per-launch settings, unlisted switches off", app_id);
+    trace!("--fit-legacy-gl-root", fit_legacy_gl_root);
+    trace!("--layout-swapped-drawable", layout_swapped_drawable);
+    trace!("--rotate-indexed-window", rotate_indexed_window);
+    trace!("--keep-launch-landscape", keep_launch_landscape);
+    trace!("--objc-cxx-members", objc_cxx_members);
+    trace!("--resize-flexible-views", resize_flexible_views);
+    trace!("--compare-missing-string", compare_missing_string);
+    trace!("--direct-instances", direct_instances);
+    trace!("--weak-class-refs", weak_class_refs);
+    trace!("--navigation-back-control", navigation_back_control);
+    trace!("--limited-npot", limited_npot);
+    trace!("--stable-launch-art", stable_launch_art);
+}
+
 #[test]
-fn phase26e_full_height_fresh_launch_is_off() {
-    let mut values: Vec<_> = quick_options().map(QuickOption::default_value).collect();
-    let i = quick_options().position(|q| q.arg(1) == Some("--fit-legacy-gl-root")).unwrap();
-    assert_eq!(values[i], 0);
-    let mut opts = Options::default();
-    assert!(!opts.fit_legacy_gl_root);
-    values[i] = 1;
-    let args: Vec<_> = quick_option_args(&values).collect();
-    assert_eq!(args, ["--fit-legacy-gl-root"]);
-    assert!(opts.parse_argument(&args[0]).unwrap() && opts.fit_legacy_gl_root);
-    values[i] = 0;
-    assert!(quick_option_args(&values).next().is_none());
+fn phase26e_switches_reset_and_only_apply_to_listed_games() {
+    let mut count = 0;
+    for (i, opt) in quick_options().enumerate() {
+        let games = comparison_games(opt);
+        if games.is_empty() {continue;}
+        count += 1;
+        let mut values: Vec<_> = quick_options().map(QuickOption::default_value).collect();
+        assert_eq!(values[i], 0);
+        values[i] = 1;
+        let mut args: Vec<_> = quick_option_args(&values).collect();
+        assert_eq!(args.len(), 1);
+        for &(bundle, name, action) in games {
+            let mut accepted = args.clone();
+            filter_comparisons(bundle, &mut accepted);
+            assert_eq!(accepted, args);
+            assert!(!name.is_empty() && !action.is_empty() && !opt.footer.is_empty());
+        }
+        let mut opts = Options::default();
+        assert!(opts.parse_argument(&args[0]).unwrap());
+        filter_comparisons("unrelated.bundle", &mut args);
+        assert!(args.is_empty());
+        values[i] = 0;
+        assert!(quick_option_args(&values).next().is_none());
+        values[i] = 2;
+        assert!(quick_option_args(&values).next().is_none());
+    }
+    assert_eq!(count, 12);
 }
 
 struct QuickOptionsStuff {
@@ -3032,15 +3311,60 @@ mod tests {
     }
 
     #[test]
-    fn development_258_validation_manifest_is_first_in_exact_alphabetical_order() {
+    fn development_259_validation_manifest_is_first_in_exact_alphabetical_order() {
         let campaign = [
             ("com.getsetgames.addicus", "Addicus"),
+            ("com.turner.Surgeon2", "Amateur Surgeon 2"),
+            ("com.baby-ninja.baby-ninja", "Baby Ninja"),
+            ("com.majesticsoftware.blot", "Blot"),
+            ("com.maxnick.boxbattlefull", "Box Battle Pro"),
+            ("com.semisecretsoftware.Canabalt", "Canabalt"),
+            ("com.xmgstudio.cannoncadets", "Cannon Cadets"),
+            ("com.tayasui.catagugl", "CataGugl"),
+            ("com.sega.chuchu", "ChuChu Rocket!"),
+            ("com.chillingo.vishindo", "Collision Effect"),
+            ("com.chillingo.contrejourhd", "Contre Jour"),
+            ("eu.ukando.decoloroiphone", "Decoloro"),
             ("com.chadtowns.stickarmy", "Doodle Army"),
+            ("com.chillingo.dreamtracknation", "Dream Track"),
+            ("com.booyah.birdswithfriends", "Early Bird"),
+            ("Eden", "Eden"),
+            ("klikgames.fastball.v2", "FastBall 2"),
+            ("com.armorgames.flight", "Flight!"),
+            ("com.robtop.magegame", "Forlorn"),
+            ("com.iugo.Pinball", "Freeballin'"),
+            ("com.konami.gesund", "Gesundheit!"),
+            ("com.natenai.glowhockey", "Glow Hockey"),
+            ("com.mumbojumbo.gf", "Glowfish"),
+            ("com.teamphobic.gravbot", "GravBot"),
+            ("com.handy-games.gunsnglory.adfree", "Guns'n'Glory"),
+            ("com.yoyogames.karoshi", "Karoshi"),
+            ("com.hyperdevbox.LoveCatch", "LoveCatch"),
+            ("com.foundthefuture.lumi", "Lumi"),
+            ("com.launchingpadgames.MightyFin", "Mighty Fin"),
+            ("com.chadtowns.da2", "Mini Militia"),
+            ("jp.co.capcom.monhunipus", "Monster Hunter"),
+            ("com.bigdaddyscreations.NeuroshimaHex", "Neuroshima Hex"),
+            ("com.sulake.niko", "Niko"),
+            ("com.gamevil.NOM4", "NOM"),
+            ("com.chillingo.nxyquestiphone.com", "NyxQuest"),
+            ("com.darkrealmstudios.pandemic2p5", "Pandemic 2.5"),
+            ("com.popcap.Peggle", "Peggle"),
+            ("com.yoyogames.pollushot", "Pollushot"),
+            ("com.lemondoo.RageWars", "Rage Wars"),
+            ("com.wandake.robokilliphone", "RoboKill"),
+            ("com.raptisoft.rwk", "Robot Wants Kitty"),
+            ("com.joystickgenerals.STActionPig", "S.T. Action Pig"),
+            ("com.raptisoft.solomonsboneyard", "Solomon’s Boneyard"),
+            ("com.ea.spymouse.bv", "Spy Mouse"),
+            ("com.mentals.tapthefrog", "Tap the Frog"),
+            ("net.mobigame.Truckers", "Truckers Delight"),
+            ("com.ustwo.whaletrail", "Whale Trail"),
             ("9X8UEF6RBG.com.GrumpyFace.Wispin", "Wispin"),
         ];
-        assert_eq!(campaign.len(), 3);
+        assert_eq!(campaign.len(), 48);
         assert_eq!(
-            DEVELOPMENT_258_VALIDATION_BUNDLE_IDENTIFIERS.len(),
+            DEVELOPMENT_259_VALIDATION_BUNDLE_IDENTIFIERS.len(),
             campaign.len()
         );
         let mut apps: Vec<AppInfo> = campaign
@@ -3062,7 +3386,7 @@ mod tests {
     }
 
     #[test]
-    fn development_258_sort_keeps_alternate_copies_in_the_library() {
+    fn development_259_sort_keeps_alternate_copies_in_the_library() {
         let directory = snapshot_test_directory();
         for (id, len) in [
             ("com.getsetgames.addicus", 6_436_914),

@@ -164,12 +164,16 @@ pub fn app_picker(
                 }
                 QuickOptionKind::Switch { .. } => "\"choices\":null".to_owned(),
             };
+            let tests = super::comparison_games(option).iter().map(|&(identifier, name, action)| {
+                format!("{{\"identifier\":{},\"name\":{},\"action\":{}}}",
+                    json_string(identifier), json_string(name), json_string(action))
+            }).collect::<Vec<_>>().join(",");
             format!(
-                "{{\"label\":{},\"footer\":{},{},\"defaultValue\":{}}}",
+                "{{\"label\":{},\"footer\":{},{},\"defaultValue\":{},\"tests\":[{}]}}",
                 json_string(option.label),
                 json_string(option.footer),
                 kind,
-                option.default_value(),
+                option.default_value(), tests,
             )
         })
         .collect();
