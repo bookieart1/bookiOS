@@ -492,6 +492,37 @@ pub const CLASSES: ClassExports = objc_classes! {
                                       animated:animated];
     }
 }
+- (id)indexPathsForVisibleRows {
+    // reloadData mounts a bounded set of equal-height cells across sections.
+    // Bounds already include the content offset. Count partially visible rows
+    // and exclude exact edge contacts. Do not trigger data-source callbacks.
+    let bounds: CGRect = msg![env; this bounds];
+    let host = env.objc.borrow::<UITableViewHostObject>(this);
+    let h = host.row_height;
+    if !(bounds.size.height > 0.0 && bounds.size.width > 0.0 && h > 0.0)
+        || bounds.origin.x >= bounds.size.width || bounds.origin.x + bounds.size.width <= 0.0 {
+        return nil;
+    }
+    let paths: Vec<_> = (0..host.visible_cells.len())
+        .filter(|&i| {
+            let start = i as CGFloat * h;
+            start + h > bounds.origin.y && start < bounds.origin.y + bounds.size.height
+        })
+        .filter_map(|i| index_path_for_flat_row(&host.section_row_counts, i as NSInteger))
+        .collect();
+    if paths.is_empty() {
+        return nil;
+    }
+    let mut owned = Vec::with_capacity(paths.len());
+    for (section, row) in paths {
+        let path: id = msg_class![env; NSIndexPath indexPathForRow:row inSection:section];
+        retain(env, path);
+        owned.push(path);
+    }
+    let array = crate::frameworks::foundation::ns_array::from_vec(env, owned);
+    autorelease(env, array)
+}
+
 - (id)indexPathForSelectedRow {
     env.objc.borrow::<UITableViewHostObject>(this).selected_index_path
 }
@@ -608,6 +639,46 @@ pub(crate) const TABLE_SOURCE: ClassExports = objc_classes! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phase26_visible_rows_include_partial_cells_and_exclude_exact_edges() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let table: id = msg_class![env; UITableView new];
+        let source: id = msg_class![env; PhaseEightSource new];
+        let frame = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: 120.0, height: 44.0 },
+        };
+        () = msg![env; table setFrame:frame];
+        let empty: id = msg![env; table indexPathsForVisibleRows];
+        assert_eq!(empty, nil);
+        () = msg![env; table setDataSource:source];
+        () = msg![env; table reloadData];
+        for (y, expected) in [(0.0,1u32), (22.0,2), (44.0,1), (88.0,0)] {
+            let point = CGPoint { x: 0.0, y };
+            () = msg![env; table setContentOffset:point];
+            let rows: id = msg![env; table indexPathsForVisibleRows];
+            if expected == 0 {
+                assert_eq!(rows, nil);
+            } else {
+                let count: u32 = msg![env; rows count];
+                assert_eq!(count, expected);
+                let first: id = msg![env; rows objectAtIndex:0u32];
+                let row: NSInteger = msg![env; first row];
+                let section: NSInteger = msg![env; first section];
+                let state = env.objc.borrow::<UITableViewHostObject>(table);
+                assert_eq!(Some((section,row)), index_path_for_flat_row(&state.section_row_counts, (y/44.0) as NSInteger));
+            }
+        }
+        release(env, table);
+        release(env, source);
+        release(env, pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
     #[test]
     fn phase8_initial_table_layout_is_deferred_and_not_repeated() {
         let env = &mut Environment::new_fake_for_test_with_thread();
