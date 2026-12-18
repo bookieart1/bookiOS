@@ -678,3 +678,46 @@ fn phase26_kvc_numeric_string_uses_float_only_at_float_destination() {
         }
     });
 }
+
+#[test]
+fn phase26e_timer_guest_callback_drops_create_and_loop_owners() {
+    use crate::frameworks::core_foundation::cf_allocator::kCFAllocatorDefault;
+    use crate::frameworks::foundation::{ns_run_loop, ns_string};
+    with_guest_test(|env| {
+        let run_loop: id = msg_class![env; NSRunLoop currentRunLoop];
+        let mode = ns_string::get_static_str(env, ns_run_loop::NSDefaultRunLoopMode);
+        let invalidate = api(env, "_CFRunLoopTimerInvalidate");
+        let drop_timer = api(env, "_CFRelease");
+        let body = env.mem.alloc(40).cast::<u32>();
+        // ARM callback takes timer in r0. Preserve it while invalidating, then
+        // relinquish the Create reference before returning to the firing guard.
+        for (i, word) in [
+            0xe92d4010u32, // push {r4, lr}
+            0xe1a04000,    // mov r4, r0
+            0xe59f3010,    // ldr r3, [pc, #16]
+            0xe12fff33,    // blx r3
+            0xe1a00004,    // mov r0, r4
+            0xe59f3008,    // ldr r3, [pc, #8]
+            0xe12fff33,    // blx r3
+            0xe8bd8010,    // pop {r4, pc}
+            invalidate.to_ptr().to_bits(),
+            drop_timer.to_ptr().to_bits(),
+        ].into_iter().enumerate() {
+            env.mem.write(body + i as u32, word);
+        }
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let callback = GuestFunction::from_addr_with_thumb_bit(body.to_bits());
+        let timer: id = api(env, "_CFRunLoopTimerCreate").call_from_host(env, (
+            kCFAllocatorDefault, 0.0f64, 0.1f64, 0u32, 0i32, callback, MutVoidPtr::null(),
+        ));
+        () = api(env, "_CFRunLoopAddTimer").call_from_host(env, (run_loop, timer, mode));
+        release(env, pool);
+        assert!(ns_run_loop::contains_timer(env, run_loop, timer, mode));
+        retain(env, timer);
+        () = msg![env; timer fire];
+        assert!(!ns_run_loop::contains_timer(env, run_loop, timer, mode));
+        assert_eq!(env.objc.get_refcount(timer).get(), 1);
+        release(env, timer);
+        assert!(env.objc.get_host_object(timer).is_none());
+    });
+}
