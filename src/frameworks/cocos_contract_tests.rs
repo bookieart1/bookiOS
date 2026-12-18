@@ -640,3 +640,41 @@ fn phase26c_guest_cpp_constructor_failure_destroys_only_completed_bases() {
         assert_eq!(env.mem.read(witness), 0x124);
     });
 }
+
+#[test]
+fn phase26_kvc_numeric_string_uses_float_only_at_float_destination() {
+    with_guest_test(|env| {
+        for (method, encoding, property, scalar) in [
+            ("setGridWidth:", "v12@0:4f8", "gridWidth", true),
+            ("setGridHeight:", "v@:f", "gridHeight", true),
+            ("setGridLabel:", "v12@0:4@8", "gridLabel", false),
+        ] {
+            let class: id = msg_class![env; NSObject class];
+            let selector = env.objc.register_host_selector(method.into(), &mut env.mem);
+            let output = env.mem.alloc_and_write(0u32);
+            // Store the complete argument register so incorrect extension is observable.
+            let code = env.mem.alloc(16).cast::<u32>();
+            for (i, word) in [0xe59f_3004u32, 0xe583_2000, 0xe12f_ff1e, output.to_bits()]
+                .into_iter().enumerate()
+            {
+                env.mem.write(code + i as u32, word);
+            }
+            let implementation = GuestFunction::from_addr_with_thumb_bit(code.to_bits());
+            let types = env.mem.alloc_and_write_cstr(encoding.as_bytes()).cast_const();
+            let add = api(env, "_class_addMethod");
+            let added: bool = add.call_from_host(env, (class, selector, implementation, types));
+            assert!(added);
+            let object: id = msg![env; class new];
+            let key = from_rust_string(env, property.into());
+            for (text, expected) in [("4", 4.0f32), ("-3.25", -3.25), ("0", 0.0)] {
+                let value = from_rust_string(env, text.into());
+                () = msg![env; object setValue:value forKey:key];
+                let word = if scalar { expected.to_bits() } else { value.to_bits() };
+                assert_eq!(env.mem.read(output), word, "{method} with {text}");
+                release(env, value);
+            }
+            release(env, key);
+            release(env, object);
+        }
+    });
+}
