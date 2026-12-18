@@ -45,6 +45,16 @@ pub struct TextureCoordinates {
 }
 
 impl TextureCoordinates {
+    /// Launch images are uploaded top row first. Reflect after orienting
+    /// the quad, around the middle of the image, not the texture origin.
+    pub fn launch_image(direction: DeviceOrientation) -> Self {
+        let mut coords = Self::normalized(1, 1, 1, 1, direction);
+        for uv in coords.tex_coords.chunks_exact_mut(2) {
+            uv[1] = 1.0 - uv[1];
+        }
+        coords
+    }
+
     pub const fn unnormalized() -> &'static TextureCoordinates {
         &TextureCoordinates {
             tex_coords: [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0],

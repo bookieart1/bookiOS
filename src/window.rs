@@ -1965,9 +1965,9 @@ impl Window {
         self.rebind_framebuffer();
         self.swap_window();
 
-        // OpenGL ES expects bottom-to-top row order for image data, but our
-        // image data will be top-to-bottom. A reflection transform compensates.
-        let matrix = self.rotation_matrix().multiply(&Matrix::y_flip());
+        // A bare negative texture coordinate clamps to the edge and
+        // stretches one row or column across the whole launch image.
+        let coords = crate::gles::present::TextureCoordinates::launch_image(self.device_orientation);
         let (vx, vy, vw, vh) = self.gl_viewport();
         let viewport = (vx, vy + self.viewport_y_offset(), vw, vh);
 
@@ -2030,10 +2030,10 @@ impl Window {
             present_frame(
                 gl_ctx.as_mut(),
                 viewport,
-                matrix,
+                Matrix::identity(),
                 /* virtual_cursor_visible_at: */ None,
                 /* home_button: */ None,
-                None,
+                Some(&coords),
             );
 
             gl_ctx.DeleteTextures(1, &texture);

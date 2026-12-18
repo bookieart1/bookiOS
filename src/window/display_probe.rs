@@ -208,6 +208,40 @@ pub(crate) fn run(options: &Options) {
 
 #[cfg(all(test, windows))]
 #[test]
+fn phase25_launch_image_preserves_all_four_corners_after_rotation() {
+    let mut w = Window::new("iDared launch image", None, None, &Options::default());
+    let mut g = w.make_internal_gl_ctx_current();
+    unsafe {
+        let fb = target(&mut *g);
+        // Top left/right then bottom left/right, as uploaded by display_splash.
+        let pixels = [RED, GREEN, BLUE, WHITE];
+        let pattern = texture(&mut *g, 2, pixels.as_ptr().cast());
+        for key in [gl::TEXTURE_WRAP_S, gl::TEXTURE_WRAP_T] {
+            g.TexParameteri(gl::TEXTURE_2D, key, gl::CLAMP_TO_EDGE as _);
+        }
+        for (direction, expected) in [
+            (Portrait, [BLUE, WHITE, RED, GREEN]),
+            (LandscapeLeft, [RED, BLUE, GREEN, WHITE]),
+            (LandscapeRight, [WHITE, GREEN, BLUE, RED]),
+            (PortraitUpsideDown, [GREEN, RED, WHITE, BLUE]),
+        ] {
+            g.BindFramebufferOES(gl::FRAMEBUFFER_OES, fb);
+            g.BindTexture(gl::TEXTURE_2D, pattern);
+            present_frame(
+                &mut *g,
+                (0, 0, 16, 16),
+                Matrix::identity(),
+                None,
+                None,
+                Some(&TextureCoordinates::launch_image(direction)),
+            );
+            assert_eq!(corners(&mut *g, fb), expected);
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
 fn phase18_multi_context_pixels_and_stale_target_controls() {
     let mut options = Options::default();
     options.display_trace = true;
