@@ -71,6 +71,7 @@ pub const kAudioFileReadPermission: AudioFilePermissions = 1;
 /// Usually a FourCC.
 type AudioFileTypeID = u32;
 const kAudioFileCAFType: AudioFileTypeID = fourcc(b"caff");
+const kAudioFileAAC_ADTSType: AudioFileTypeID = fourcc(b"adts");
 const kAUdioFileAIFFType: AudioFileTypeID = fourcc(b"AIFF");
 
 /// Usually a FourCC.
@@ -104,6 +105,9 @@ pub fn AudioFileOpenURL(
         kAudioFileCAFType => {
             log!("Ignoring 'caff' file type hint for AudioFileOpenURL()");
         }
+        // ADTS already has a byte-level detector in audio::sniff_file_type.
+        // The caller's hint alone does not prove that the file can be decoded.
+        kAudioFileAAC_ADTSType => {}
         kAUdioFileAIFFType => {
             log!("Ignoring 'AIFF' file type hint for AudioFileOpenURL()");
         }
@@ -674,4 +678,32 @@ pub(crate) fn guest_audio_file_read_from_vec(
         .insert(guest_audio_file, host_object);
 
     Ok(guest_audio_file)
+}
+
+#[test]
+fn phase26_adts_hint_does_not_create_a_handle_for_missing_data() {
+    use crate::frameworks::foundation::ns_string::from_rust_string;
+    use crate::objc::{id, msg, msg_class, release};
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    env.bundle.set_fake_identity_for_test();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let path = from_rust_string(env, "/no-such-audio-file.aac".to_owned());
+    let url: id = msg_class![env; NSURL fileURLWithPath:path];
+    assert!(!url.is_null());
+    let out = env.mem.alloc(4).cast::<AudioFileID>();
+    let mut results = Vec::new();
+    for hint in [0, kAudioFileCAFType, kAUdioFileAIFFType, 0x61647473] {
+        let status = AudioFileOpenURL(env, url, kAudioFileReadPermission, hint, out);
+        assert_ne!(status, 0);
+        results.push(status);
+        assert!(State::get(&mut env.framework_state).audio_files.is_empty());
+    }
+    assert!(results.iter().all(|status| *status == results[0]));
+    release(env, path);
+    release(env, pool);
+    env.mem.free(out.cast());
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+    env.mem.free(stack);
 }
