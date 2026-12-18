@@ -503,7 +503,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (())setAnimationDelegate:(id)delegate {
     log_dbg!("[UIView setAnimationDelegate:{:?}]", delegate);
-    retain(env, delegate);
+    // The transaction retains its value, including on replacement.
     () = msg_class![env; CATransaction setValue:delegate forKey:(get_static_str(env, touchHLE_kCATransactionAnimationDelegate))];
 }
 
@@ -618,6 +618,9 @@ pub const CLASSES: ClassExports = objc_classes! {
                 () = msg![env; animation setAutoreverses:repeat_autoreverses];
             }
         }
+        // Each animation now owns its delegate. Balance the adapter's +new
+        // even when there were no animations to take ownership.
+        release(env, animation_delegate);
     }
 
     () = msg_class![env; CATransaction commit];
