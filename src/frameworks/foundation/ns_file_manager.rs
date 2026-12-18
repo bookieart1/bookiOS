@@ -370,22 +370,18 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (bool)removeItemAtPath:(id)path // NSString*
                    error:(MutPtr<id>)out_error { // NSError**
     // TODO: call delegate
-    let path = ns_string::to_rust_string(env, path); // TODO: avoid copy
-    match env.fs.remove(GuestPath::new(&path)) {
+    let guest_path = ns_string::to_rust_string(env, path);
+    match env.fs.remove(GuestPath::new(&guest_path)) {
         Ok(()) => true,
         Err(err) => {
-            if !out_error.is_null() {
-                match err {
-                    FsError::DoesNotExist => {
-                        let domain = get_static_str(env, NSCocoaErrorDomain);
-                        let error = msg_class![env; NSError alloc];
-                        let error = msg![env; error initWithDomain:domain code:NSFileReadNoSuchFileError userInfo:nil];
-                        autorelease(env, error);
-                        env.mem.write(out_error, error);
-                    }
-                    _ => unimplemented!()
-                }
-            }
+            // Preserve failure. In particular, a missing ancestor is observable
+            // just like a missing final component. Never retry a denied removal.
+            let code = match err {
+                FsError::DoesNotExist | FsError::NonexistentParentDir => NSFileReadNoSuchFileError,
+                FsError::AccessDenied | FsError::ReadonlyParentDir => 513, // NSFileWriteNoPermissionError
+                _ => NSFileWriteUnknownError,
+            };
+            populate_path_error(env, out_error, path, code);
             false
         }
     }
@@ -626,7 +622,7 @@ includingPropertiesForKeys:(id)_keys // NSArray*, only prefetching
                 "file-copy", "source-read-failed manager,source,destination,error-code",
                 [this.to_bits(), src_object.to_bits(), dst_object.to_bits(), NSFileReadNoSuchFileError as u32, 0, 0, 0, 0]
             );
-            populate_copy_error(env, error, src_object, NSFileReadNoSuchFileError);
+            populate_path_error(env, error, src_object, NSFileReadNoSuchFileError);
             return false;
         }
     };
@@ -635,7 +631,7 @@ includingPropertiesForKeys:(id)_keys // NSArray*, only prefetching
             "file-copy", "destination-exists manager,source,destination,error-code",
             [this.to_bits(), src_object.to_bits(), dst_object.to_bits(), NSFileWriteFileExistsError as u32, 0, 0, 0, 0]
         );
-        populate_copy_error(env, error, dst_object, NSFileWriteFileExistsError);
+        populate_path_error(env, error, dst_object, NSFileWriteFileExistsError);
         return false;
     }
     if env.fs.write(GuestPath::new(dst.as_ref()), &data).is_err() {
@@ -643,7 +639,7 @@ includingPropertiesForKeys:(id)_keys // NSArray*, only prefetching
             "file-copy", "destination-write-failed manager,source,destination,error-code",
             [this.to_bits(), src_object.to_bits(), dst_object.to_bits(), NSFileWriteUnknownError as u32, 0, 0, 0, 0]
         );
-        populate_copy_error(env, error, dst_object, NSFileWriteUnknownError);
+        populate_path_error(env, error, dst_object, NSFileWriteUnknownError);
         return false;
     }
     env.diagnostic_campaign_event(
@@ -690,7 +686,7 @@ includingPropertiesForKeys:(id)_keys // NSArray*, only prefetching
     } else {
         NSFileReadNoSuchFileError
     };
-    populate_copy_error(env, error, path, code);
+    populate_path_error(env, error, path, code);
     nil
 }
 
@@ -890,7 +886,7 @@ includingPropertiesForKeys:(id)_keys // NSArray*, only prefetching
 
 };
 
-fn populate_copy_error(env: &mut Environment, out_error: MutPtr<id>, path: id, code: NSInteger) {
+fn populate_path_error(env: &mut Environment, out_error: MutPtr<id>, path: id, code: NSInteger) {
     if out_error.is_null() {
         return;
     }
@@ -1056,6 +1052,33 @@ mod tests {
                                                        error:(MutPtr::<id>::null())];
         assert_eq!(destination, nil);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+    }
+
+    #[test]
+    fn phase25_missing_parent_removal_returns_an_error_with_path() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let manager: id = msg_class![env; NSFileManager defaultManager];
+        let path = ns_string::from_rust_string(env, "/absent/directory/item".to_owned());
+        let error_out = env.mem.alloc_and_write(nil);
+        let ok: bool = msg![env; manager removeItemAtPath:path error:error_out];
+        assert!(!ok);
+        let error = env.mem.read(error_out);
+        let code: NSInteger = msg![env; error code];
+        assert_eq!(code, NSFileReadNoSuchFileError);
+        let info: id = msg![env; error userInfo];
+        let key = get_static_str(env, NSFilePathErrorKey);
+        let actual: id = msg![env; info objectForKey:key];
+        assert_eq!(actual, path);
+        let ignored: MutPtr<id> = Ptr::null();
+        let ok: bool = msg![env; manager removeItemAtPath:path error:ignored];
+        assert!(!ok);
+        release(env, path);
+        () = msg![env; pool drain];
+        env.mem.free(error_out.cast());
+        env.mem.free(stack);
     }
 
     #[test]
