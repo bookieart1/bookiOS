@@ -37,7 +37,7 @@ pub(crate) struct BlockLiteral {
     _isa: MutVoidPtr,
     _flags: i32,
     _reserved: i32,
-    invoke: GuestFunction,
+    pub(crate) invoke: GuestFunction,
     _descriptor: MutVoidPtr,
 }
 unsafe impl SafeRead for BlockLiteral {}
@@ -516,6 +516,63 @@ mod tests {
         assert_eq!(try_objc_block_message(&mut env, copied, "release"), Some(false));
         assert_eq!(try_objc_block_message(&mut env, copied, "release"), Some(false));
         assert!(env.libc_state.dispatch.copied_blocks.is_empty());
+    }
+
+    #[test]
+    fn phase26b_string_lines_guest_block_and_stop() {
+        use crate::frameworks::foundation::ns_string::{from_u16_vec, to_rust_string};
+        use crate::objc::{id, msg, msg_class, release};
+        with_guest_test(|env| {
+            let pool: id = msg_class![env; NSAutoreleasePool new];
+            // Capture a write cursor and a limit. Store each borrowed line,
+            // advance the cursor and set *stop when the limit is reached.
+            let words = [
+                0xe590_3014u32, // ldr r3, [r0, #20]
+                0xe483_1004,    // str r1, [r3], #4
+                0xe580_3014,    // str r3, [r0, #20]
+                0xe590_1018,    // ldr r1, [r0, #24]
+                0xe153_0001,    // cmp r3, r1
+                0x03a0_1001,    // moveq r1, #1
+                0x05c2_1000,    // strbeq r1, [r2]
+                0xe12f_ff1e,    // bx lr
+            ];
+            let code = env.mem.alloc(32).cast::<u32>();
+            for (index, word) in words.into_iter().enumerate() {
+                env.mem.write(code + index as u32, word);
+            }
+            let block = env.mem.alloc(28).cast::<BlockLiteral>();
+            env.mem.write(block, BlockLiteral {
+                _isa: MutVoidPtr::null(),
+                _flags: 0,
+                _reserved: 0,
+                invoke: GuestFunction::from_addr_with_thumb_bit(code.to_bits()),
+                _descriptor: MutVoidPtr::null(),
+            });
+            let slots = env.mem.alloc(128).cast::<id>();
+            let captures = block.cast::<u32>();
+            for (text, limit, expected) in [
+                ("", 20, vec![]),
+                ("a\r\n\nb\u{85}c\u{2028}d\u{2029}\u{1f642}\r", 20, vec!["a", "", "b", "c", "d", "\u{1f642}"]),
+                ("a\0b\nlast", 20, vec!["a\0b", "last"]),
+                ("one\rtwo\nthree", 2, vec!["one", "two"]),
+            ] {
+                env.mem.write(captures + 5, slots.to_bits());
+                env.mem.write(captures + 6, (slots + limit).to_bits());
+                let string = from_u16_vec(env, text.encode_utf16().collect());
+                () = msg![env; string enumerateLinesUsingBlock:block];
+                release(env, string);
+                let cursor = env.mem.read(captures + 5);
+                assert_eq!(cursor, (slots + expected.len() as u32).to_bits());
+                for (i, part) in expected.into_iter().enumerate() {
+                    let line = env.mem.read(slots + i as u32);
+                    assert_eq!(to_rust_string(env, line), part);
+                }
+            }
+            release(env, pool);
+            env.mem.free(slots.cast());
+            env.mem.free(block.cast());
+            env.mem.free(code.cast());
+        });
     }
 
     #[test]

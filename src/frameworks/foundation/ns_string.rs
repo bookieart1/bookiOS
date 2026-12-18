@@ -21,7 +21,8 @@ use super::{
     unichar, NSComparisonResult, NSInteger, NSNotFound, NSOrderedAscending, NSOrderedDescending,
     NSOrderedSame, NSRange, NSUInteger,
 };
-use crate::abi::VaList;
+use crate::abi::{CallFromHost, VaList};
+use crate::libc::dispatch::BlockLiteral;
 use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::_nib_archive_decoder;
 use crate::frameworks::uikit::ui_font::{
@@ -1275,6 +1276,30 @@ pub const CLASSES: ClassExports = objc_classes! {
         range,
         remaining_range,
     )
+}
+
+- (())enumerateLinesUsingBlock:(MutPtr<BlockLiteral>)block {
+    assert!(!block.is_null(), "enumerateLinesUsingBlock: requires a block");
+    let invoke = env.mem.read(block).invoke;
+    assert_ne!(invoke.addr_without_thumb_bit(), 0);
+    // Snapshot code units before invoking guest code. Preserve embedded NULs
+    // and unpaired surrogates, and use the same delimiters as getLineStart:.
+    let units: Utf16String = env.objc.borrow::<StringHostObject>(this)
+        .iter_code_units().collect();
+    let stop = env.mem.alloc_and_write(false);
+    let mut location = 0;
+    while (location as usize) < units.len() {
+        let range = NSRange { location, length: 1 };
+        let (_, next, end) = line_range_helper(&units, range, false, true);
+        let line = from_u16_vec(env, units[location as usize..end as usize].to_vec());
+        let line = autorelease(env, line);
+        () = invoke.call_from_host(env, (block.cast_void(), line, stop));
+        if env.mem.read(stop) {
+            break;
+        }
+        location = next;
+    }
+    env.mem.free(stop.cast());
 }
 
 - (id)componentsSeparatedByString:(id)separator { // NSString*
