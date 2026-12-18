@@ -273,6 +273,19 @@ pub const CLASSES: ClassExports = objc_classes! {
     idx != NSNotFound as NSUInteger
 }
 
+- (id)arrayByAddingObject:(id)object {
+    assert!(object != nil, "Cannot add nil to an NSArray");
+    let count: NSUInteger = msg![env; this count];
+    let mut objects = Vec::with_capacity(count as usize + 1);
+    for index in 0..count {
+        let member: id = msg![env; this objectAtIndex:index];
+        objects.push(retain(env, member));
+    }
+    objects.push(retain(env, object));
+    let combined = from_vec(env, objects);
+    autorelease(env, combined)
+}
+
 - (id)arrayByAddingObjectsFromArray:(id)other { // NSArray *
     let own_count: NSUInteger = msg![env; this count];
     let other_count: NSUInteger = msg![env; other count];
@@ -1869,6 +1882,44 @@ mod tests {
         release(env, second);
         release(env, first);
         env.mem.free(objects.cast());
+    }
+
+    #[test]
+    fn phase25_adding_one_object_returns_an_independent_immutable_array() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let first: id = msg_class![env; NSObject new];
+        let second: id = msg_class![env; NSObject new];
+        let source = mutable_from_vec(env, vec![]);
+        let single: id = msg![env; source arrayByAddingObject:first];
+        let count: NSUInteger = msg![env; source count];
+        assert_eq!(count, 0);
+        let value: id = msg![env; single objectAtIndex:0u32];
+        assert_eq!(value, first);
+        () = msg![env; source addObject:first];
+        () = msg![env; source addObject:second];
+        let result: id = msg![env; source arrayByAddingObject:first];
+        let count: NSUInteger = msg![env; source count];
+        assert_eq!(count, 2);
+        release(env, source);
+        let count: NSUInteger = msg![env; result count];
+        assert_eq!(count, 3);
+        let mutable_class: id = msg_class![env; NSMutableArray class];
+        let mutable: bool = msg![env; result isKindOfClass:mutable_class];
+        assert!(!mutable);
+        for (index, expected) in [first, second, first].into_iter().enumerate() {
+            let index = index as NSUInteger;
+            let value: id = msg![env; result objectAtIndex:index];
+            assert_eq!(value, expected);
+        }
+        assert_eq!(env.objc.get_refcount(first).get(), 4);
+        assert_eq!(env.objc.get_refcount(second).get(), 2);
+        release(env, pool);
+        assert_eq!(env.objc.get_refcount(first).get(), 1);
+        assert_eq!(env.objc.get_refcount(second).get(), 1);
+        release(env, first);
+        release(env, second);
     }
 
     #[test]
