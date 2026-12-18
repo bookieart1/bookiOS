@@ -230,6 +230,15 @@ pub const DYLIB: HostDylib = HostDylib {
 };
 
 const CONSTANTS: ConstantExports = &[
+    // Compiled non-fragile ivar access loads *the address* of a 32-bit
+    // offset, dereferences it, then adds that offset to the object.
+    (
+        "_OBJC_IVAR_$_NSObject.isa",
+        HostConstant::Custom(|env| {
+            let offset = std::mem::offset_of!(objc_object, isa) as u32;
+            env.mem.alloc_and_write(offset).cast().cast_const()
+        }),
+    ),
     // We don't use these in our Objective-C runtime, but exporting useless
     // symbols for these silences the warning about the unhandled relocation,
     // and avoids a linker error for the integration tests.

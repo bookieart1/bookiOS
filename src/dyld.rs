@@ -960,6 +960,39 @@ mod tests {
     }
 
     #[test]
+    fn phase26c_nonlazy_isa_binds_a_readable_zero_offset_and_leaves_unknowns_alone() {
+        use crate::mach_o::{DyldIndirectSymbolInfo, Section};
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let addr = env.mem.calloc(8).to_bits();
+        let name = "_OBJC_IVAR_$_NSObject.isa";
+        let bin = MachO {
+            name: "ivar".into(),
+            dynamic_libraries: vec![],
+            sections: vec![Section {
+                name: "__nl_symbol_ptr".into(),
+                addr, size: 8, type_: SectionType::NonLazySymbolPointers,
+                dyld_indirect_symbol_info: Some(DyldIndirectSymbolInfo {
+                    entry_size: 4,
+                    indirect_undef_symbols: vec![Some(name.into()), Some("_OBJC_IVAR_$_NSObject.unknown".into())],
+                }),
+            }],
+            exported_symbols: HashMap::new(),
+            external_relocations: vec![(addr, name.into())],
+            entry_point_pc: None,
+            text_segment_base: None,
+            last_segment_end: 0,
+        };
+        env.dyld.do_non_lazy_linking(&bin, &[], &mut env.mem, &mut env.objc, None);
+        Dyld::do_late_linking(env);
+        let word: u32 = env.mem.read::<u32, true>(Ptr::from_bits(addr));
+        assert_ne!(word, 0);
+        let offset: u32 = env.mem.read::<u32, true>(Ptr::from_bits(word));
+        assert_eq!(offset, 0);
+        let other: u32 = env.mem.read::<u32, true>(Ptr::from_bits(addr + 4));
+        assert_eq!(other, 0);
+    }
+
+    #[test]
     fn phase3_global_block_literal_is_linked_without_a_pointer_table() {
         use crate::objc::{id, msg};
         let mut e = Environment::new_fake_for_test_with_thread();
