@@ -670,6 +670,7 @@ impl Environment {
         }
         mem.configure_guest_write_watches(&options.diagnostic_watch_addresses);
         let mut dyld = dyld::Dyld::new();
+        dyld.weak_class_refs = options.weak_class_refs;
         let allow_guest_openfeint = options
             .openfeint_compatibility_profile
             .guest_local_init();

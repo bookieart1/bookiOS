@@ -302,6 +302,7 @@ mod tests {
             dynamic_libraries: Vec::new(),
             sections: Vec::new(),
             exported_symbols: HashMap::new(),
+            weak_imports: Default::default(),
             external_relocations: Vec::new(),
             entry_point_pc: None,
             text_segment_base: Some(0x1234_5000),

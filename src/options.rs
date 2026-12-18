@@ -131,6 +131,7 @@ pub struct Options {
     pub keep_launch_landscape: bool,
     pub rotate_indexed_window: bool,
     pub objc_cxx_members: bool,
+    pub weak_class_refs: bool,
     /// Diagnostic only. Hold the first landscape splash direction until game output.
     pub stable_launch_art: bool,
     /// Experimental default Back control on pushed navigation screens.
@@ -188,6 +189,7 @@ impl Default for Options {
             keep_launch_landscape: false,
             rotate_indexed_window: false,
             objc_cxx_members: false,
+            weak_class_refs: false,
             stable_launch_art: false,
             navigation_back_control: false,
             compare_missing_string: false,
@@ -267,6 +269,10 @@ impl Options {
         }
         if arg == "--stable-launch-art" {
             self.stable_launch_art = true;
+            return Ok(true);
+        }
+        if arg == "--weak-class-refs" {
+            self.weak_class_refs = true;
             return Ok(true);
         }
         if arg == "--objc-cxx-members" {

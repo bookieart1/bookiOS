@@ -223,6 +223,7 @@ fn write_return_to_host_routine(mem: &mut Mem, svc: u32) -> GuestFunction {
     ptr
 }
 pub struct Dyld {
+    pub(crate) weak_class_refs: bool,
     /// List of host functions that have been "linked" and had SVCs assigned.
     ///
     /// The `&'static str` part here is purely for debugging and could be
@@ -256,6 +257,7 @@ impl Dyld {
 
     pub fn new() -> Dyld {
         Dyld {
+            weak_class_refs: false,
             linked_host_functions: Vec::new(),
             return_to_host_routine: None,
             thread_exit_routine: None,
@@ -532,6 +534,21 @@ impl Dyld {
             // It is often 0, but not always.
             let offset: u32 = mem.read(ptr_ptr).to_bits();
             let target: ConstVoidPtr = if let Some(name) = name.strip_prefix("_OBJC_CLASS_$_") {
+                // Only an optional consumer reference can vanish. A reference
+                // to a superclass or a required class remains strict.
+                if self.weak_class_refs
+                    && offset == 0
+                    && bin.weak_imports.contains(&ptr_ptr.to_bits())
+                    && bin.sections.iter().any(|s| s.name == "__objc_classrefs"
+                        && ptr_ptr.to_bits().wrapping_sub(s.addr) < s.size)
+                    && search_host_dylibs(|dylib| dylib.class_exports, name).is_none()
+                    && !bins.iter().any(|b| b.exported_symbols.contains_key(&format!("_OBJC_CLASS_${name}")))
+                    && objc.lookup_class(name, mem).is_none_or(|c| objc.is_unimplemented_class(c))
+                {
+                    log!("Missing weak class reference: {}", name);
+                    mem.write(ptr_ptr, ConstVoidPtr::null());
+                    continue;
+                }
                 objc.link_class(name, /* is_metaclass: */ false, mem)
                     .cast()
                     .cast_const()
@@ -960,6 +977,39 @@ mod tests {
     }
 
     #[test]
+    fn phase26c_weak_missing_class_is_nil_only_in_optional_reference_slots() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let addr = env.mem.calloc(16).to_bits();
+        let unknown = "_OBJC_CLASS_$_UnavailableFixture";
+        let bin = MachO {
+            name: "weak".into(),
+            dynamic_libraries: vec![],
+            sections: vec![crate::mach_o::Section {
+                name: "__objc_classrefs".into(),
+                addr,
+                size: 12,
+                type_: SectionType::Normal,
+                dyld_indirect_symbol_info: None,
+            }],
+            exported_symbols: HashMap::new(),
+            weak_imports: [addr, addr+4, addr+12].into_iter().collect(),
+            external_relocations: vec![(addr, unknown.into()), (addr+4, "_OBJC_CLASS_$_NSObject".into()),
+                                       (addr+8, unknown.into()), (addr+12, unknown.into())],
+            entry_point_pc: None,
+            text_segment_base: None,
+            last_segment_end: 0,
+        };
+        assert!(!env.dyld.weak_class_refs);
+        env.dyld.weak_class_refs = true;
+        env.dyld.do_non_lazy_linking(&bin, &[], &mut env.mem, &mut env.objc, None);
+        let word = |offset: u32| env.mem.read::<u32, true>(Ptr::from_bits(addr + offset));
+        assert_eq!(word(0), 0);
+        assert_ne!(word(4), 0);
+        assert_ne!(word(8), 0);
+        assert_eq!(word(8), word(12));
+    }
+
+    #[test]
     fn phase26c_nonlazy_isa_binds_a_readable_zero_offset_and_leaves_unknowns_alone() {
         use crate::mach_o::{DyldIndirectSymbolInfo, Section};
         let env = &mut Environment::new_fake_for_test_with_thread();
@@ -977,6 +1027,7 @@ mod tests {
                 }),
             }],
             exported_symbols: HashMap::new(),
+            weak_imports: Default::default(),
             external_relocations: vec![(addr, name.into())],
             entry_point_pc: None,
             text_segment_base: None,
@@ -1005,6 +1056,7 @@ mod tests {
             dynamic_libraries: vec![],
             sections: vec![],
             exported_symbols: HashMap::new(),
+            weak_imports: Default::default(),
             external_relocations: vec![(addr, "__NSConcreteGlobalBlock".into())],
             entry_point_pc: None,
             text_segment_base: None,

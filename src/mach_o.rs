@@ -99,6 +99,8 @@ pub struct MachO {
     /// List of addresses and names of external relocations for the dynamic
     /// linker to resolve.
     pub external_relocations: Vec<(u32, String)>,
+    /// Pointer slots marked weak by dyld's normal bind opcodes.
+    pub weak_imports: std::collections::HashSet<u32>,
     /// Address/program counter value for the entry point.
     pub entry_point_pc: Option<u32>,
     /// Address of the __TEXT segment, which starts with the Mach-O header.
@@ -399,6 +401,7 @@ impl MachO {
         let mut exported_symbols = HashMap::new();
         let mut indirect_undef_symbols: Vec<Option<String>> = Vec::new();
         let mut external_relocations: Vec<(u32, String)> = Vec::new();
+        let mut weak_imports = std::collections::HashSet::new();
         let mut entry_point_pc: Option<u32> = None;
 
         let slide = slide_to_address;
@@ -687,6 +690,9 @@ impl MachO {
                                     + symb.symbol_offset as u32
                                     + slide;
                                 log_dbg!("Pointer bind: {:#x} -> {}", addr, symb.name);
+                                if symb.flags.bits() & mach_object::BIND_SYMBOL_FLAGS_WEAK_IMPORT != 0 {
+                                    weak_imports.insert(addr);
+                                }
                                 external_relocations.push((addr, symb.name));
                             }
                             _ => unimplemented!(
@@ -774,6 +780,7 @@ impl MachO {
             sections,
             exported_symbols,
             external_relocations,
+            weak_imports,
             entry_point_pc,
             text_segment_base,
             last_segment_end,

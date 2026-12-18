@@ -2780,6 +2780,7 @@ mod tests {
                 dynamic_libraries: vec![],
                 sections: vec![],
                 exported_symbols: Default::default(),
+                weak_imports: Default::default(),
                 external_relocations: vec![],
                 entry_point_pc: None,
                 text_segment_base: Some(code.to_bits()),
