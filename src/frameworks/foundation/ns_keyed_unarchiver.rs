@@ -611,3 +611,78 @@ mod tests {
         release(env, unarchiver);
     }
 }
+
+// Read the current archive's links without decoding additional guest objects.
+// The view may create its GL surface before the outlets have been connected.
+pub(crate) fn current_view_owner(env: &Environment, coder: id) -> Option<id> {
+    let host = env.objc.get_host_object(coder)?.as_any()
+        .downcast_ref::<NSKeyedUnarchiverHostObject>()?;
+    is_owner_view(&host.plist, host.current_key?).then_some(host.delegate)
+}
+
+fn is_owner_view(plist: &Dictionary, key: Uid) -> bool {
+    fn check(plist: &Dictionary, key: Uid) -> Option<bool> {
+        let objects = plist.get("$objects")?.as_array()?;
+        let top = plist.get("$top")?.as_dictionary()?;
+        let resolve = |v: &Value| objects.get(v.as_uid()?.get() as usize);
+        let list = |name: &str| resolve(top.get(name)?)?.as_dictionary()?.get("NS.objects")?.as_array();
+        let roots = list("UINibTopLevelObjectsKey")?;
+        if !roots.iter().any(|v| v.as_uid() == Some(&key)) {
+            return Some(false);
+        }
+        let mut found = false;
+        for reference in list("UINibConnectionsKey")? {
+            let conn = resolve(reference)?.as_dictionary()?;
+            if resolve(conn.get("UILabel")?)?.as_string()? != "view" {
+                continue;
+            }
+            let source = resolve(conn.get("UISource")?)?.as_dictionary()?;
+            if resolve(source.get("UIProxiedObjectIdentifier")?)?.as_string()? != "IBFilesOwner" {
+                continue;
+            }
+            if found || conn.get("UIDestination")?.as_uid()? != &key {
+                return Some(false);
+            }
+            found = true;
+        }
+        Some(found)
+    }
+    check(plist, key).unwrap_or(false)
+}
+
+#[test]
+fn phase26e_only_a_unique_controller_view_outlet_qualifies() {
+    let uid = |i| Value::Uid(Uid::new(i));
+    let array = |items| Value::Dictionary(Dictionary::from_iter([("NS.objects".to_owned(), Value::Array(items))]));
+    let mut top = Dictionary::new();
+    top.insert("UINibTopLevelObjectsKey".into(), uid(1));
+    top.insert("UINibConnectionsKey".into(), uid(2));
+    let mut src = Dictionary::new();
+    src.insert("UIProxiedObjectIdentifier".into(), uid(5));
+    let mut link = Dictionary::new();
+    link.insert("UISource".into(), uid(4));
+    link.insert("UIDestination".into(), uid(7));
+    link.insert("UILabel".into(), uid(6));
+    let mut objects = vec![Value::from("null"), array(vec![uid(7)]), array(vec![uid(3)]),
+        Value::Dictionary(link), Value::Dictionary(src), Value::from("IBFilesOwner"),
+        Value::from("view"), Value::from("root"), Value::from("embedded")];
+    let check = |items: &[Value], i| {
+        let mut p = Dictionary::new();
+        p.insert("$top".into(), Value::Dictionary(top.clone()));
+        p.insert("$objects".into(), Value::Array(items.to_vec()));
+        is_owner_view(&p, Uid::new(i))
+    };
+    assert!(check(&objects, 7));
+    assert!(!check(&objects, 8));
+    objects[1] = array(vec![uid(8)]);
+    assert!(!check(&objects, 7));
+    objects[1] = array(vec![uid(7)]);
+    objects[2] = array(vec![uid(3), uid(3)]);
+    assert!(!check(&objects, 7));
+    objects[2] = array(vec![uid(3)]);
+    objects[6] = Value::from("overlay");
+    assert!(!check(&objects, 7));
+    objects[6] = Value::from("view");
+    objects[5] = Value::from("IBFirstResponder");
+    assert!(!check(&objects, 7));
+}

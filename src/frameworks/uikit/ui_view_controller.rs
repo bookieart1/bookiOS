@@ -30,6 +30,7 @@ pub mod ui_table_view_controller;
 pub(crate) struct UIViewControllerHostObject {
     #[cfg(windows)]
     launch_checked: bool,
+    pub(super) archived_full_screen: bool,
     /// The root view.
     /// `UIView*`
     view: id,

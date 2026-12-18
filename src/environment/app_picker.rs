@@ -2734,6 +2734,17 @@ const QUICK_OPTIONS: &[QuickOption] = &[
         ]),
         desktop_only: false,
     },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Try full height at startup",
+        footer: "Experimental. Next game only. In Glow Hockey, check the small copyright line below Continue and the bottom goal. This may fix a strip along the bottom. Leave it off if the picture stretches or touches land in the wrong place.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--fit-legacy-gl-root"),
+            off: None,
+        },
+        desktop_only: false,
+    },
     QuickOption {
         label: "Fullscreen (override)",
         footer: "",
@@ -2759,6 +2770,21 @@ pub(super) fn quick_option_args(values: &[usize]) -> impl Iterator<Item = String
     quick_options()
         .zip(values)
         .filter_map(|(option, &value)| option.arg(value).map(ToOwned::to_owned))
+}
+
+#[test]
+fn phase26e_full_height_fresh_launch_is_off() {
+    let mut values: Vec<_> = quick_options().map(QuickOption::default_value).collect();
+    let i = quick_options().position(|q| q.arg(1) == Some("--fit-legacy-gl-root")).unwrap();
+    assert_eq!(values[i], 0);
+    let mut opts = Options::default();
+    assert!(!opts.fit_legacy_gl_root);
+    values[i] = 1;
+    let args: Vec<_> = quick_option_args(&values).collect();
+    assert_eq!(args, ["--fit-legacy-gl-root"]);
+    assert!(opts.parse_argument(&args[0]).unwrap() && opts.fit_legacy_gl_root);
+    values[i] = 0;
+    assert!(quick_option_args(&values).next().is_none());
 }
 
 struct QuickOptionsStuff {

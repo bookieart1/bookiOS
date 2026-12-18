@@ -32,6 +32,15 @@ struct UINibHostObject {
 }
 impl HostObject for UINibHostObject {}
 
+pub(super) fn full_screen_owner(env: &Environment, nib: id) -> bool {
+    use super::ui_view_controller::UIViewControllerHostObject;
+    env.objc.get_host_object(nib)
+        .and_then(|h| h.as_any().downcast_ref::<UINibHostObject>())
+        .and_then(|n| env.objc.get_host_object(n.file_owner))
+        .and_then(|h| h.as_any().downcast_ref::<UIViewControllerHostObject>())
+        .is_some_and(|host| host.archived_full_screen)
+}
+
 #[derive(Default)]
 struct UIRuntimeConnectionHostObject {
     destination: id,
@@ -181,6 +190,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     } else {
         msg![env; object initWithCoder:coder]
     };
+    if env.options.fit_legacy_gl_root && orig == "UICustomObject" && object != nil {
+        use super::ui_view_controller::UIViewControllerHostObject;
+        if env.objc.get_host_object(object).is_some_and(|h| h.as_any().is::<UIViewControllerHostObject>()) {
+            let key = get_static_str(env, "UIWantsFullScreenLayout");
+            if msg![env; coder containsValueForKey:key] {
+                let wants: bool = msg![env; coder decodeBoolForKey:key];
+                env.objc.borrow_mut::<UIViewControllerHostObject>(object).archived_full_screen = wants;
+            }
+        }
+    }
     release(env, this);
     // TODO: autorelease the object?
     object

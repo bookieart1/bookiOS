@@ -130,6 +130,7 @@ pub struct Options {
     /// Diagnostic only. Preserve landscape during conflicting launch queries.
     pub keep_launch_landscape: bool,
     pub rotate_indexed_window: bool,
+    pub fit_legacy_gl_root: bool,
     pub resize_flexible_views: bool,
     pub objc_cxx_members: bool,
     pub weak_class_refs: bool,
@@ -196,6 +197,7 @@ impl Default for Options {
             layout_swapped_drawable: false,
             keep_launch_landscape: false,
             rotate_indexed_window: false,
+            fit_legacy_gl_root: false,
             resize_flexible_views: false,
             objc_cxx_members: false,
             weak_class_refs: false,
@@ -293,6 +295,11 @@ impl Options {
         }
         if arg == "--weak-class-refs" {
             self.weak_class_refs = true;
+            return Ok(true);
+        }
+        if arg == "--fit-legacy-gl-root" {
+            self.fit_legacy_gl_root = true;
+            echo!("Display experiment enabled: full height at startup");
             return Ok(true);
         }
         if arg == "--resize-flexible-views" {

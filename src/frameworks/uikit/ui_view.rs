@@ -740,6 +740,33 @@ pub const CLASSES: ClassExports = objc_classes! {
         CGPoint::default()
     };
 
+    // Some titles cache the initial drawable height while decoding the view.
+    // Wait for explicit full-screen intent and proof of the owner's root outlet.
+    let (mut bounds, mut center) = (bounds, center);
+    if env.options.fit_legacy_gl_root && env.bundle.status_bar_hidden()
+        && bounds.origin == CGPoint::default() && center.y == bounds.size.height * 0.5
+        && center.x == bounds.size.width * 0.5
+        && crate::frameworks::foundation::ns_keyed_unarchiver::current_view_owner(env, coder)
+            .is_some_and(|nib| super::ui_nib::full_screen_owner(env, nib))
+    {
+        let key = get_static_str(env, "UIAutoresizingMask");
+        if msg![env; coder containsValueForKey:key] {
+            let mask: NSInteger = msg![env; coder decodeIntegerForKey:key];
+            let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
+            let target: Class = msg_class![env; CAEAGLLayer class];
+            let gl: bool = msg![env; layer isKindOfClass:target];
+            if gl && mask == 18 && bounds.size == (CGSize { width: 320.0, height: 460.0 }) {
+                let screen: id = msg_class![env; UIScreen mainScreen];
+                let full: CGRect = msg![env; screen bounds];
+                if full.size == (CGSize { width: 320.0, height: 480.0 }) {
+                    echo!("legacy-gl-fit full-screen outlet {this:?} 320x460 to 320x480");
+                    bounds.size = full.size;
+                    center.y = full.size.height * 0.5;
+                }
+            }
+        }
+    }
+
     let key_ns_string = get_static_str(env, "UIHidden");
     let hidden: bool = msg![env; coder decodeBoolForKey:key_ns_string];
 
