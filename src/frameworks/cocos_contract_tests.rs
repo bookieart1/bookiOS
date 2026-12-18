@@ -721,3 +721,44 @@ fn phase26e_timer_guest_callback_drops_create_and_loop_owners() {
         assert!(env.objc.get_host_object(timer).is_none());
     });
 }
+
+#[test]
+fn phase26e_view_member_order_and_disabled_path() {
+    with_guest_test(|env| {
+        let root: id = msg_class![env; UIView class];
+        let scroll: id = msg_class![env; UIScrollView class];
+        let witness = env.mem.alloc_and_write(0u32);
+        install_member_fixture(env, root, witness, 1, false);
+        install_member_fixture(env, scroll, witness, 2, false);
+        let off: id = msg![env; scroll new];
+        release(env, off);
+        assert_eq!(env.mem.read(witness), 0);
+        env.options.objc_cxx_members = true;
+        let obj: id = msg![env; scroll alloc];
+        assert_eq!(env.mem.read(witness), 0x12);
+        let obj: id = msg![env; obj init];
+        assert_eq!(env.mem.read(witness), 0x12);
+        release(env, obj);
+        assert_eq!(env.mem.read(witness), 0x1234);
+        env.mem.write(witness, 0);
+        let plain: id = msg![env; root new];
+        assert_eq!(env.mem.read(witness), 1);
+        release(env, plain);
+        assert_eq!(env.mem.read(witness), 0x14);
+    });
+}
+
+#[test]
+fn phase26e_failed_scroll_members_unwind_before_view_init() {
+    with_guest_test(|env| {
+        let root: id = msg_class![env; UIView class];
+        let scroll: id = msg_class![env; UIScrollView class];
+        let witness = env.mem.alloc_and_write(0u32);
+        install_member_fixture(env, root, witness, 1, false);
+        install_member_fixture(env, scroll, witness, 2, true);
+        env.options.objc_cxx_members = true;
+        let obj: id = msg![env; scroll alloc];
+        assert_eq!(obj, nil);
+        assert_eq!(env.mem.read(witness), 0x124);
+    });
+}
