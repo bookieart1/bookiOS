@@ -122,6 +122,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     })
 }
 
+- (f64)decodeDoubleForKey:(id)key {
+    get_value_to_decode_for_key(env, this, key).map_or(0.0, |v| match v.value() {
+        ValueVariant::Double(n) => *n,
+        ValueVariant::Float(n) => f64::from(*n),
+        _ => panic!("expected floating point NIB value"),
+    })
+}
+
 - (f32)decodeFloatForKey:(id)key { // NSString *
     // TODO: Check bounds, raise NSRangeException if it doesn't fit
     get_value_to_decode_for_key(env, this, key).map_or(
@@ -457,6 +465,30 @@ fn phase26c_text_overlay_decodes_omitted_geometry_and_is_not_a_touch_target() {
     assert_eq!({rect.size.width}, 0.0);
     assert_eq!({rect.size.height}, 0.0);
     assert_eq!(unarchive_obj(env, decoder, 0), overlay);
+    release(env, decoder);
+    release(env, pool);
+}
+
+#[test]
+fn phase26c_font_decodes_double_size_and_keeps_identity() {
+    use crate::objc::msg_class;
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let decoder: id = msg_class![env; _touchHLE_NIBArchiveDecoder alloc];
+    let host = borrow_host_obj(env, decoder);
+    host.archive = NIBArchive::new_unchecked(
+        vec![nibarchive::Object::new(0,0,2)],
+        vec!["UIFontPointSize".into(), "UIFontTraits".into()],
+        vec![Value::new(0, ValueVariant::Double(15.5)), Value::new(1, ValueVariant::Int8(2))],
+        vec![nibarchive::ClassName::new("UIFont".into(), vec![])],
+    );
+    host.already_unarchived = vec![None];
+    let font = unarchive_obj(env, decoder, 0);
+    assert_eq!(font, unarchive_obj(env, decoder, 0));
+    let size: f32 = msg![env; font pointSize];
+    let name: id = msg![env; font fontName];
+    assert_eq!(size, 15.5);
+    assert_eq!(to_rust_string(env, name), "Helvetica-Bold");
     release(env, decoder);
     release(env, pool);
 }

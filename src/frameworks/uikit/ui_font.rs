@@ -13,7 +13,7 @@ use crate::frameworks::foundation::ns_array;
 use crate::frameworks::foundation::ns_string::{from_rust_string, to_rust_string};
 use crate::frameworks::foundation::NSInteger;
 use crate::objc::{
-    autorelease, id, msg, msg_super, objc_classes, retain, ClassExports, HostObject,
+    autorelease, id, msg, msg_super, objc_classes, retain, ClassExports, HostObject, NSZonePtr,
 };
 use crate::Environment;
 use std::collections::HashMap;
@@ -106,6 +106,37 @@ pub const CLASSES: ClassExports = objc_classes! {
 (env, this, _cmd);
 
 @implementation UIFont: NSObject
+
++ (id)allocWithZone:(NSZonePtr)_zone {
+    let host = UIFontHostObject { size: 14.0, kind: FontKind::SansRegular, name: "Helvetica".into() };
+    env.objc.alloc_object(this, Box::new(host), &mut env.mem)
+}
+
+- (id)initWithCoder:(id)coder {
+    use crate::frameworks::foundation::ns_string::get_static_str;
+    let key = get_static_str(env, "UIFontName");
+    let name: id = msg![env; coder decodeObjectForKey:key];
+    let key = get_static_str(env, "UIFontPointSize");
+    let size: f64 = msg![env; coder decodeDoubleForKey:key];
+    let size = size as f32;
+    let size = if size.is_finite() && size > 0.0 { size } else { 14.0 };
+    let key = get_static_str(env, "UIFontTraits");
+    let traits: i32 = msg![env; coder decodeIntegerForKey:key];
+    let class: id = msg![env; this class];
+    let resolved: id = if name != crate::objc::nil {
+        msg![env; class fontWithName:name size:size]
+    } else if traits & 2 != 0 {
+        msg![env; class boldSystemFontOfSize:size]
+    } else if traits & 1 != 0 {
+        msg![env; class italicSystemFontOfSize:size]
+    } else {
+        msg![env; class systemFontOfSize:size]
+    };
+    let font = env.objc.borrow::<UIFontHostObject>(resolved);
+    let decoded = UIFontHostObject { size, kind: font.kind, name: font.name.clone() };
+    *env.objc.borrow_mut::<UIFontHostObject>(this) = decoded;
+    this
+}
 
 // Values are checked against iPhone 3GS, iOS 4.0.1
 + (CGFloat)labelFontSize {
