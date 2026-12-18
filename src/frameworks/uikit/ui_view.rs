@@ -1662,8 +1662,8 @@ mod tests {
         let portrait = rect(0., 0., 320., 480.);
         let landscape = rect(0., 0., 480., 320.);
         () = msg![env; root setFrame:portrait];
-        () = msg![env; child setFrame:rect(0., 44., 320., 436.)];
-        () = msg![env; button setFrame:rect(260., 10., 50., 32.)];
+        () = msg![env; child setFrame:(rect(0., 44., 320., 436.))];
+        () = msg![env; button setFrame:(rect(260., 10., 50., 32.))];
         () = msg![env; child addSubview:button];
         () = msg![env; root addSubview:child];
         () = msg![env; child setAutoresizingMask:18u32];
@@ -1678,7 +1678,7 @@ mod tests {
         assert_eq!(grown, rect(0., 44., 480., 276.));
         let moved: CGRect = msg![env; button frame];
         assert_eq!(moved, rect(420., 10., 50., 32.));
-        () = msg![env; root setBounds:rect(5., 6., 480., 320.)];
+        () = msg![env; root setBounds:(rect(5., 6., 480., 320.))];
         let same: CGRect = msg![env; child frame];
         assert_eq!(same, grown);
         () = msg![env; root setAutoresizesSubviews:false];
