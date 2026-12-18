@@ -71,6 +71,10 @@ pub trait GLESContext {
 #[allow(clippy::upper_case_acronyms)]
 #[allow(clippy::too_many_arguments)] // not our fault :(
 pub trait GLES {
+    fn palette_entry_points_available(&self) -> bool {
+        true
+    }
+
     /// Get some string describing the underlying driver. For OpenGL this is
     /// `GL_VENDOR`, `GL_RENDERER` and `GL_VERSION`.
     unsafe fn driver_description(&self) -> String;

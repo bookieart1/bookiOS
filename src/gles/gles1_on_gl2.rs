@@ -780,6 +780,13 @@ impl GLES1OnGL2<'_> {
 }
 
 impl GLES for GLES1OnGL2<'_> {
+    #[cfg(windows)]
+    fn palette_entry_points_available(&self) -> bool {
+        gl21::CurrentPaletteMatrixARB::is_loaded()
+            && gl21::MatrixIndexPointerARB::is_loaded()
+            && gl21::WeightPointerARB::is_loaded()
+    }
+
     unsafe fn driver_description(&self) -> String {
         let version = CStr::from_ptr(gl21::GetString(gl21::VERSION) as *const _);
         let vendor = CStr::from_ptr(gl21::GetString(gl21::VENDOR) as *const _);

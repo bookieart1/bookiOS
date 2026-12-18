@@ -319,6 +319,24 @@ fn phase4_npot_exact_capability_tokens() {
     assert!(!supports_limited_npot(b""));
 }
 
+// Keep the rest of the emulated profile intact, including extension order.
+fn without_palette(extensions: &[u8]) -> Vec<u8> {
+    extensions
+        .split(|&b| b == b' ')
+        .filter(|&word| word != b"GL_OES_matrix_palette")
+        .collect::<Vec<_>>()
+        .join(&b' ')
+}
+
+#[test]
+fn phase26c_visual_matrix_palette_removes_only_an_exact_token() {
+    let token = b"GL_OES_matrix_palette";
+    assert!(without_palette(token).is_empty());
+    assert_eq!(without_palette(b"A GL_OES_matrix_palette B "), b"A B ");
+    assert_eq!(without_palette(b"GL_OES_matrix_palette_extra GL_test"), b"GL_OES_matrix_palette_extra GL_test");
+    assert_eq!(without_palette(b"GL_OES_matrix_palette GL_OES_point_sprite"), b"GL_OES_point_sprite");
+}
+
 fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
     let res = if let Some(&str) = env.framework_state.opengles.strings_cache.get(&name) {
         str
@@ -340,6 +358,14 @@ fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
                     b"GL_APPLE_framebuffer_multisample GL_APPLE_texture_max_level GL_EXT_discard_framebuffer GL_EXT_texture_filter_anisotropic GL_EXT_texture_lod_bias GL_IMG_read_format GL_IMG_texture_compression_pvrtc GL_IMG_texture_format_BGRA8888 GL_OES_blend_subtract GL_OES_compressed_paletted_texture GL_OES_depth24 GL_OES_draw_texture GL_OES_framebuffer_object GL_OES_mapbuffer GL_OES_matrix_palette GL_OES_point_size_array GL_OES_point_sprite GL_OES_read_format GL_OES_rgb8_rgba8 GL_OES_texture_mirrored_repeat GL_OES_vertex_array_object "
                 }
                 _ => unreachable!(),
+            };
+            let filtered;
+            let s = if name == gles11::EXTENSIONS && !gles.palette_entry_points_available() {
+                log!("Matrix palette omitted because the driver lacks required entry points");
+                filtered = without_palette(s);
+                &filtered[..]
+            } else {
+                s
             };
             if limited {
                 let ptr = unsafe { gles.GetString(gles11::EXTENSIONS) };
