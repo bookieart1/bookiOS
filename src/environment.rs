@@ -49,7 +49,7 @@ pub type ThreadId = usize;
 
 pub type HostContext = Coroutine<Environment, Environment, Environment>;
 
-const MAX_STACK_TRACE_FRAMES: usize = 256;
+pub(crate) const MAX_STACK_TRACE_FRAMES: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
 enum StackTraceWalkStop {

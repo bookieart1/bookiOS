@@ -22,6 +22,7 @@ pub mod dlfcn;
 pub mod dns_sd;
 pub mod dispatch;
 pub mod errno;
+mod execinfo;
 pub mod fnmatch;
 pub mod glob;
 pub mod ifaddrs;
@@ -77,6 +78,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         dns_sd::FUNCTIONS,
         dispatch::FUNCTIONS,
         errno::FUNCTIONS,
+        execinfo::FUNCTIONS,
         fnmatch::FUNCTIONS,
         glob::FUNCTIONS,
         ifaddrs::FUNCTIONS,
