@@ -661,10 +661,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     // TODO: decode the various other UIView properties
 
     let key_ns_string = get_static_str(env, "UIBounds");
-    let bounds: CGRect = msg![env; coder decodeCGRectForKey:key_ns_string];
+    let bounds: CGRect = if msg![env; coder containsValueForKey:key_ns_string] {
+        msg![env; coder decodeCGRectForKey:key_ns_string]
+    } else {
+        CGRect::default()
+    };
 
     let key_ns_string = get_static_str(env, "UICenter");
-    let center: CGPoint = msg![env; coder decodeCGPointForKey:key_ns_string];
+    let center: CGPoint = if msg![env; coder containsValueForKey:key_ns_string] {
+        msg![env; coder decodeCGPointForKey:key_ns_string]
+    } else {
+        CGPoint::default()
+    };
 
     let key_ns_string = get_static_str(env, "UIHidden");
     let hidden: bool = msg![env; coder decodeBoolForKey:key_ns_string];

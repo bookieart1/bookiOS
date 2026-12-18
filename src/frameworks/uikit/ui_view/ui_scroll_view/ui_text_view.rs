@@ -81,6 +81,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
 
+// Older nib archives contain a separate view for the selection region.
+// UIView restores its bounds, visibility and interaction flags. There is
+// no interactive selection or caret drawing here yet.
+@implementation UITextSelectionView: UIView
+@end
+
 @implementation UITextView: UIScrollView
 
 + (id)allocWithZone:(NSZonePtr)_zone {
@@ -99,9 +105,23 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)initWithCoder:(id)coder {
     let this: id = msg_super![env; this initWithCoder:coder];
-    // These aren't redundant, the setters fetch the real defaults.
-    () = msg![env; this setFont:nil];
-    () = msg![env; this setTextColor:nil];
+    use crate::frameworks::foundation::ns_string::get_static_str;
+    let key = get_static_str(env, "UIFont");
+    let font: id = msg![env; coder decodeObjectForKey:key];
+    () = msg![env; this setFont:font];
+    let key = get_static_str(env, "UITextColor");
+    let color: id = msg![env; coder decodeObjectForKey:key];
+    () = msg![env; this setTextColor:color];
+    let key = get_static_str(env, "UITextAlignment");
+    if msg![env; coder containsValueForKey:key] {
+        let align: UITextAlignment = msg![env; coder decodeIntegerForKey:key];
+        () = msg![env; this setTextAlignment:align];
+    }
+    let key = get_static_str(env, "UIText");
+    let text: id = msg![env; coder decodeObjectForKey:key];
+    if text != nil {
+        () = msg![env; this setText:text];
+    }
     this
 }
 

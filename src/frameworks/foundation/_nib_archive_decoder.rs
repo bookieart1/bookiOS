@@ -432,3 +432,31 @@ pub fn decode_current_number(env: &mut Environment, unarchiver: id) -> id {
         _ => unimplemented!("decode_current_number: {key}"),
     }
 }
+
+#[test]
+fn phase26c_text_overlay_decodes_omitted_geometry_and_is_not_a_touch_target() {
+    use crate::objc::msg_class;
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    env.bundle.set_fake_identity_for_test();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let decoder: id = msg_class![env; _touchHLE_NIBArchiveDecoder alloc];
+    let host = borrow_host_obj(env, decoder);
+    host.archive = NIBArchive::new_unchecked(
+        vec![nibarchive::Object::new(0, 0, 3)],
+        vec!["UIOpaque".into(), "UIUserInteractionDisabled".into(), "UIAutoresizeSubviews".into()],
+        (0..3).map(|k| Value::new(k, ValueVariant::Bool(true))).collect(),
+        vec![nibarchive::ClassName::new("UITextSelectionView".into(), vec![])],
+    );
+    host.already_unarchived = vec![None];
+    let overlay = unarchive_obj(env, decoder, 0);
+    let enabled: bool = msg![env; overlay isUserInteractionEnabled];
+    let rect: CGRect = msg![env; overlay bounds];
+    assert!(!enabled);
+    assert_eq!({rect.size.width}, 0.0);
+    assert_eq!({rect.size.height}, 0.0);
+    assert_eq!(unarchive_obj(env, decoder, 0), overlay);
+    release(env, decoder);
+    release(env, pool);
+}
