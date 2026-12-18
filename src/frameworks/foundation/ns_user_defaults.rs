@@ -630,6 +630,68 @@ mod tests {
     use crate::options::UserDefaultsCompatibilityProfile;
 
     #[test]
+    fn phase26_defaults_proxy_enumerates_current_values_in_batches() {
+        use crate::frameworks::foundation::ns_enumerator::NSFastEnumerationState;
+        use crate::mem::MutPtr;
+
+        fn collect(env: &mut Environment, proxy: id) -> Vec<id> {
+            let state = env.mem.alloc_and_write(NSFastEnumerationState {
+                state: 0,
+                items_ptr: MutPtr::null(),
+                mutations_ptr: MutPtr::null(),
+                extra: [0; 5],
+            });
+            let buf: MutPtr<id> = env.mem.alloc(8).cast();
+            let mut values = Vec::new();
+            loop {
+                let n: NSUInteger = msg![env; proxy countByEnumeratingWithState:state
+                                                   objects:buf count:2u32];
+                assert!(n <= 2);
+                if n == 0 {
+                    break;
+                }
+                let batch = env.mem.read(state);
+                let items = batch.items_ptr;
+                let mutations = batch.mutations_ptr;
+                assert_eq!(mutations, proxy.cast());
+                for i in 0..n {
+                    values.push(env.mem.read(items + i));
+                }
+                assert!(values.len() <= 3, "enumeration did not terminate");
+            }
+            env.mem.free(buf.cast());
+            env.mem.free(state.cast());
+            values
+        }
+
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let defaults = install_isolated_standard_defaults_for_test(env);
+        let key = ns_string::get_static_str(env, "achievements");
+        let proxy: id = msg![env; defaults mutableArrayValueForKey:key];
+        assert!(collect(env, proxy).is_empty());
+        let absent: id = msg![env; defaults objectForKey:key];
+        assert_eq!(absent, nil);
+        let a: id = msg_class![env; NSNumber numberWithInt:1i32];
+        let b: id = msg_class![env; NSNumber numberWithInt:2i32];
+        for item in [a, b, a] {
+            () = msg![env; proxy addObject:item];
+        }
+        assert_eq!(collect(env, proxy), vec![a, b, a]);
+        let replacement: id = msg_class![env; NSArray arrayWithObject:b];
+        () = msg![env; defaults setObject:replacement forKey:key];
+        assert_eq!(collect(env, proxy), vec![b]);
+        () = msg![env; proxy removeAllObjects];
+        assert!(collect(env, proxy).is_empty());
+        let original_count: NSUInteger = msg![env; replacement count];
+        assert_eq!(original_count, 1);
+        release(env, pool);
+        assert_eq!(env.objc.get_refcount(defaults).get(), 1);
+    }
+
+    #[test]
     fn phase23_defaults_proxy_tracks_replacement_and_writeback() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let stack = env.mem.alloc(0x10000);
