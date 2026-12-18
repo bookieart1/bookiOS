@@ -131,6 +131,8 @@ pub struct Options {
     pub keep_launch_landscape: bool,
     /// Diagnostic only. Hold the first landscape splash direction until game output.
     pub stable_launch_art: bool,
+    /// Experimental default Back control on pushed navigation screens.
+    pub navigation_back_control: bool,
     /// Diagnostic only. Treat a missing argument to plain compare: as unequal.
     pub compare_missing_string: bool,
     /// Windows experiment for launch geometry sampled before the first frame.
@@ -183,6 +185,7 @@ impl Default for Options {
             layout_swapped_drawable: false,
             keep_launch_landscape: false,
             stable_launch_art: false,
+            navigation_back_control: false,
             compare_missing_string: false,
             #[cfg(windows)]
             layout_visible_window: false,
@@ -252,6 +255,10 @@ impl Options {
         #[cfg(windows)]
         if arg == "--compare-null-setters" {
             self.compare_null_setters = true;
+            return Ok(true);
+        }
+        if arg == "--navigation-back-control" {
+            self.navigation_back_control = true;
             return Ok(true);
         }
         if arg == "--stable-launch-art" {

@@ -183,6 +183,8 @@ struct UINavigationControllerHostObject {
     navigation_stack: Vec<id>,
     /// Stable UINavigationBar owned by the controller.
     navigation_bar: id,
+    /// Retained by this controller in addition to its parent bar.
+    back_control: id,
     /// Whether the controller's navigation bar is hidden. The navigation bar
     /// itself is not rendered yet, but callers can still observe and update the
     /// public property consistently.
@@ -251,6 +253,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         super::set_navigation_controller(env, controller, nil);
         release(env, controller);
     }
+    let button = env.objc.borrow::<UINavigationControllerHostObject>(this).back_control;
+    if button != nil {
+        () = msg![env; button removeFromSuperview];
+        release(env, button);
+    }
     release(env, navigation_bar);
     msg_super![env; this dealloc]
 }
@@ -298,6 +305,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     // TODO: animations
     () = msg![env; view_controller viewWillAppear:false];
     () = msg![env; self_view addSubview:vc_view];
+    refresh_back_control(env, this);
     () = msg![env; view_controller viewDidAppear:false];
     let sel: SEL = env
         .objc
@@ -426,6 +434,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())setNavigationBarHidden:(bool)hidden {
     env.objc.borrow_mut::<UINavigationControllerHostObject>(this).navigation_bar_hidden = hidden;
+    refresh_back_control(env, this);
+}
+- (())_touchHLE_navigationBack:(id)sender {
+    let host = env.objc.borrow::<UINavigationControllerHostObject>(this);
+    if sender != nil && sender == host.back_control && !host.navigation_bar_hidden {
+        let _: id = msg![env; this popViewControllerAnimated:true];
+    }
 }
 - (())setNavigationBarHidden:(bool)hidden
                      animated:(bool)_animated {
@@ -466,6 +481,7 @@ fn pop_controllers(env: &mut crate::Environment, nav: id, animated: bool, root: 
         }
         let _: id = msg![env; bar popNavigationItemAnimated:false];
     }
+    refresh_back_control(env, nav);
     if visible {
         () = msg![env; outgoing viewDidDisappear:animated];
         () = msg![env; destination viewDidAppear:animated];
@@ -476,4 +492,135 @@ fn pop_controllers(env: &mut crate::Environment, nav: id, animated: bool, root: 
         autorelease(env, controller);
     }
     popped
+}
+
+// Optional until more archived navigation controllers are exercised. Mount
+// the real bar only when UIKit supplies the default Back item. No replacement
+// for a custom left item, no interception of a title screen or hidden bar.
+fn refresh_back_control(env: &mut crate::Environment, nav: id) {
+    use crate::frameworks::core_graphics::{CGPoint, CGSize};
+    use crate::frameworks::uikit::ui_view::ui_control::UIControlEventTouchUpInside;
+    if !env.options.navigation_back_control {
+        return;
+    }
+    let host = env.objc.borrow::<UINavigationControllerHostObject>(nav);
+    let bar = host.navigation_bar;
+    let container = host.superclass.view;
+    let mut button = host.back_control;
+    let visible = !host.navigation_bar_hidden && host.navigation_stack.len() > 1;
+    if bar == nil || container == nil {
+        return;
+    }
+    let parent: id = msg![env; bar superview];
+    if parent != nil && parent != container {
+        return;
+    }
+    let item: id = msg![env; bar topItem];
+    let previous: id = msg![env; bar backItem];
+    let left: id = msg![env; item leftBarButtonItem];
+    let hidden: bool = msg![env; item hidesBackButton];
+    if !visible || hidden || left != nil || previous == nil || item == nil {
+        if button != nil && parent == container {
+            () = msg![env; bar removeFromSuperview];
+        }
+        return;
+    }
+    let bounds: CGRect = msg![env; container bounds];
+    if bounds.size.width < 100.0 || bounds.size.height < 88.0 {
+        return;
+    }
+    let frame = CGRect {
+        origin: bounds.origin,
+        size: CGSize { width: bounds.size.width, height: 44.0 },
+    };
+    () = msg![env; bar setFrame:frame];
+    () = msg![env; bar setHidden:false];
+    if button == nil {
+        let tint: id = msg![env; bar tintColor];
+        let color = if tint == nil { msg_class![env; UIColor darkGrayColor] } else { tint };
+        () = msg![env; bar setBackgroundColor:color];
+        let button_frame = CGRect {
+            origin: CGPoint { x: 4.0, y: 3.0 },
+            size: CGSize { width: 90.0, height: 38.0 },
+        };
+        button = msg_class![env; UIButton alloc];
+        button = msg![env; button initWithFrame:button_frame];
+        let blue: id = msg_class![env; UIColor blueColor];
+        () = msg![env; button setBackgroundColor:blue];
+        let action = env.objc.register_host_selector("_touchHLE_navigationBack:".into(), &mut env.mem);
+        () = msg![env; button addTarget:nav action:action forControlEvents:UIControlEventTouchUpInside];
+        env.objc.borrow_mut::<UINavigationControllerHostObject>(nav).back_control = button;
+        () = msg![env; bar addSubview:button];
+    }
+    let custom: id = msg![env; previous backBarButtonItem];
+    let mut title: id = if custom != nil { msg![env; custom title] } else { msg![env; previous title] };
+    let length: u32 = msg![env; title length];
+    if length == 0 || length > 9 {
+        title = get_static_str(env, "Back");
+    }
+    () = msg![env; button setTitle:title forState:0u32];
+    if parent == container {
+        () = msg![env; container bringSubviewToFront:bar];
+    } else {
+        () = msg![env; container addSubview:bar];
+    }
+}
+
+#[test]
+fn phase26b_navigation_back_control_obeys_stack_and_hidden_items() {
+    use crate::frameworks::core_graphics::{CGPoint, CGSize};
+    use crate::frameworks::uikit::ui_view::ui_control::UIControlEventTouchUpInside;
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let nav: id = msg_class![env; UINavigationController alloc];
+    let root: id = msg_class![env; UIViewController new];
+    let child: id = msg_class![env; UIViewController new];
+    let frame = CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize { width: 480.0, height: 320.0 },
+    };
+    for vc in [nav, root, child] {
+        let view: id = msg_class![env; UIView alloc];
+        let view: id = msg![env; view initWithFrame:frame];
+        () = msg![env; vc setView:view];
+        release(env, view);
+    }
+    let container: id = msg![env; nav view];
+    () = msg![env; nav pushViewController:root animated:false];
+    () = msg![env; nav pushViewController:child animated:false];
+    let bar: id = msg![env; nav navigationBar];
+    let parent: id = msg![env; bar superview];
+    assert_eq!(parent, nil);
+    env.options.navigation_back_control = true;
+    let item: id = msg![env; child navigationItem];
+    () = msg![env; item setHidesBackButton:true];
+    refresh_back_control(env, nav);
+    let parent: id = msg![env; bar superview];
+    assert_eq!(parent, nil);
+    () = msg![env; item setHidesBackButton:false];
+    let custom: id = msg_class![env; UIBarButtonItem new];
+    () = msg![env; item setLeftBarButtonItem:custom];
+    refresh_back_control(env, nav);
+    let parent: id = msg![env; bar superview];
+    assert_eq!(parent, nil);
+    () = msg![env; item setLeftBarButtonItem:nil];
+    release(env, custom);
+    for hidden in [false, true, false] {
+        () = msg![env; nav setNavigationBarHidden:hidden];
+        let parent: id = msg![env; bar superview];
+        assert_eq!(parent, if hidden { nil } else { container });
+    }
+    let button = env.objc.borrow::<UINavigationControllerHostObject>(nav).back_control;
+    assert_ne!(button, nil);
+    () = msg![env; button sendActionsForControlEvents:UIControlEventTouchUpInside];
+    let parent: id = msg![env; bar superview];
+    let top: id = msg![env; nav topViewController];
+    assert_eq!((parent, top), (nil, root));
+    release(env, child);
+    release(env, root);
+    release(env, nav);
+    release(env, pool);
+    env.mem.free(stack);
 }
