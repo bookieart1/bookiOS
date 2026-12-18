@@ -349,6 +349,34 @@ fn phase2_struct_pointer_signature_boundaries() {
 
 #[cfg(target_os = "windows")]
 #[test]
+fn phase26b_float_rectangles_match_integer_state_and_preserve_guards() {
+    use crate::gles::gles11_raw::*;
+    let mut env = guest();
+    env.window = Some(Box::new(crate::window::Window::new(
+        "Rectangle query test",
+        None,
+        None,
+        &env.options,
+    )));
+    let mut g = env.window.as_mut().unwrap().make_internal_gl_ctx_current();
+    unsafe {
+        g.Scissor(-13, 17, 83, 41);
+        g.Viewport(11, -7, 91, 36);
+        for (name, expected) in [(SCISSOR_BOX, [-13, 17, 83, 41]), (VIEWPORT, [11, -7, 91, 36])] {
+            let mut out = [1234.0; 6];
+            g.GetFloatv(name, out.as_mut_ptr().add(1));
+            assert_eq!(g.GetError(), NO_ERROR);
+            assert_eq!((out[0], out[5]), (1234.0, 1234.0));
+            let mut ints = [0; 4];
+            g.GetIntegerv(name, ints.as_mut_ptr());
+            assert_eq!(ints, expected);
+            assert_eq!(out[1..5], expected.map(|i| i as f32));
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
 fn phase3_point_vbo_renders_distinct_sizes_and_restores_state() {
     use crate::gles::gles11_raw::*;
     let mut env = guest();

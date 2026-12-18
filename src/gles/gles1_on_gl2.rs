@@ -919,8 +919,14 @@ impl GLES for GLES1OnGL2<'_> {
         if self.reject_es2_only_get_param("glGetFloatv", pname) {
             return;
         }
-        let (type_, _count) = GET_PARAMS.get_type_info(pname);
+        let (type_, count) = GET_PARAMS.get_type_info(pname);
         match type_ {
+            // Desktop GL converts each signed origin and extent to float.
+            // Other integer queries can require different conversions.
+            ParamType::Int if matches!(pname, gl21::SCISSOR_BOX | gl21::VIEWPORT) => {
+                debug_assert_eq!(count, 4);
+                gl21::GetFloatv(pname, params);
+            }
             ParamType::Float | ParamType::FloatSpecial => {
                 gl21::GetFloatv(pname, params);
             }
