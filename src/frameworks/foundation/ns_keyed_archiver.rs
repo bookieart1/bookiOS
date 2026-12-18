@@ -271,6 +271,9 @@ pub fn encode_object(env: &mut Environment, archiver: id, object: id) -> Uid {
             .push(Dictionary::new().into());
         let len = host_object.plist["$objects"].as_array().unwrap().len();
         let new_uid = Uid::new(len as u64 - 1);
+        // Publish identity before encodeWithCoder: can walk back to this
+        // object. Back edges are UID references, never new definitions.
+        host_object.already_archived.insert(object, new_uid);
         if object == class {
             // If the class selector returns itself, we're encoding a Class
             let mut classname = None;
@@ -324,8 +327,6 @@ pub fn encode_object(env: &mut Environment, archiver: id, object: id) -> Uid {
                 .borrow_mut::<NSKeyedArchiverHostObject>(archiver)
                 .current_key = previous_key;
         }
-        let host_object = env.objc.borrow_mut::<NSKeyedArchiverHostObject>(archiver);
-        host_object.already_archived.insert(object, new_uid);
         new_uid
     }
 }
@@ -341,6 +342,26 @@ fn encode_object_for_key(env: &mut Environment, archiver: id, object: id, normal
 mod tests {
     use super::*;
     use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
+
+    #[test]
+    fn phase24_keyed_archive_back_reference_preserves_identity() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let source: id = msg_class![env; NSMutableArray new];
+        () = msg![env; source addObject:source];
+        let data: id = msg_class![env; NSKeyedArchiver archivedDataWithRootObject:source];
+        let copy: id = msg_class![env; NSKeyedUnarchiver unarchiveObjectWithData:data];
+        assert_ne!(source, copy);
+        let child: id = msg![env; copy objectAtIndex:0u32];
+        assert_eq!(child, copy);
+        () = msg![env; source removeAllObjects];
+        () = msg![env; copy removeAllObjects];
+        release(env, source);
+        release(env, pool);
+        env.mem.free(stack);
+    }
 
     #[test]
     fn cgpoint_category_round_trips_through_keyed_archive() {
