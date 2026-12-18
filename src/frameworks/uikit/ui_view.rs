@@ -131,6 +131,8 @@ pub struct UIViewHostObject {
     pub(super) gesture_recognizers: Vec<id>,
     /// Whether `layoutSubviews` should be called before the next frame.
     needs_layout: bool,
+    autoresizes_subviews: bool,
+    autoresizing_mask: u32,
 }
 impl HostObject for UIViewHostObject {}
 impl Default for UIViewHostObject {
@@ -152,6 +154,8 @@ impl Default for UIViewHostObject {
             multiple_touch_enabled: false,
             gesture_recognizers: Vec::new(),
             needs_layout: true,
+            autoresizes_subviews: true,
+            autoresizing_mask: 0,
         }
     }
 }
@@ -400,6 +404,57 @@ fn animation_selector(
     responds.then_some(selector)
 }
 
+// Distribute the change across flexible margins and dimensions in proportion
+// to their original lengths. A sole flexible segment gets the entire change.
+fn resize_axis(start: CGFloat, length: CGFloat, old: CGFloat, new: CGFloat, mask: u32) -> (CGFloat, CGFloat) {
+    let bits = mask & 7;
+    if bits == 0 || old == new || old <= 0.0 || new < 0.0 {
+        return (start, length);
+    }
+    let weights = [start.max(0.0), length.max(0.0), (old - start - length).max(0.0)];
+    let total: CGFloat = (0..3).filter(|i| bits & (1u32 << i) != 0).map(|i| weights[i]).sum();
+    let share = |i: usize| {
+        if bits & (1u32 << i) == 0 {
+            0.0
+        } else if total == 0.0 {
+            (new - old) / bits.count_ones() as CGFloat
+        } else {
+            (new - old) * weights[i] / total
+        }
+    };
+    (start + share(0), (length + share(1)).max(0.0))
+}
+
+fn resize_children(env: &mut Environment, this: id, old: CGSize, new: CGSize) {
+    let parent = env.objc.borrow::<UIViewHostObject>(this);
+    if old == new || !parent.autoresizes_subviews || parent.subviews.is_empty() {
+        return;
+    }
+    let children = parent.subviews.clone();
+    // A guest frame setter may detach a later sibling during this pass.
+    for &child in &children { retain(env, child); }
+    for child in children {
+        let view = env.objc.borrow::<UIViewHostObject>(child);
+        let mask = view.autoresizing_mask;
+        if view.superview == this && mask != 0 && view.layer != nil {
+            let layer = view.layer;
+            let transform: CGAffineTransform = msg![env; layer affineTransform];
+            if transform.is_identity() {
+                let frame: CGRect = msg![env; layer frame];
+                let (x, width) = resize_axis(frame.origin.x, frame.size.width, old.width, new.width, mask);
+                let (y, height) = resize_axis(frame.origin.y, frame.size.height, old.height, new.height, mask >> 3);
+                let next = CGRect { origin: CGPoint { x, y }, size: CGSize { width, height } };
+                if next != frame {
+                    if env.options.display_trace {
+                        log!("flex-child {:?} mask={} {:?} -> {:?}", child, mask, frame, next);
+                    }
+                    () = msg![env; child setFrame:next];
+                }
+            }
+        }
+        release(env, child);
+    }
+}
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -1088,6 +1143,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         multiple_touch_enabled: _,
         gesture_recognizers,
         needs_layout: _,
+        autoresizes_subviews: _,
+        autoresizing_mask: _,
     } = std::mem::take(env.objc.borrow_mut(this));
 
     release(env, background_pattern);
@@ -1224,6 +1281,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     let old: CGRect = msg![env; layer bounds];
     () = msg![env; layer setBounds:bounds];
     if old.size != bounds.size {
+        if env.options.resize_flexible_views {
+            resize_children(env, this, old.size, bounds.size);
+        }
         () = msg![env; this setNeedsLayout];
         if env.objc.borrow::<UIViewHostObject>(this).background_pattern != nil {
             () = msg![env; layer setNeedsDisplay];
@@ -1246,7 +1306,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setFrame:(CGRect)frame {
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
     let old: CGRect = msg![env; layer frame];
+    let old_bounds: Option<CGRect> = if env.options.resize_flexible_views {
+        Some(msg![env; layer bounds])
+    } else { None };
     () = msg![env; layer setFrame:frame];
+    if let Some(before) = old_bounds {
+        let after: CGRect = msg![env; layer bounds];
+        resize_children(env, this, before.size, after.size);
+    }
     if old.size != frame.size {
         () = msg![env; this setNeedsLayout];
         if env.objc.borrow::<UIViewHostObject>(this).background_pattern != nil {
@@ -1429,10 +1496,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())setAutoresizingMask:(NSUInteger)mask {
-    todo_objc_setter!(this, mask);
+    env.objc.borrow_mut::<UIViewHostObject>(this).autoresizing_mask = mask & 63;
 }
 - (())setAutoresizesSubviews:(bool)enabled {
-    todo_objc_setter!(this, enabled);
+    env.objc.borrow_mut::<UIViewHostObject>(this).autoresizes_subviews = enabled;
 }
 
 - (CGSize)sizeThatFits:(CGSize)size {
@@ -1780,4 +1847,13 @@ mod tests {
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);
     }
+}
+
+#[test]
+fn phase26e_resize_flexible_axes_and_anchors() {
+    assert_eq!(resize_axis(10., 80., 100., 140., 5), (30., 80.));
+    assert_eq!(resize_axis(20., 40., 100., 150., 7), (30., 60.));
+    assert_eq!(resize_axis(0., 5., 10., 0., 2), (0., 0.));
+    assert_eq!(resize_axis(0., 100., 100., 140., 5), (20., 100.));
+    assert_eq!(resize_axis(3., 10., 100., 300., 4), (3., 10.));
 }
