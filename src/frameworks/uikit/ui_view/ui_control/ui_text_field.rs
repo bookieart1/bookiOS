@@ -49,6 +49,7 @@ struct UITextFieldHostObject {
     /// Copied, like UIKit's `placeholder` property.
     placeholder: id,
     secure_text_entry: bool,
+    automatic_return: bool,
 }
 impl_HostObject_with_superclass!(UITextFieldHostObject);
 impl Default for UITextFieldHostObject {
@@ -60,6 +61,7 @@ impl Default for UITextFieldHostObject {
             text_label: nil,
             placeholder: nil,
             secure_text_entry: false,
+            automatic_return: false,
         }
     }
 }
@@ -245,8 +247,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setBorderStyle:(NSInteger)style {
     todo_objc_setter!(this, style);
 }
+- (bool)enablesReturnKeyAutomatically {
+    env.objc.borrow::<UITextFieldHostObject>(this).automatic_return
+}
 - (())setEnablesReturnKeyAutomatically:(bool)enables {
-    todo_objc_setter!(this, enables);
+    env.objc.borrow_mut::<UITextFieldHostObject>(this).automatic_return = enables;
 }
 
 - (())touchesBegan:(id)_touches // NSSet* of UITouch*
@@ -481,6 +486,14 @@ pub fn handle_return(env: &mut Environment, text_field: id) {
     // A delegate may dismiss the form and drop the last UI owner.
     // Keep the original sender alive through the whole Return dispatch.
     let text_field = crate::objc::retain(env, text_field);
+    if env.objc.borrow::<UITextFieldHostObject>(text_field).automatic_return {
+        let text: id = msg![env; text_field text];
+        let length: u32 = msg![env; text length];
+        if length == 0 {
+            release(env, text_field);
+            return;
+        }
+    }
     let delegate: id = env
         .objc
         .borrow::<UITextFieldHostObject>(text_field)
@@ -508,6 +521,37 @@ pub(crate) const RETURN_TEST: ClassExports = objc_classes! {
     }
     @end
 };
+
+#[test]
+fn phase26b_return_trait_and_empty_field_dispatch() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let delegate: id = msg_class![env; PhaseSevenFieldDelegate new];
+    let field: id = msg_class![env; UITextField new];
+    let view: id = msg_class![env; UITextView new];
+    for input in [field, view] {
+        let initial: bool = msg![env; input enablesReturnKeyAutomatically];
+        assert!(!initial);
+        for flag in [true, false, true] {
+            () = msg![env; input setEnablesReturnKeyAutomatically:flag];
+            let actual: bool = msg![env; input enablesReturnKeyAutomatically];
+            assert_eq!(actual, flag);
+        }
+    }
+    () = msg![env; field setDelegate:delegate];
+    handle_return(env, field);
+    assert!(env.objc.get_host_object(field).is_some());
+    let text = ns_string::get_static_str(env, " ");
+    () = msg![env; field setText:text];
+    handle_return(env, field);
+    release(env, view);
+    release(env, delegate);
+    release(env, pool);
+    assert!(env.objc.get_host_object(field).is_none());
+    env.mem.free(stack);
+}
 
 #[test]
 fn phase7_return_delegate_can_drop_the_field_owner() {

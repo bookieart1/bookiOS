@@ -37,6 +37,7 @@ pub struct UITextViewHostObject {
     text_alignment: UITextAlignment,
     keyboard_type: NSInteger,
     keyboard_appearance: NSInteger,
+    automatic_return: bool,
 }
 impl_HostObject_with_superclass!(UITextViewHostObject);
 impl Default for UITextViewHostObject {
@@ -50,6 +51,7 @@ impl Default for UITextViewHostObject {
             text_alignment: UITextAlignmentLeft,
             keyboard_type: 0,
             keyboard_appearance: 0,
+            automatic_return: false,
         }
     }
 }
@@ -113,6 +115,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         text_alignment: _,
         keyboard_type: _,
         keyboard_appearance: _,
+        automatic_return: _,
     } = std::mem::take(env.objc.borrow_mut(this));
 
     release(env, font);
@@ -250,6 +253,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     todo_objc_setter!(this, type_);
 }
 
+- (bool)enablesReturnKeyAutomatically {
+    env.objc.borrow::<UITextViewHostObject>(this).automatic_return
+}
+- (())setEnablesReturnKeyAutomatically:(bool)enables {
+    env.objc.borrow_mut::<UITextViewHostObject>(this).automatic_return = enables;
+}
+
 - (NSInteger)keyboardType {
     env.objc.borrow::<UITextViewHostObject>(this).keyboard_type
 }
@@ -283,6 +293,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         text_alignment,
         keyboard_type: _,
         keyboard_appearance: _,
+        automatic_return: _,
     } = env.objc.borrow_mut(this);
 
     let (r, g, b, a) = ui_color::get_rgba(&env.objc, text_color);
