@@ -9,7 +9,7 @@ use crate::abi::{CallFromHost, GuestFunction};
 use crate::dyld::{ConstantExports, HostConstant};
 use crate::frameworks::foundation::{ns_string, NSInteger};
 use crate::mem::{MutPtr, MutVoidPtr, SafeRead};
-use crate::objc::{id, msg_class, nil, objc_classes, ClassExports};
+use crate::objc::{id, msg, msg_class, nil, objc_classes, release, ClassExports, HostObject, NSZonePtr};
 use crate::Environment;
 
 const GK_ERROR_DOMAIN: &str = "GKErrorDomain";
@@ -32,11 +32,80 @@ pub(super) fn not_authenticated_error(env: &mut Environment) -> id {
                           userInfo:nil]
 }
 
+#[derive(Default)]
+struct Achievement {
+    identifier: id,
+    percent: f64,
+    banner: bool,
+}
+impl HostObject for Achievement {}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
 
 @implementation GKAchievement: NSObject
+
++ (id)allocWithZone:(NSZonePtr)_zone {
+    env.objc.alloc_object(this, Box::<Achievement>::default(), &mut env.mem)
+}
+
+- (id)initWithIdentifier:(id)identifier {
+    if identifier == nil {
+        release(env, this);
+        return nil;
+    }
+    () = msg![env; this setIdentifier:identifier];
+    this
+}
+
+- (id)identifier {
+    env.objc.borrow::<Achievement>(this).identifier
+}
+
+- (())setIdentifier:(id)value {
+    let copy: id = msg![env; value copy];
+    let previous = std::mem::replace(&mut env.objc.borrow_mut::<Achievement>(this).identifier, copy);
+    release(env, previous);
+}
+
+- (f64)percentComplete {
+    env.objc.borrow::<Achievement>(this).percent
+}
+
+- (())setPercentComplete:(f64)percent {
+    env.objc.borrow_mut::<Achievement>(this).percent = percent;
+}
+
+- (bool)isCompleted {
+    env.objc.borrow::<Achievement>(this).percent >= 100.0
+}
+
+- (bool)showsCompletionBanner {
+    env.objc.borrow::<Achievement>(this).banner
+}
+
+- (())setShowsCompletionBanner:(bool)value {
+    env.objc.borrow_mut::<Achievement>(this).banner = value;
+}
+
+// Mirror the offline load path. This is a one-error callback, not the
+// two-object load callback. Never change player or server status.
+- (())reportAchievementWithCompletionHandler:(MutPtr<BlockLiteral>)completion {
+    if !completion.is_null() {
+        let error = not_authenticated_error(env);
+        let invoke = env.mem.read(completion).invoke;
+        assert_ne!(invoke.addr_without_thumb_bit(), 0);
+        () = invoke.call_from_host(env, (completion.cast_void(), error));
+    }
+}
+
+- (())dealloc {
+    let identifier = env.objc.borrow::<Achievement>(this).identifier;
+    release(env, identifier);
+    env.objc.dealloc_object(this, &mut env.mem);
+}
+
 
 + (())loadAchievementsWithCompletionHandler:(MutPtr<BlockLiteral>)completion_handler {
     if completion_handler.is_null() {
@@ -63,7 +132,34 @@ pub const CONSTANTS: ConstantExports = &[(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::objc::{msg, release};
+
+    #[test]
+    fn phase26c_achievement_copies_identifier_and_tracks_local_progress() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let name = ns_string::mutable_from_rust_string(env, "first".into());
+        let a: id = msg_class![env; GKAchievement alloc];
+        let a: id = msg![env; a initWithIdentifier:name];
+        let copy: id = msg![env; a identifier];
+        assert_ne!(copy, name);
+        assert_eq!(ns_string::to_rust_string(env, copy), "first");
+        let start: f64 = msg![env; a percentComplete];
+        assert_eq!(start, 0.0);
+        for value in [30.0f64, 100.0, 0.0] {
+            () = msg![env; a setPercentComplete:value];
+            let actual: f64 = msg![env; a percentComplete];
+            let done: bool = msg![env; a isCompleted];
+            assert_eq!((actual, done), (value, value == 100.0));
+        }
+        () = msg![env; a setIdentifier:copy];
+        () = msg![env; a setShowsCompletionBanner:true];
+        let banner: bool = msg![env; a showsCompletionBanner];
+        assert!(banner);
+        release(env, name);
+        release(env, a);
+        release(env, pool);
+    }
+
 
     #[test]
     fn development_255_gamekit_offline_achievement_error_contract() {
