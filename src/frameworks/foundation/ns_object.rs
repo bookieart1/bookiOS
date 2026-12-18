@@ -185,7 +185,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 + (id)allocWithZone:(NSZonePtr)_zone { // struct _NSZone*
     log_dbg!("[{:?} allocWithZone:]", this);
-    env.objc.alloc_object(this, Box::new(TrivialHostObject), &mut env.mem)
+    let obj = env.objc.alloc_object(this, Box::new(TrivialHostObject), &mut env.mem);
+    if env.options.objc_cxx_members {
+        crate::objc::construct_object_members(env, obj, this)
+    } else {
+        obj
+    }
 }
 
 + (id)new {
@@ -346,6 +351,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())dealloc {
     log_dbg!("[{:?} dealloc]", this);
     env.diagnostic_object_lifetime("dealloc", this, 0, 0);
+    if env.options.objc_cxx_members {
+        crate::objc::destroy_object_members(env, this);
+    }
     ns_key_value_observing::forget_object(env, this);
     env.objc.dealloc_object(this, &mut env.mem)
 }

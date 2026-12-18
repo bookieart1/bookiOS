@@ -587,3 +587,56 @@ fn phase25_kvc_sets_signed_char_without_boolean_coercion() {
         release(env, object);
     });
 }
+
+fn install_member_fixture(env: &mut Environment, class: id, slot: crate::mem::MutPtr<u32>, digit: u32, fail: bool) {
+    for (name, n) in [(".cxx_construct", digit), (".cxx_destruct", 5 - digit)] {
+        let sel = env.objc.register_host_selector(name.to_owned(), &mut env.mem);
+        // ARM: append a nibble to an independent witness. Return self, or nil
+        // for a failing constructor. The witness survives deallocation.
+        let result = if fail && name == ".cxx_construct" { 0xe3a0_0000 } else { 0xe1a0_0000 };
+        let body = env.mem.alloc(32).cast::<u32>();
+        let words = [0xe59f_2014, 0xe592_3000, 0xe1a0_3203, 0xe383_3000 | n,
+                     0xe582_3000, result, 0xe12f_ff1e, slot.to_bits()];
+        for (i, word) in words.into_iter().enumerate() {
+            env.mem.write(body + i as u32, word);
+        }
+        let imp = GuestFunction::from_addr_with_thumb_bit(body.to_bits());
+        let types = env.mem.alloc_and_write_cstr(if name == ".cxx_construct" { b"@8@0:4" } else { b"v8@0:4" }).cast_const();
+        let added: bool = api(env, "_class_addMethod").call_from_host(env, (class, sel, imp, types));
+        assert!(added);
+    }
+}
+
+#[test]
+fn phase26c_guest_cpp_members_are_local_ordered_and_optional() {
+    with_guest_test(|env| {
+        let root: id = msg_class![env; NSObject class];
+        let child: id = msg_class![env; UIResponder class];
+        let witness = env.mem.alloc_and_write(0u32);
+        install_member_fixture(env, root, witness, 1, false);
+        install_member_fixture(env, child, witness, 2, false);
+        let off: id = msg![env; child alloc];
+        release(env, off);
+        assert_eq!(env.mem.read(witness), 0);
+        assert_eq!(env.options.parse_argument("--objc-cxx-members"), Ok(true));
+        let obj: id = msg![env; child alloc];
+        assert_eq!(env.mem.read(witness), 0x12);
+        release(env, obj);
+        assert_eq!(env.mem.read(witness), 0x1234);
+    });
+}
+
+#[test]
+fn phase26c_guest_cpp_constructor_failure_destroys_only_completed_bases() {
+    with_guest_test(|env| {
+        let root: id = msg_class![env; NSObject class];
+        let child: id = msg_class![env; UIResponder class];
+        let witness = env.mem.alloc_and_write(0u32);
+        install_member_fixture(env, root, witness, 1, false);
+        install_member_fixture(env, child, witness, 2, true);
+        env.options.objc_cxx_members = true;
+        let obj: id = msg![env; child alloc];
+        assert_eq!(obj, nil);
+        assert_eq!(env.mem.read(witness), 0x124);
+    });
+}

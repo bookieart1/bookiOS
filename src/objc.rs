@@ -128,8 +128,72 @@ pub const METHOD_ENCODING_BYREF: char = 'R';
 #[allow(unused)]
 pub const METHOD_ENCODING_ONEWAY: char = 'V';
 
+fn destroy_members(env: &mut Environment, obj: id, dtors: Vec<(crate::abi::GuestFunction, SEL)>) {
+    use crate::abi::CallFromHost;
+    for (imp, sel) in dtors.into_iter().rev() {
+        () = imp.call_from_host(env, (obj, sel));
+    }
+}
+
+pub(crate) fn destroy_object_members(env: &mut Environment, obj: id) {
+    if let Some(dtors) = env.objc.member_dtors.remove(&obj) {
+        destroy_members(env, obj, dtors);
+    }
+}
+
+// Clang generates separate, non-inherited methods for each class. Sending
+// a normal message here would miss the base or run the same hook twice.
+// See objc4 object_cxxConstructFromClass and object_cxxDestructFromClass.
+pub(crate) fn construct_object_members(env: &mut Environment, obj: id, mut class: Class) -> id {
+    use crate::abi::CallFromHost;
+    let ctor = env.objc.lookup_selector(".cxx_construct");
+    let dtor = env.objc.lookup_selector(".cxx_destruct");
+    if ctor.is_none() && dtor.is_none() {
+        return obj;
+    }
+    let mut hooks = Vec::new();
+    while class != nil {
+        let cls = env.objc.borrow::<ClassHostObject>(class);
+        let find = |s: SEL| match &cls.methods.get(&s)?.imp {
+            IMP::Guest(imp) => Some((*imp, s)),
+            IMP::Host(_) => None,
+        };
+        let pair = (ctor.and_then(find), dtor.and_then(find));
+        if pair.0.is_some() || pair.1.is_some() {
+            hooks.push((class, pair));
+        }
+        class = cls.superclass;
+    }
+    let mut dtors = Vec::new();
+    for (owner, (init, finish)) in hooks.into_iter().rev() {
+        if let Some((imp, sel)) = init {
+            if env.options.display_trace {
+                log!("member-init {} {:?}", env.objc.get_class_name(owner), obj);
+            }
+            let result: id = imp.call_from_host(env, (obj, sel));
+            if result == nil {
+                destroy_members(env, obj, dtors);
+                assert!(env.objc.decrement_refcount(obj, env.current_thread, 0, 0));
+                env.objc.dealloc_object(obj, &mut env.mem);
+                return nil;
+            }
+            assert_eq!(result, obj, "unexpected C++ member constructor return");
+        }
+        if let Some(finish) = finish {
+            dtors.push(finish);
+        }
+    }
+    if !dtors.is_empty() {
+        assert!(env.objc.member_dtors.insert(obj, dtors).is_none());
+    }
+    obj
+}
+
 /// Main type holding Objective-C runtime state.
 pub struct ObjC {
+    // Only for objects allocated through NSObject with the opt-in enabled.
+    // Keep only those destructors whose class finished constructing.
+    member_dtors: HashMap<id, Vec<(crate::abi::GuestFunction, SEL)>>,
     /// Known selectors (interned method name strings).
     selectors: HashMap<String, SEL>,
 
@@ -182,6 +246,7 @@ pub struct ObjC {
 impl ObjC {
     pub fn new() -> ObjC {
         ObjC {
+            member_dtors: HashMap::new(),
             selectors: HashMap::new(),
             objects: HashMap::new(),
             classes: HashMap::new(),
