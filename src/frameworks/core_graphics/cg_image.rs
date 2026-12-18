@@ -59,6 +59,15 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 struct CGImageHostObject {
     image: Image,
+    // Expanded RGBA pixels alone cannot distinguish a DeviceGray snapshot
+    // from gray-looking RGB artwork or an already masked image.
+    kind: ImageKind,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageKind {
+    Color,
+    OpaqueGray,
+    Masked,
 }
 impl HostObject for CGImageHostObject {}
 
@@ -79,7 +88,15 @@ pub fn CGImageRetain(env: &mut Environment, c: CGImageRef) -> CGImageRef {
 /// Shortcut for use by `UIImage`: directly construct a `CGImage` instance from
 /// an [Image] instance.
 pub fn from_image(env: &mut Environment, image: Image) -> CGImageRef {
-    let host_obj = Box::new(CGImageHostObject { image });
+    make_image(env, image, ImageKind::Color)
+}
+
+pub(super) fn from_gray_snapshot(env: &mut Environment, image: Image) -> CGImageRef {
+    make_image(env, image, ImageKind::OpaqueGray)
+}
+
+fn make_image(env: &mut Environment, image: Image, kind: ImageKind) -> CGImageRef {
+    let host_obj = Box::new(CGImageHostObject { image, kind });
     let class = env.objc.get_known_class("_touchHLE_CGImage", &mut env.mem);
     env.objc.alloc_object(class, host_obj, &mut env.mem)
 }
@@ -96,7 +113,44 @@ pub fn borrow_image_mut(objc: &mut ObjC, image: CGImageRef) -> &mut Image {
     &mut objc.borrow_mut::<CGImageHostObject>(image).image
 }
 
-// TODO: More create methods.
+// An ordinary gray image supplies coverage directly. CGImageMaskCreate
+// stencils would use inverse coverage and are not represented by this path.
+pub(super) fn CGImageCreateWithMask(
+    env: &mut Environment,
+    image: CGImageRef,
+    mask: CGImageRef,
+) -> CGImageRef {
+    if image.is_null() || mask.is_null() {
+        return nil;
+    }
+    let source = env.objc.borrow::<CGImageHostObject>(image);
+    let coverage = env.objc.borrow::<CGImageHostObject>(mask);
+    if source.kind == ImageKind::Masked || coverage.kind != ImageKind::OpaqueGray {
+        return nil;
+    }
+    let (w, h) = source.image.dimensions();
+    let (mw, mh) = coverage.image.dimensions();
+    if [w, h, mw, mh].contains(&0) {
+        return nil;
+    }
+    // Match pixel centers using nearest sampling, including 1 x N gradients.
+    // The image storage is top-first, with all channels premultiplied.
+    let sample = |i: u32, size: u32, extent: u32| {
+        ((u64::from(i) * u64::from(size) + u64::from(size / 2)) / u64::from(extent)) as usize
+    };
+    let gray = coverage.image.pixels();
+    let mut pixels = source.image.pixels().to_vec();
+    for (y, row) in pixels.chunks_exact_mut(w as usize * 4).enumerate() {
+        let offset = sample(y as u32, mh, h) * mw as usize;
+        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+            let alpha = u16::from(gray[(offset + sample(x as u32, mw, w)) * 4]);
+            for component in pixel {
+                *component = ((u16::from(*component) * alpha + 127) / 255) as u8;
+            }
+        }
+    }
+    make_image(env, Image::from_pixel_vec(pixels, (w, h)), ImageKind::Masked)
+}
 
 fn CGImageCreate(
     env: &mut Environment,
@@ -185,8 +239,9 @@ fn CGImageCreateCopyWithColorSpace(
         CGColorSpaceGetModel(env, color_space)
     );
     // If color space matches, we could just create a copy.
-    let new_image = env.objc.borrow::<CGImageHostObject>(image).image.clone();
-    from_image(env, new_image)
+    let source = env.objc.borrow::<CGImageHostObject>(image);
+    let (copy, kind) = (source.image.clone(), source.kind);
+    make_image(env, copy, kind)
 }
 
 fn CGImageCreateWithPNGDataProvider(
@@ -325,7 +380,8 @@ fn CGImageCreateWithImageInRect(
     // Note: instead of keeping reference to the orig image,
     // we're creating a copy here
     let new_img = Image::from_pixel_vec(new_pixels, (w, h));
-    from_image(env, new_img)
+    let kind = env.objc.borrow::<CGImageHostObject>(image).kind;
+    make_image(env, new_img, kind)
 }
 
 pub const FUNCTIONS: FunctionExports = &[
@@ -344,11 +400,39 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGImageGetDataProvider(_)),
     export_c_func!(CGImageGetBitsPerComponent(_)),
     export_c_func!(CGImageCreateWithImageInRect(_, _)),
+    export_c_func!(CGImageCreateWithMask(_, _)),
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase26_gray_mask_scales_and_outlives_inputs() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let source = from_image(
+            &mut env,
+            Image::from_pixel_vec([80, 40, 20, 100].repeat(6), (2, 3)),
+        );
+        let mask = from_gray_snapshot(
+            &mut env,
+            Image::from_pixel_vec(vec![0,0,0,255, 128,128,128,255, 255,255,255,255], (1, 3)),
+        );
+        assert_eq!(CGImageCreateWithMask(&mut env, mask, source), nil);
+        assert_eq!(CGImageCreateWithMask(&mut env, source, nil), nil);
+        let result = CGImageCreateWithMask(&mut env, source, mask);
+        assert_ne!(result, nil);
+        assert_eq!(CGImageCreateWithMask(&mut env, result, mask), nil);
+        assert_eq!(borrow_image(&env.objc, source).pixels(), [80, 40, 20, 100].repeat(6));
+        CGImageRelease(&mut env, mask);
+        CGImageRelease(&mut env, source);
+        let output = borrow_image(&env.objc, result);
+        assert_eq!(output.dimensions(), (2, 3));
+        assert_eq!(output.pixels(), [
+            0,0,0,0, 0,0,0,0, 40,20,10,50, 40,20,10,50, 80,40,20,100, 80,40,20,100,
+        ]);
+        CGImageRelease(&mut env, result);
+    }
 
     #[test]
     fn dev_244_straight_alpha_last_rgba_is_premultiplied() {

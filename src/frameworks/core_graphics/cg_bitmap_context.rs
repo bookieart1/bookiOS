@@ -233,7 +233,7 @@ pub fn CGBitmapContextCreateImage(env: &mut Environment, context: CGContextRef) 
                 pixels.extend([gray, gray, gray, 255]);
             }
         }
-        return cg_image::from_image(
+        return cg_image::from_gray_snapshot(
             env,
             Image::from_pixel_vec(pixels, (bitmap_data.width, bitmap_data.height)),
         );
@@ -1076,6 +1076,26 @@ mod blend_mode_tests {
     fn dev_249_create_image_returns_null_for_null_context() {
         let mut env = Environment::new_fake_for_test();
         assert!(CGBitmapContextCreateImage(&mut env, Ptr::null()).is_null());
+    }
+
+    #[test]
+    fn phase26_padded_gray_bitmap_supplies_independent_mask_samples() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let data = env.mem.alloc(8);
+        env.mem.bytes_at_mut(data.cast(), 8).copy_from_slice(&[0, 255, 90, 91, 255, 64, 92, 93]);
+        let gray = get_static_color_space(&mut env, kCGColorSpaceGenericGray);
+        let context = CGBitmapContextCreate(&mut env, data, 2, 2, 8, 4, gray, kCGImageAlphaNone);
+        let mask = CGBitmapContextCreateImage(&mut env, context);
+        env.mem.bytes_at_mut(data.cast(), 8).fill(0);
+        let source = cg_image::from_image(&mut env, Image::from_pixel_vec(vec![255; 16], (2, 2)));
+        let result = cg_image::CGImageCreateWithMask(&mut env, source, mask);
+        assert_eq!(cg_image::borrow_image(&env.objc, result).pixels(),
+            [0,0,0,0, 255,255,255,255, 255,255,255,255, 64,64,64,64]);
+        cg_image::CGImageRelease(&mut env, result);
+        cg_image::CGImageRelease(&mut env, source);
+        cg_image::CGImageRelease(&mut env, mask);
+        crate::frameworks::core_foundation::CFRelease(&mut env, context);
+        env.mem.free(data);
     }
 
     #[test]
