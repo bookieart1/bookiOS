@@ -25,6 +25,9 @@ pub struct UIScrollViewHostObject {
     delays_content_touches: bool,
     can_cancel_content_touches: bool,
     bounces: bool,
+    always_vertical: bool,
+    always_horizontal: bool,
+    elastic_drag: bool,
     scroll_enabled: bool,
     dragging: bool,
     zoom: CGFloat,
@@ -44,6 +47,9 @@ impl Default for UIScrollViewHostObject {
             delays_content_touches: true,
             can_cancel_content_touches: true,
             bounces: true,
+            always_vertical: false,
+            always_horizontal: false,
+            elastic_drag: false,
             scroll_enabled: true,
             dragging: false,
             zoom: 1.0,
@@ -97,6 +103,19 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())setBounces:(bool)bounces {
     env.objc.borrow_mut::<UIScrollViewHostObject>(this).bounces = bounces;
+}
+
+- (bool)alwaysBounceVertical {
+    env.objc.borrow::<UIScrollViewHostObject>(this).always_vertical
+}
+- (())setAlwaysBounceVertical:(bool)value {
+    env.objc.borrow_mut::<UIScrollViewHostObject>(this).always_vertical = value;
+}
+- (bool)alwaysBounceHorizontal {
+    env.objc.borrow::<UIScrollViewHostObject>(this).always_horizontal
+}
+- (())setAlwaysBounceHorizontal:(bool)value {
+    env.objc.borrow_mut::<UIScrollViewHostObject>(this).always_horizontal = value;
 }
 
 - (bool)isScrollEnabled {
@@ -301,13 +320,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     let offset: CGPoint = msg![env; this contentOffset];
     let content_size: CGSize = msg![env; this contentSize];
 
-    // Very rudimentary scrolling.
-    // We emulate sliding up to scroll down like on the real iPhone.
-    let mut new_content_offset: CGPoint = CGPoint { x: offset.x - delta_x, y: offset.y - delta_y };
-
-    // Update content offset within bounds
-    new_content_offset.y = new_content_offset.y.min(content_size.height - bounds.size.height).max(0.0);
-    new_content_offset.x = new_content_offset.x.min(content_size.width - bounds.size.width).max(0.0);
+    let obj = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+    let new_content_offset = obj.drag_offset(
+        offset, CGPoint { x: delta_x, y: delta_y }, content_size, bounds.size,
+    );
 
     // Trigger rerender only if required.
     log_dbg!("content offset: old {:?}, new {:?}", offset, new_content_offset);
@@ -326,16 +342,99 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())touchesEnded:(id)_touches withEvent:(id)_event {
-    env.objc.borrow_mut::<UIScrollViewHostObject>(this).dragging = false;
+    finish_drag(env, this);
 }
 
 - (())touchesCancelled:(id)_touches withEvent:(id)_event {
-    env.objc.borrow_mut::<UIScrollViewHostObject>(this).dragging = false;
+    finish_drag(env, this);
 }
 
 @end
 
 };
+
+impl UIScrollViewHostObject {
+    fn drag_offset(&mut self, old: CGPoint, delta: CGPoint, content: CGSize, view: CGSize) -> CGPoint {
+        // Approximate resistance for an explicitly enabled, non-scrolling axis.
+        // Keep the existing hard edges on longer documents.
+        let axis = |pos: CGFloat, step: CGFloat, extent: CGFloat, size: CGFloat, always: bool| {
+            if self.bounces && always && extent <= size && size > 0.0 {
+                (pos - step * 0.5).clamp(-size * 0.5, size * 0.5)
+            } else {
+                (pos - step).min(extent - size).max(0.0)
+            }
+        };
+        let x = axis(old.x, delta.x, content.width, view.width, self.always_horizontal);
+        let y = axis(old.y, delta.y, content.height, view.height, self.always_vertical);
+        self.elastic_drag = (content.width <= view.width && x != 0.0)
+            || (content.height <= view.height && y != 0.0);
+        CGPoint { x, y }
+    }
+}
+
+fn finish_drag(env: &mut Environment, this: id) {
+    let obj = env.objc.borrow_mut::<UIScrollViewHostObject>(this);
+    obj.dragging = false;
+    if !std::mem::take(&mut obj.elastic_drag) {
+        return;
+    }
+    let old: CGPoint = msg![env; this contentOffset];
+    let content: CGSize = msg![env; this contentSize];
+    let bounds: CGRect = msg![env; this bounds];
+    let offset = CGPoint {
+        x: old.x.min(content.width - bounds.size.width).max(0.0),
+        y: old.y.min(content.height - bounds.size.height).max(0.0),
+    };
+    // Like setContentOffset:animated:, settle synchronously.
+    if offset != old {
+        () = msg![env; this setContentOffset:offset];
+        tell_delegate(env, this, "scrollViewDidScroll:");
+    }
+}
+
+#[test]
+fn phase26b_short_axis_bounce_and_settle() {
+    use crate::objc::{msg_class, release};
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let zero = CGPoint { x: 0.0, y: 0.0 };
+    let size = CGSize { width: 100.0, height: 80.0 };
+    let frame = CGRect { origin: zero, size };
+    let scroll: id = msg_class![env; UIScrollView alloc];
+    let scroll: id = msg![env; scroll initWithFrame:frame];
+    let h: bool = msg![env; scroll alwaysBounceHorizontal];
+    let v: bool = msg![env; scroll alwaysBounceVertical];
+    assert!(!h && !v);
+    for vertical in [true, false] {
+        let horizontal = !vertical;
+        () = msg![env; scroll setAlwaysBounceVertical:vertical];
+        () = msg![env; scroll setAlwaysBounceHorizontal:horizontal];
+        let v: bool = msg![env; scroll alwaysBounceVertical];
+        let h: bool = msg![env; scroll alwaysBounceHorizontal];
+        assert_eq!((v, h), (vertical, horizontal));
+        for enabled in [false, true] {
+            () = msg![env; scroll setBounces:enabled];
+            let obj = env.objc.borrow_mut::<UIScrollViewHostObject>(scroll);
+            let delta = CGPoint { x: 10.0, y: -12.0 };
+            let point = obj.drag_offset(zero, delta, size, size);
+            assert_eq!(point.x < 0.0, enabled && horizontal);
+            assert_eq!(point.y > 0.0, enabled && vertical);
+            () = msg![env; scroll setContentOffset:point];
+            if vertical {
+                () = msg![env; scroll touchesEnded:nil withEvent:nil];
+            } else {
+                () = msg![env; scroll touchesCancelled:nil withEvent:nil];
+            }
+            let final_offset: CGPoint = msg![env; scroll contentOffset];
+            assert_eq!(final_offset, zero);
+        }
+    }
+    release(env, scroll);
+    release(env, pool);
+    env.mem.free(stack);
+}
 
 /// Sends `selector` (taking the scroll view) to the delegate, if it has it.
 fn tell_delegate(env: &mut Environment, this: id, selector: &str) {
