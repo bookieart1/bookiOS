@@ -13,8 +13,8 @@ use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant}
 use crate::frameworks::core_foundation::cf_allocator::{kCFAllocatorDefault, CFAllocatorRef};
 use crate::frameworks::core_foundation::time::CFTimeInterval;
 use crate::frameworks::foundation::ns_run_loop::{
-    add_source, contains_source, contains_timer, remove_source, remove_timer, run_run_loop,
-    run_run_loop_single_iteration, stop_run_loop,
+    add_source, contains_source, contains_timer, remove_source, remove_timer_mode, run_run_loop,
+    run_with_timer_mode, stop_run_loop,
 };
 use crate::frameworks::foundation::ns_string;
 use crate::frameworks::core_foundation::CFIndex;
@@ -337,17 +337,7 @@ fn CFRunLoopContainsTimer(
     timer: super::CFTypeRef,
     mode: CFRunLoopMode,
 ) -> bool {
-    let default_mode = ns_string::get_static_str(env, kCFRunLoopDefaultMode);
-    let common_modes = ns_string::get_static_str(env, kCFRunLoopCommonModes);
-    if msg![env; mode isEqualToString:default_mode]
-        || msg![env; mode isEqualToString:common_modes]
-    {
-        contains_timer(env, run_loop, timer)
-    } else {
-        // The scheduler currently models only the default/common modes. A
-        // timer cannot be a member of another, unmodelled mode.
-        false
-    }
+    contains_timer(env, run_loop, timer, mode)
 }
 
 fn CFRunLoopRemoveTimer(
@@ -356,17 +346,7 @@ fn CFRunLoopRemoveTimer(
     timer: super::CFTypeRef,
     mode: CFRunLoopMode,
 ) {
-    let default_mode = ns_string::get_static_str(env, kCFRunLoopDefaultMode);
-    let common_modes = ns_string::get_static_str(env, kCFRunLoopCommonModes);
-    if (msg![env; mode isEqualToString:default_mode]
-        || msg![env; mode isEqualToString:common_modes])
-        && contains_timer(env, run_loop, timer)
-    {
-        // The scheduler currently collapses the default and common modes into
-        // one membership list. Removing a timer that is not registered is a
-        // no-op, matching Core Foundation's observable contract.
-        remove_timer(env, run_loop, timer);
-    }
+    remove_timer_mode(env, run_loop, timer, mode)
 }
 
 fn CFRunLoopRunInMode(
@@ -377,17 +357,19 @@ fn CFRunLoopRunInMode(
 ) -> i32 {
     let default_mode = ns_string::get_static_str(env, kCFRunLoopDefaultMode);
     let common_modes = ns_string::get_static_str(env, kCFRunLoopCommonModes);
-    // TODO: handle other modes
+    let tracking_mode = ns_string::get_static_str(env, crate::frameworks::uikit::ui_application::UITrackingRunLoopMode);
+    let tracking: bool = msg![env; mode isEqualToString:tracking_mode];
     assert!(
-        msg![env; mode isEqualToString:default_mode]
+        tracking || msg![env; mode isEqualToString:default_mode]
             || msg![env; mode isEqualToString:common_modes]
     );
     let current_run_loop = CFRunLoopGetCurrent(env);
     if seconds == 0.0 {
-        run_run_loop_single_iteration(env, current_run_loop);
+        run_with_timer_mode(env, current_run_loop, true, None, tracking);
     } else {
         let limit_date: id = msg_class![env; NSDate dateWithTimeIntervalSinceNow:seconds];
-        () = msg![env; current_run_loop runUntilDate:limit_date];
+        let limit: f64 = msg![env; limit_date timeIntervalSince1970];
+        run_with_timer_mode(env, current_run_loop, false, Some(limit), tracking);
     }
     1 // kCFRunLoopRunFinished
 }

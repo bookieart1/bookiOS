@@ -727,7 +727,10 @@ const UIApplicationStatusBarFrameUserInfoKey: &str = "UIApplicationStatusBarFram
 
 /// `UIApplicationLaunchOptionsKey` and `NSNotificationName` values.
 /// (Both types are strings)
+pub const UITrackingRunLoopMode: &str = "UITrackingRunLoopMode";
+
 pub const CONSTANTS: ConstantExports = &[
+    ("_UITrackingRunLoopMode", HostConstant::NSString(UITrackingRunLoopMode)),
     (
         "_UIBackgroundTaskInvalid",
         HostConstant::Custom(|env| env.mem.alloc_and_write(u32::MAX).cast().cast_const()),

@@ -221,7 +221,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     // Timer might already be invalid, don't try to remove it twice.
     if timer.due_by.take().is_some() {
         let run_loop = timer.run_loop;
-        ns_run_loop::remove_timer(env, run_loop, this);
+        if run_loop != nil {
+            ns_run_loop::remove_timer(env, run_loop, this);
+        }
     }
 }
 
@@ -277,6 +279,12 @@ pub(super) fn set_run_loop(env: &mut Environment, timer: id, run_loop: id) {
     let host_object = env.objc.borrow_mut::<NSTimerHostObject>(timer);
     assert!(host_object.run_loop == nil); // TODO: what do we do here?
     host_object.run_loop = run_loop;
+}
+
+pub(super) fn clear_run_loop(env: &mut Environment, timer: id, run_loop: id) {
+    let host = env.objc.borrow_mut::<NSTimerHostObject>(timer);
+    assert_eq!(host.run_loop, run_loop);
+    host.run_loop = nil;
 }
 
 /// For use by `NSRunLoop`: check if a timer is due to fire and fire it if

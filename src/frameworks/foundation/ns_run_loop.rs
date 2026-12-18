@@ -50,6 +50,42 @@ pub struct ThreadLocalState {
     run_loop: id,
 }
 
+// One retain and one firing slot even if the same timer is registered
+// in several modes. Common membership also covers tracking on the main loop.
+const DEFAULT_TIMER: u8 = 1;
+const TRACKING_TIMER: u8 = 2;
+const COMMON_TIMER: u8 = 4;
+
+struct TimerRegistration {
+    timer: id,
+    modes: u8,
+}
+
+impl TimerRegistration {
+    fn active(&self, tracking: bool, main: bool) -> bool {
+        let modes = if tracking {
+            TRACKING_TIMER | if main { COMMON_TIMER } else { 0 }
+        } else {
+            DEFAULT_TIMER | COMMON_TIMER
+        };
+        self.modes & modes != 0
+    }
+}
+
+fn timer_mode(env: &mut Environment, mode: id) -> Option<u8> {
+    for (name, bit) in [
+        (NSDefaultRunLoopMode, DEFAULT_TIMER),
+        (NSRunLoopCommonModes, COMMON_TIMER),
+        (uikit::ui_application::UITrackingRunLoopMode, TRACKING_TIMER),
+    ] {
+        let key = ns_string::get_static_str(env, name);
+        if msg![env; mode isEqualToString:key] {
+            return Some(bit);
+        }
+    }
+    None
+}
+
 struct NSRunLoopHostObject {
     audio_units: Vec<AudioUnit>,
     /// Weak reference. Audio queue must remove itself when destroyed (TODO).
@@ -59,7 +95,7 @@ struct NSRunLoopHostObject {
     selector_objects: VecDeque<ObjectSelectorSource>,
     /// Strong references to `NSTimer*` in no particular order. Timers are owned
     /// by the run loop. The timer must remove itself when invalidated.
-    timers: Vec<id>,
+    timers: Vec<TimerRegistration>,
     /// Strong references to `NSPort*` objects scheduled on this run loop.
     /// Mach-message delivery is not emulated yet, but retaining the ports and
     /// keeping the loop alive matches the lifecycle older apps expect.
@@ -134,38 +170,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())addTimer:(id)timer // NSTimer*
        forMode:(NSRunLoopMode)mode {
-    let default_mode = ns_string::get_static_str(env, NSDefaultRunLoopMode);
-    let common_modes = ns_string::get_static_str(env, NSRunLoopCommonModes);
-    // TODO: handle other modes
-    assert!(
-        msg![env; mode isEqualToString:default_mode]
-            || msg![env; mode isEqualToString:common_modes]
-    );
-
-    log_dbg!(
-        "Adding timer {:?} to run loop {:?} with mode {:?}",
-        timer,
-        this,
-        ns_string::to_rust_string(env, mode),
-    );
-
-    // Scheduling an already-scheduled timer on the same run loop/mode is a
-    // no-op on iOS. Some older games do this during startup.
-    if env
-        .objc
-        .borrow::<NSRunLoopHostObject>(this)
-        .timers
-        .contains(&timer)
-    {
-        log_dbg!("Timer {:?} is already scheduled on run loop {:?}", timer, this);
+    let bit = timer_mode(env, mode).expect("Unsupported timer mode");
+    let timers = &mut env.objc.borrow_mut::<NSRunLoopHostObject>(this).timers;
+    if let Some(entry) = timers.iter_mut().find(|entry| entry.timer == timer) {
+        entry.modes |= bit;
         return;
     }
-
     retain(env, timer);
-    env.objc
-        .borrow_mut::<NSRunLoopHostObject>(this)
-        .timers
-        .push(timer);
+    env.objc.borrow_mut::<NSRunLoopHostObject>(this).timers.push(
+        TimerRegistration { timer, modes: bit },
+    );
     ns_timer::set_run_loop(env, timer, this);
 }
 
@@ -229,26 +243,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (bool)runMode:(NSRunLoopMode)mode beforeDate:(id)date {
-    let default_mode = ns_string::get_static_str(env, NSDefaultRunLoopMode);
-    let common_modes = ns_string::get_static_str(env, NSRunLoopCommonModes);
-    if !msg![env; mode isEqualToString:default_mode]
-        && !msg![env; mode isEqualToString:common_modes]
-    {
-        // Custom modes are not distinguished internally yet, but running the
-        // loop is more compatible than aborting. Network/SDK worker threads in
-        // older games routinely use private mode strings.
-        log_dbg!(
-            "Treating custom NSRunLoop mode {:?} as the default mode",
-            ns_string::to_rust_string(env, mode)
-        );
-    }
-
+    // Preserve the existing default fallback for private modes.
+    let tracking = timer_mode(env, mode) == Some(TRACKING_TIMER);
     let time_limit = if date == nil {
         None
     } else {
         Some(msg![env; date timeIntervalSince1970])
     };
-    run_run_loop(env, this, /* single_iteration: */ true, time_limit);
+    run_with_timer_mode(env, this, true, time_limit, tracking);
     true
 }
 
@@ -302,32 +304,29 @@ pub fn remove_audio_queue(env: &mut Environment, run_loop: id, queue: AudioQueue
 /// For use by NSTimer so it can remove itself once it's invalidated.
 pub(crate) fn remove_timer(env: &mut Environment, run_loop: id, timer: id) {
     log_dbg!("Removing timer {:?} from run loop {:?}", timer, run_loop,);
-    let NSRunLoopHostObject { timers, .. } = env.objc.borrow_mut(run_loop);
-
-    let mut i = 0;
-    let mut release_count = 0;
-    while i < timers.len() {
-        if timers[i] == timer {
-            timers.swap_remove(i);
-            release_count += 1;
-        } else {
-            i += 1;
-        }
-    }
-    assert!(release_count == 1); // TODO?
-    for _ in 0..release_count {
-        release(env, timer);
-    }
+    let timers = &mut env.objc.borrow_mut::<NSRunLoopHostObject>(run_loop).timers;
+    let index = timers.iter().position(|entry| entry.timer == timer)
+        .expect("Timer was not scheduled on this loop");
+    timers.swap_remove(index);
+    ns_timer::clear_run_loop(env, timer, run_loop);
+    release(env, timer);
 }
 
-/// Shared by the toll-free-emulation Core Foundation run-loop facade. The
-/// current scheduler deliberately collapses the default and common modes, so
-/// membership in either supported mode is represented by this one list.
-pub fn contains_timer(env: &Environment, run_loop: id, timer: id) -> bool {
-    env.objc
-        .borrow::<NSRunLoopHostObject>(run_loop)
-        .timers
-        .contains(&timer)
+pub(crate) fn contains_timer(env: &mut Environment, run_loop: id, timer: id, mode: id) -> bool {
+    let Some(bit) = timer_mode(env, mode) else { return false };
+    env.objc.borrow::<NSRunLoopHostObject>(run_loop).timers.iter()
+        .any(|entry| entry.timer == timer && entry.modes & bit != 0)
+}
+
+pub(crate) fn remove_timer_mode(env: &mut Environment, run_loop: id, timer: id, mode: id) {
+    let Some(bit) = timer_mode(env, mode) else { return };
+    let timers = &mut env.objc.borrow_mut::<NSRunLoopHostObject>(run_loop).timers;
+    if let Some(entry) = timers.iter_mut().find(|entry| entry.timer == timer) {
+        entry.modes &= !bit;
+        if entry.modes == 0 {
+            remove_timer(env, run_loop, timer);
+        }
+    }
 }
 
 /// Adds a selector to perform on the target run loop from
@@ -572,6 +571,18 @@ pub fn run_run_loop(
     single_iteration: bool,
     unix_time_limit: Option<f64>,
 ) {
+    run_with_timer_mode(env, run_loop, single_iteration, unix_time_limit, false)
+}
+
+// Only timer eligibility changes during an explicit tracking-mode run.
+// UIKit does not yet initiate a nested tracking loop for a physical drag.
+pub(crate) fn run_with_timer_mode(
+    env: &mut Environment,
+    run_loop: id,
+    single_iteration: bool,
+    unix_time_limit: Option<f64>,
+    tracking: bool,
+) {
     if single_iteration {
         log_dbg!(
             "Entering run loop {:?} (single iteration), limit {:?}",
@@ -644,7 +655,9 @@ pub fn run_run_loop(
         }
 
         assert!(timers_tmp.is_empty());
-        timers_tmp.extend_from_slice(&env.objc.borrow::<NSRunLoopHostObject>(run_loop).timers);
+        timers_tmp.extend(env.objc.borrow::<NSRunLoopHostObject>(run_loop).timers.iter()
+            .filter(|entry| entry.active(tracking, is_main_run_loop))
+            .map(|entry| entry.timer));
         // Retain the timers in case a timer cancels another timer
         // (which releases it)
         for timer in timers_tmp.iter() {
@@ -855,21 +868,58 @@ mod tests {
 
     #[test]
     fn timer_membership_reports_the_scheduler_list() {
-        let mut env = Environment::new_fake_for_test_with_thread();
-        let env = &mut env;
+        let env = &mut Environment::new_fake_for_test_with_thread();
         let run_loop: id = msg_class![env; NSRunLoop currentRunLoop];
         let timer: id = msg_class![env; NSObject new];
-        assert!(!contains_timer(env, run_loop, timer));
-        env.objc
-            .borrow_mut::<NSRunLoopHostObject>(run_loop)
-            .timers
-            .push(timer);
-        assert!(contains_timer(env, run_loop, timer));
-        env.objc
-            .borrow_mut::<NSRunLoopHostObject>(run_loop)
-            .timers
-            .clear();
-        assert!(!contains_timer(env, run_loop, timer));
+        let mode = ns_string::get_static_str(env, NSDefaultRunLoopMode);
+        assert!(!contains_timer(env, run_loop, timer, mode));
+        env.objc.borrow_mut::<NSRunLoopHostObject>(run_loop).timers.push(
+            TimerRegistration { timer, modes: DEFAULT_TIMER },
+        );
+        assert!(contains_timer(env, run_loop, timer, mode));
+        env.objc.borrow_mut::<NSRunLoopHostObject>(run_loop).timers.clear();
+        assert!(!contains_timer(env, run_loop, timer, mode));
+        release(env, timer);
+    }
+
+    #[test]
+    fn phase25_tracking_timer_membership_and_lifetime() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let run_loop: id = msg_class![env; NSRunLoop currentRunLoop];
+        let target: id = msg_class![env; NSObject new];
+        let sel = env.objc.register_host_selector("description".into(), &mut env.mem);
+        let timer: id = msg_class![env; NSTimer timerWithTimeInterval:30.0f64 target:target
+            selector:sel userInfo:nil repeats:true];
+        let tracking = ns_string::get_static_str(env, uikit::ui_application::UITrackingRunLoopMode);
+        let common = ns_string::get_static_str(env, NSRunLoopCommonModes);
+        let default = ns_string::get_static_str(env, NSDefaultRunLoopMode);
+        let initial = env.objc.get_refcount(timer).get();
+        for mode in [common, tracking, tracking] {
+            () = msg![env; run_loop addTimer:timer forMode:mode];
+        }
+        assert_eq!(env.objc.get_refcount(timer).get(), initial + 1);
+        assert!(contains_timer(env, run_loop, timer, tracking));
+        assert!(contains_timer(env, run_loop, timer, common));
+        let entries = &env.objc.borrow::<NSRunLoopHostObject>(run_loop).timers;
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].active(false, true) && entries[0].active(true, true));
+        remove_timer_mode(env, run_loop, timer, common);
+        assert!(!contains_timer(env, run_loop, timer, common));
+        assert!(contains_timer(env, run_loop, timer, tracking));
+        let slot = &env.objc.borrow::<NSRunLoopHostObject>(run_loop).timers[0];
+        assert!(!slot.active(false, true) && slot.active(true, true));
+        remove_timer_mode(env, run_loop, timer, tracking);
+        assert_eq!(env.objc.get_refcount(timer).get(), initial);
+        () = msg![env; run_loop addTimer:timer forMode:default];
+        () = msg![env; timer invalidate];
+        assert!(!contains_timer(env, run_loop, timer, default));
+        assert_eq!(env.objc.get_refcount(timer).get(), initial);
+        release(env, target);
+        () = msg![env; pool drain];
+        env.mem.free(stack);
     }
 
     #[test]
