@@ -97,6 +97,17 @@ pub const CLASSES: ClassExports = objc_classes! {
     let key_ns_string = get_static_str(env, "UIView");
     let view: id = msg![env; coder decodeObjectForKey:key_ns_string];
 
+    if env.options.fit_legacy_gl_root {
+        let key = get_static_str(env, "UIWantsFullScreenLayout");
+        if msg![env; coder containsValueForKey:key] {
+            let wants: bool = msg![env; coder decodeBoolForKey:key];
+            env.objc.borrow_mut::<UIViewControllerHostObject>(this).archived_full_screen = wants;
+            if env.options.display_trace {
+                echo!("Archived controller full-screen request {this:?} = {wants}");
+            }
+        }
+    }
+
     // A detached controller archive can name a view resource unrelated to
     // the class name. Preserve it for lazy loading through get_nib_name.
     let name_key = get_static_str(env, "UINibName");
