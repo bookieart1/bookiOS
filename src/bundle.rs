@@ -537,6 +537,11 @@ impl Bundle {
             .map(|v| v.as_string().unwrap())
     }
 
+    pub(crate) fn has_orientation_declaration(&self) -> bool {
+        self.plist.get("UISupportedInterfaceOrientations").is_some()
+            || self.plist.get("UIInterfaceOrientation").is_some()
+    }
+
     pub fn supported_interface_orientations(&self) -> Vec<&str> {
         // UIInterfaceOrientation (iPhone OS 2.0) is a single string
         // (or a comma separated list of strings).
@@ -649,6 +654,18 @@ mod tests {
             app.plist.insert("UILaunchImageFile".into(), plist::Value::String(value.into()));
             assert_eq!(app.launch_image_path().as_str(), app.path.join(path).as_str());
         }
+    }
+
+    #[test]
+    fn phase26c_implicit_portrait_does_not_count_as_a_declaration() {
+        let mut app = Bundle::new_fake_bundle();
+        assert!(!app.has_orientation_declaration());
+        assert_eq!(app.supported_interface_orientations(), ["UIInterfaceOrientationPortrait"]);
+        app.plist.insert("UIInterfaceOrientation".into(), Value::String("UIInterfaceOrientationPortrait".into()));
+        assert!(app.has_orientation_declaration());
+        app.plist = Dictionary::new();
+        app.plist.insert("UISupportedInterfaceOrientations".into(), Value::Array(Vec::new()));
+        assert!(app.has_orientation_declaration());
     }
 
     #[test]
