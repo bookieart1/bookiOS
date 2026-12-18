@@ -157,9 +157,36 @@ pub const CLASSES: ClassExports = objc_classes! {
 pub(super) struct ClipPath {
     subpaths: Vec<Vec<CGPoint>>,
     bounds: CGRect,
+    image: Option<ClipImage>,
+}
+
+#[derive(Clone, Debug)]
+struct ClipImage {
+    samples: std::rc::Rc<[u8]>,
+    width: u32,
+    height: u32,
+    rect: CGRect,
+    device_to_user: CGAffineTransform,
 }
 
 impl ClipPath {
+    /// Freeze the transform at clip time. Nearest sampling agrees with
+    /// draw_image. Successive alpha clips multiply their coverage.
+    pub(super) fn coverage(&self, point: CGPoint) -> CGFloat {
+        let Some(mask) = &self.image else {
+            return if self.contains(point) { 1.0 } else { 0.0 };
+        };
+        let p = mask.device_to_user.apply_to_point(point);
+        let u = (p.x - mask.rect.origin.x) / mask.rect.size.width;
+        let v = (p.y - mask.rect.origin.y) / mask.rect.size.height;
+        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+            return 0.0;
+        }
+        let x = ((u * mask.width as f32) as u32).min(mask.width - 1);
+        let y = mask.height - 1 - ((v * mask.height as f32) as u32).min(mask.height - 1);
+        mask.samples[y as usize * mask.width as usize + x as usize] as f32 / 255.0
+    }
+
     fn from_subpaths(subpaths: Vec<Vec<CGPoint>>) -> Self {
         let mut points = subpaths.iter().flatten();
         let first = points.next().copied().unwrap_or_default();
@@ -173,6 +200,7 @@ impl ClipPath {
         }
         ClipPath {
             subpaths,
+            image: None,
             bounds: CGRect {
                 origin: CGPoint { x: min_x, y: min_y },
                 size: CGSize {
@@ -619,6 +647,24 @@ pub fn CGContextFillEllipseInRect(env: &mut Environment, context: CGContextRef, 
     cg_bitmap_context::fill_ellipse(env, context, rect);
 }
 
+fn CGContextClipToMask(
+    env: &mut Environment,
+    context: CGContextRef,
+    rect: CGRect,
+    image: CGImageRef,
+) {
+    let transform = env.objc.borrow::<CGContextHostObject>(context).transform;
+    let (width, height, samples) = super::cg_image::clip_samples(&env.objc, image);
+    let determinant = transform.a * transform.d - transform.b * transform.c;
+    let mut clip = ClipPath::from_subpaths(Vec::new());
+    if width != 0 && height != 0 && determinant.is_finite() && determinant != 0.0 {
+        clip.image = Some(ClipImage {
+            samples, width, height, rect, device_to_user: transform.invert(),
+        });
+    }
+    env.objc.borrow_mut::<CGContextHostObject>(context).clip_paths.push(clip);
+}
+
 pub fn CGContextClipToRect(env: &mut Environment, context: CGContextRef, rect: CGRect) {
     let transform = env.objc.borrow::<CGContextHostObject>(context).transform;
     let corners = vec![
@@ -960,6 +1006,73 @@ mod dev_246_graphics_state_tests {
     use crate::frameworks::core_graphics::cg_bitmap_context::CGBitmapContextCreate;
     use crate::frameworks::core_graphics::cg_image::kCGImageAlphaOnly;
     use crate::mem::Ptr;
+
+    #[test]
+    fn phase26_mask_alpha_intersects_restores_and_owns_coverage() {
+        use crate::frameworks::core_graphics::cg_image::{CGImageRelease, from_image};
+        use crate::image::Image;
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.alloc(6);
+        env.mem.bytes_at_mut(data.cast(), 6).copy_from_slice(&[0, 0, 19, 0, 0, 29]);
+        let ctx = CGBitmapContextCreate(env, data, 2, 2, 8, 3, Ptr::null(), kCGImageAlphaOnly);
+        let area = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: 2.0, height: 2.0 },
+        };
+        let mask = from_image(env, Image::from_pixel_vec(vec![
+            0,0,0,255, 0,0,0,0, 0,0,0,128, 0,0,0,64,
+        ], (2, 2)));
+        CGContextSetRGBFillColor(env, ctx, 1.0, 0.0, 0.0, 1.0);
+        CGContextSaveGState(env, ctx);
+        CGContextClipToMask(env, ctx, area, mask);
+        CGContextSaveGState(env, ctx);
+        CGContextClipToMask(env, ctx, area, mask);
+        CGImageRelease(env, mask);
+        CGContextFillRect(env, ctx, area);
+        assert_eq!(env.mem.bytes_at(data.cast(), 6), [255, 0, 19, 64, 16, 29]);
+        CGContextRestoreGState(env, ctx);
+        env.mem.bytes_at_mut(data.cast(), 6).fill(255);
+        CGContextClearRect(env, ctx, area);
+        let pixels = env.mem.bytes_at(data.cast(), 6);
+        assert_eq!(pixels[0..3], [0, 255, 255]);
+        assert!(pixels[3].abs_diff(127) <= 1 && pixels[4].abs_diff(191) <= 1);
+        CGContextRestoreGState(env, ctx);
+        CGContextFillRect(env, ctx, area);
+        assert_eq!(env.mem.bytes_at(data.cast(), 6), [255; 6]);
+        CFRelease(env, ctx);
+        env.mem.free(data);
+    }
+
+    #[test]
+    fn phase26_gray_clip_uses_frozen_coordinates_and_normal_samples() {
+        use crate::frameworks::core_graphics::cg_image::{CGImageRelease, from_gray_snapshot};
+        use crate::image::Image;
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.alloc(6);
+        env.mem.bytes_at_mut(data.cast(), 6).fill(0);
+        let ctx = CGBitmapContextCreate(env, data, 3, 2, 8, 3, Ptr::null(), kCGImageAlphaOnly);
+        let area = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: 2.0, height: 2.0 },
+        };
+        let mask = from_gray_snapshot(env, Image::from_pixel_vec(vec![
+            0,0,0,255, 255,255,255,255,
+        ], (1, 2)));
+        CGContextTranslateCTM(env, ctx, 1.0, 2.0);
+        CGContextScaleCTM(env, ctx, 1.0, -1.0);
+        CGContextClipToMask(env, ctx, area, mask);
+        CGImageRelease(env, mask);
+        CGContextScaleCTM(env, ctx, 1.0, -1.0);
+        CGContextTranslateCTM(env, ctx, -1.0, -2.0);
+        CGContextClipToRect(env, ctx, area);
+        CGContextSetRGBFillColor(env, ctx, 0.0, 0.0, 1.0, 1.0);
+        let mut full = area;
+        full.size.width = 3.0;
+        CGContextFillRect(env, ctx, full);
+        assert_eq!(env.mem.bytes_at(data.cast(), 6), [0, 255, 0, 0, 0, 0]);
+        CFRelease(env, ctx);
+        env.mem.free(data);
+    }
 
     #[test]
     #[cfg(windows)]
@@ -1501,6 +1614,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGContextClearRect(_, _)),
     export_c_func!(CGContextClip(_)),
     export_c_func!(CGContextClipToRect(_, _)),
+    export_c_func!(CGContextClipToMask(_, _, _)),
     export_c_func!(CGContextConcatCTM(_, _)),
     export_c_func!(CGContextGetCTM(_)),
     export_c_func!(CGContextGetUserSpaceToDeviceSpaceTransform(_)),

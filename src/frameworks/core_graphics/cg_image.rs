@@ -107,6 +107,21 @@ pub fn borrow_image(objc: &ObjC, image: CGImageRef) -> &Image {
     &objc.borrow::<CGImageHostObject>(image).image
 }
 
+/// Coverage of an ordinary image, in storage order. A gray image uses
+/// the sample directly. A color sprite uses alpha, never its brightness.
+/// This does not represent an inverse CGImageMaskCreate stencil.
+pub(super) fn clip_samples(objc: &ObjC, image: CGImageRef) -> (u32, u32, std::rc::Rc<[u8]>) {
+    let source = objc.borrow::<CGImageHostObject>(image);
+    let component = match source.kind {
+        ImageKind::OpaqueGray => 0,
+        ImageKind::Color => 3,
+        ImageKind::Masked => unimplemented!("clipping with an already masked image"),
+    };
+    let (w, h) = source.image.dimensions();
+    let bytes = source.image.pixels().chunks_exact(4).map(|p| p[component]).collect();
+    (w, h, bytes)
+}
+
 /// Shortcut used by the app picker, counterpart to [borrow_image].
 /// FIXME: This should not exist!
 pub fn borrow_image_mut(objc: &mut ObjC, image: CGImageRef) -> &mut Image {

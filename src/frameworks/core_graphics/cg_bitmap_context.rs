@@ -538,6 +538,7 @@ fn put_pixel(
     pixel: (CGFloat, CGFloat, CGFloat, CGFloat),
     blend: bool,
     blend_mode: CGBlendMode,
+    coverage: CGFloat,
 ) {
     let (x, y) = coords;
     if x < 0 || y < 0 {
@@ -565,7 +566,7 @@ fn put_pixel(
                 && blend_mode == kCGBlendModeNormal => {
                 // Gray samples store coverage directly. A translucent fill
                 // darkens an existing gray ramp instead of replacing it.
-                let alpha = pixel.3.clamp(0.0, 1.0);
+                let alpha = pixel.3.clamp(0.0, 1.0) * coverage;
                 let gray = gamma_encode(pixel.0) * alpha
                     + (pixels[first_component_idx] as f32 / 255.0) * (1.0 - alpha);
                 pixels[first_component_idx] = (gray.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -589,6 +590,27 @@ fn put_pixel(
         pixel
     };
 
+    // A partial clip interpolates the operation's result with the old
+    // destination. Scaling just the source alpha would lose the destination
+    // on clear and copy. Mix straight pixels using associated weights.
+    let (r, g, b, a) = if coverage < 1.0 {
+        let old = 1.0 - coverage;
+        let alpha = bg_pixel.3 * old + a * coverage;
+        let (wa, wb) = match data.alpha_info {
+            kCGImageAlphaFirst | kCGImageAlphaLast if alpha > 0.0 => {
+                (old * bg_pixel.3 / alpha, coverage * a / alpha)
+            }
+            _ => (old, coverage),
+        };
+        (
+            bg_pixel.0 * wa + r * wb,
+            bg_pixel.1 * wa + g * wb,
+            bg_pixel.2 * wa + b * wb,
+            alpha,
+        )
+    } else {
+        (r, g, b, a)
+    };
     // Alpha is always linear.
     let (r, g, b) = (gamma_encode(r), gamma_encode(g), gamma_encode(b));
     let pixel_offset = pixel_offsets(data);
@@ -763,8 +785,12 @@ impl CGBitmapContextDrawer<'_> {
             x: coords.0 as CGFloat + 0.5,
             y: coords.1 as CGFloat + 0.5,
         };
-        if self.clip_paths.iter().any(|clip| !clip.contains(point)) {
-            return;
+        let mut coverage = 1.0;
+        for clip in &self.clip_paths {
+            coverage *= clip.coverage(point);
+            if coverage == 0.0 {
+                return;
+            }
         }
         put_pixel(
             &self.bitmap_info,
@@ -773,6 +799,7 @@ impl CGBitmapContextDrawer<'_> {
             color,
             blend,
             self.blend_mode,
+            coverage,
         )
     }
 
