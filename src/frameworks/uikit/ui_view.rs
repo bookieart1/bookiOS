@@ -1646,6 +1646,50 @@ mod tests {
         env.mem.free(stack);
     }
 
+
+    #[test]
+    fn phase26e_resize_mask_changes_children_only_on_opt_in_and_size_change() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let rect = |x, y, width, height| CGRect {
+            origin: CGPoint { x, y }, size: CGSize { width, height },
+        };
+        let root: id = msg_class![env; UIView new];
+        let child: id = msg_class![env; UIView new];
+        let button: id = msg_class![env; UIView new];
+        let portrait = rect(0., 0., 320., 480.);
+        let landscape = rect(0., 0., 480., 320.);
+        () = msg![env; root setFrame:portrait];
+        () = msg![env; child setFrame:rect(0., 44., 320., 436.)];
+        () = msg![env; button setFrame:rect(260., 10., 50., 32.)];
+        () = msg![env; child addSubview:button];
+        () = msg![env; root addSubview:child];
+        () = msg![env; child setAutoresizingMask:18u32];
+        () = msg![env; button setAutoresizingMask:1u32];
+        () = msg![env; root setBounds:landscape];
+        let off: CGRect = msg![env; child frame];
+        assert_eq!(off, rect(0., 44., 320., 436.));
+        () = msg![env; root setBounds:portrait];
+        assert_eq!(env.options.parse_argument("--resize-flexible-views"), Ok(true));
+        () = msg![env; root setBounds:landscape];
+        let grown: CGRect = msg![env; child frame];
+        assert_eq!(grown, rect(0., 44., 480., 276.));
+        let moved: CGRect = msg![env; button frame];
+        assert_eq!(moved, rect(420., 10., 50., 32.));
+        () = msg![env; root setBounds:rect(5., 6., 480., 320.)];
+        let same: CGRect = msg![env; child frame];
+        assert_eq!(same, grown);
+        () = msg![env; root setAutoresizesSubviews:false];
+        () = msg![env; root setFrame:portrait];
+        let frozen: CGRect = msg![env; child frame];
+        assert_eq!(frozen, grown);
+        release(env, button);
+        release(env, child);
+        release(env, root);
+        release(env, pool);
+    }
     #[test]
     fn phase7_find_nested_controls_and_forget_detached_subtrees() {
         let env = &mut Environment::new_fake_for_test_with_thread();

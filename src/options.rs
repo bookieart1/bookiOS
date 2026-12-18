@@ -130,6 +130,7 @@ pub struct Options {
     /// Diagnostic only. Preserve landscape during conflicting launch queries.
     pub keep_launch_landscape: bool,
     pub rotate_indexed_window: bool,
+    pub resize_flexible_views: bool,
     pub objc_cxx_members: bool,
     pub weak_class_refs: bool,
     pub direct_instances: bool,
@@ -195,6 +196,7 @@ impl Default for Options {
             layout_swapped_drawable: false,
             keep_launch_landscape: false,
             rotate_indexed_window: false,
+            resize_flexible_views: false,
             objc_cxx_members: false,
             weak_class_refs: false,
             direct_instances: false,
@@ -291,6 +293,10 @@ impl Options {
         }
         if arg == "--weak-class-refs" {
             self.weak_class_refs = true;
+            return Ok(true);
+        }
+        if arg == "--resize-flexible-views" {
+            self.resize_flexible_views = true;
             return Ok(true);
         }
         if arg == "--objc-cxx-members" {
