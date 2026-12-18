@@ -151,6 +151,35 @@ pub enum DeviceOrientation {
     LandscapeLeft,
     LandscapeRight,
 }
+fn launch_art_direction(
+    first: Option<DeviceOrientation>,
+    current: DeviceOrientation,
+) -> DeviceOrientation {
+    use DeviceOrientation::{LandscapeLeft, LandscapeRight};
+    match (first, current) {
+        (Some(LandscapeLeft), LandscapeRight) => LandscapeLeft,
+        (Some(LandscapeRight), LandscapeLeft) => LandscapeRight,
+        _ => current,
+    }
+}
+
+#[test]
+fn phase26_launch_art_only_holds_opposing_landscape_during_startup() {
+    use DeviceOrientation::*;
+    let mut options = crate::options::Options::default();
+    assert!(!options.stable_launch_art);
+    assert!(options.parse_argument("--stable-launch-art").unwrap());
+    assert!(options.stable_launch_art);
+    for now in [Portrait, PortraitUpsideDown, LandscapeLeft, LandscapeRight] {
+        assert_eq!(launch_art_direction(None, now), now);
+        assert_eq!(launch_art_direction(Some(now), now), now);
+        assert_eq!(launch_art_direction(Some(Portrait), now), now);
+    }
+    assert_eq!(launch_art_direction(Some(LandscapeLeft), Portrait), Portrait);
+    assert_eq!(launch_art_direction(Some(LandscapeLeft), LandscapeRight), LandscapeLeft);
+    assert_eq!(launch_art_direction(Some(LandscapeRight), LandscapeLeft), LandscapeRight);
+}
+
 fn size_for_orientation(
     (width, height): (u32, u32),
     orientation: DeviceOrientation,
@@ -465,6 +494,7 @@ pub struct Window {
     trace_next_swap: bool,
     display_ids: display_probe::DisplayIds,
     splash_image: Option<Image>,
+    startup_art: Option<DeviceOrientation>,
     device_family: DeviceFamily,
     /// The emulated screen's size in portrait, if it's not the device family's
     /// (see [Self::fit_screen_to_device]).
@@ -690,6 +720,7 @@ impl Window {
             trace_next_swap: false,
             display_ids: Default::default(),
             splash_image: launch_image,
+            startup_art: options.stable_launch_art.then_some(device_orientation),
             device_family,
             screen_size: None,
             screen_safe_insets: (0.0, 0.0, 0.0, 0.0),
@@ -1963,11 +1994,12 @@ impl Window {
         assert!(self.splash_image.is_some());
 
         self.rebind_framebuffer();
-        self.swap_window();
+        self.swap_surface();
 
         // A bare negative texture coordinate clamps to the edge and
         // stretches one row or column across the whole launch image.
-        let coords = crate::gles::present::TextureCoordinates::launch_image(self.device_orientation);
+        let art = launch_art_direction(self.startup_art, self.device_orientation);
+        let coords = crate::gles::present::TextureCoordinates::launch_image(art);
         let (vx, vy, vw, vh) = self.gl_viewport();
         let viewport = (vx, vy + self.viewport_y_offset(), vw, vh);
 
@@ -2039,7 +2071,7 @@ impl Window {
             gl_ctx.DeleteTextures(1, &texture);
         };
 
-        self.swap_window();
+        self.swap_surface();
 
         // hold onto GL context so the image doesn't disappear, and hold
         // onto image so we can rotate later if necessary
@@ -2048,6 +2080,12 @@ impl Window {
     /// Swap front-buffer and back-buffer so the result of OpenGL rendering is
     /// presented.
     pub fn swap_window(&mut self) {
+        // Both direct and composited output end the launch-only exception.
+        self.startup_art = None;
+        self.swap_surface();
+    }
+
+    fn swap_surface(&mut self) {
         // Deliberately does NOT rebind to the internal context's renderbuffer
         // here: on iOS that would call make_internal_gl_ctx_current() and make
         // the internal GL context current right before the swap, causing SDL to

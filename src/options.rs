@@ -129,6 +129,8 @@ pub struct Options {
     pub layout_swapped_drawable: bool,
     /// Diagnostic only. Preserve landscape during conflicting launch queries.
     pub keep_launch_landscape: bool,
+    /// Diagnostic only. Hold the first landscape splash direction until game output.
+    pub stable_launch_art: bool,
     /// Diagnostic only. Treat a missing argument to plain compare: as unequal.
     pub compare_missing_string: bool,
     /// Windows experiment for launch geometry sampled before the first frame.
@@ -180,6 +182,7 @@ impl Default for Options {
             align_controller_orientation: false,
             layout_swapped_drawable: false,
             keep_launch_landscape: false,
+            stable_launch_art: false,
             compare_missing_string: false,
             #[cfg(windows)]
             layout_visible_window: false,
@@ -249,6 +252,10 @@ impl Options {
         #[cfg(windows)]
         if arg == "--compare-null-setters" {
             self.compare_null_setters = true;
+            return Ok(true);
+        }
+        if arg == "--stable-launch-art" {
+            self.stable_launch_art = true;
             return Ok(true);
         }
         if arg == "--keep-launch-landscape" {
