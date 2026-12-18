@@ -332,12 +332,12 @@ fn phase26_view_rows_follow_view_scope_only() {
     () = msg![env; image drawInRect:rect];
     assert_eq!(sample(env), opposite);
     UIGraphicsBeginImageContext(env, rect.size);
-    () = msg![env; image drawAtPoint:rect.origin];
+    () = msg![env; image drawAtPoint:(rect.origin)];
     assert_eq!(sample(env), normal);
     UIGraphicsEndImageContext(env);
     CGContextDrawImage(env, ctx, rect, cg);
     assert_eq!(sample(env), normal);
-    () = msg![env; image drawAtPoint:rect.origin];
+    () = msg![env; image drawAtPoint:(rect.origin)];
     assert_eq!(sample(env), opposite);
     env.framework_state.uikit.ui_graphics.view_context = None;
     () = msg![env; image drawInRect:rect];
