@@ -1535,6 +1535,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phase26b_animation_delegate_replacement_and_empty_commit_balance() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let a: id = msg_class![env; NSObject new];
+        let b: id = msg_class![env; NSObject new];
+        let ctx = ConstVoidPtr::null();
+        for _ in 0..10 {
+            () = msg_class![env; UIView beginAnimations:nil context:ctx];
+            () = msg_class![env; UIView setAnimationDelegate:a];
+            () = msg_class![env; UIView setAnimationDelegate:b];
+            () = msg_class![env; UIView commitAnimations];
+        }
+        release(env, pool);
+        let counts = (env.objc.get_refcount(a).get(), env.objc.get_refcount(b).get());
+        assert_eq!(counts, (1, 1));
+        release(env, a);
+        release(env, b);
+        env.mem.free(stack);
+    }
+
+    #[test]
     fn phase24_view_scale_updates_its_own_backing_layer() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let stack = env.mem.alloc(0x10000);
