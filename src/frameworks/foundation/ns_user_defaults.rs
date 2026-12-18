@@ -8,6 +8,7 @@
 //! References:
 //! - Apple's [Preferences and Settings Programming Guide](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/UserDefaults/AboutPreferenceDomains/AboutPreferenceDomains.html).
 
+use super::ns_enumerator::{fast_enumeration_helper, NSFastEnumerationState};
 use super::ns_property_list_serialization::{
     deep_immutable_property_list_snapshot, deserialize_plist_from_file_with_mutability,
     NSPropertyListMutableContainers,
@@ -20,6 +21,7 @@ use crate::objc::{
     NSZonePtr,
 };
 
+use crate::mem::MutPtr;
 use crate::Environment;
 use std::collections::HashMap;
 
@@ -590,6 +592,21 @@ pub const CLASSES: ClassExports = objc_classes! {
     let a = current_array(env, this);
     msg![env; a objectAtIndex:i]
 }
+- (NSUInteger)countByEnumeratingWithState:(MutPtr<NSFastEnumerationState>)state
+                                  objects:(MutPtr<id>)stackbuf
+                                    count:(NSUInteger)len {
+    // Reads use the current backing array. Keep the enumeration identity on
+    // the proxy, since writeback replaces the stored array.
+    let array = current_array(env, this);
+    let count: NSUInteger = msg![env; array count];
+    fast_enumeration_helper(env, this, |env, idx| {
+        if idx < count {
+            msg![env; array objectAtIndex:idx]
+        } else {
+            nil
+        }
+    }, state, stackbuf, len)
+}
 - (id)objectEnumerator {
     let a = current_array(env, this);
     msg![env; a objectEnumerator]
@@ -631,9 +648,6 @@ mod tests {
 
     #[test]
     fn phase26_defaults_proxy_enumerates_current_values_in_batches() {
-        use crate::frameworks::foundation::ns_enumerator::NSFastEnumerationState;
-        use crate::mem::MutPtr;
-
         fn collect(env: &mut Environment, proxy: id) -> Vec<id> {
             let state = env.mem.alloc_and_write(NSFastEnumerationState {
                 state: 0,
