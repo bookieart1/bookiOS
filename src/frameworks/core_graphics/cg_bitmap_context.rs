@@ -561,6 +561,16 @@ fn put_pixel(
     // gamma encoding.
     let (r, g, b, a) = if blend {
         match data.alpha_info {
+            kCGImageAlphaNone if data.color_space == kCGColorSpaceGenericGray
+                && blend_mode == kCGBlendModeNormal => {
+                // Gray samples store coverage directly. A translucent fill
+                // darkens an existing gray ramp instead of replacing it.
+                let alpha = pixel.3.clamp(0.0, 1.0);
+                let gray = gamma_encode(pixel.0) * alpha
+                    + (pixels[first_component_idx] as f32 / 255.0) * (1.0 - alpha);
+                pixels[first_component_idx] = (gray.clamp(0.0, 1.0) * 255.0).round() as u8;
+                return;
+            }
             kCGImageAlphaLast | kCGImageAlphaFirst => blend_straight(bg_pixel, pixel, blend_mode),
             kCGImageAlphaPremultipliedLast | kCGImageAlphaPremultipliedFirst => {
                 blend_premultiplied(bg_pixel, pixel, blend_mode)
@@ -1076,6 +1086,24 @@ mod blend_mode_tests {
     fn dev_249_create_image_returns_null_for_null_context() {
         let mut env = Environment::new_fake_for_test();
         assert!(CGBitmapContextCreateImage(&mut env, Ptr::null()).is_null());
+    }
+
+    #[test]
+    fn phase26_gray_fill_preserves_a_half_strength_reflection_ramp() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let data = env.mem.alloc(6);
+        env.mem.bytes_at_mut(data.cast(), 6).copy_from_slice(&[0, 11, 128, 22, 255, 33]);
+        let gray = get_static_color_space(&mut env, kCGColorSpaceGenericGray);
+        let context = CGBitmapContextCreate(&mut env, data, 1, 3, 8, 2, gray, kCGImageAlphaNone);
+        let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
+        for y in 0..3 {
+            drawer.put_pixel((0, y), (0.0, 0.0, 0.0, 0.5), true);
+        }
+        drawer.put_pixel((0, 1), (1.0, 1.0, 1.0, 0.0), true);
+        drop(drawer);
+        assert_eq!(env.mem.bytes_at(data.cast(), 6), [0, 11, 64, 22, 128, 33]);
+        crate::frameworks::core_foundation::CFRelease(&mut env, context);
+        env.mem.free(data);
     }
 
     #[test]
