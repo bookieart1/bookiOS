@@ -29,20 +29,7 @@ struct PickerInput: Decodable {
         /// Picker-only ledger grouping; it never changes guest emulation.
         let compatibility: String
     }
-    /// A choice (`choices` set) or a switch. Values are a choice's index, or
-    /// 1 for a switch that's on.
-    struct QuickOption: Decodable {
-        let label: String
-        let footer: String
-        let choices: [String]?
-        let defaultValue: Int
-        struct Comparison: Decodable {
-            let identifier: String
-            let name: String
-            let action: String
-        }
-        let tests: [Comparison]
-    }
+    typealias QuickOption = PickerQuickOption
     let apps: [App]
     let error: String?
     let wallpaperPath: String?
@@ -585,6 +572,16 @@ private func addQuestionMark(_ icon: UIImage) -> UIImage {
 
 // MARK: - Model
 
+private extension PickerExperiments {
+    func trace(_ event: String, input: PickerInput) {
+        // Use the same order as the quick-option table for the entire process.
+        let bits = input.quickOptions.filter { !$0.tests.isEmpty }
+            .map { enabled.contains($0.label) ? "1" : "0" }.joined()
+        let label = "experiment selection \(event) switches=\(bits) uptime"
+        reportPickerPerformance(input, label, performanceMicroseconds(0))
+    }
+}
+
 final class PickerModel: ObservableObject {
     let input: PickerInput
     let icons: [UIImage]
@@ -675,7 +672,8 @@ final class PickerModel: ObservableObject {
         }
     }
 
-    /// The value of each of the quick options.
+    /// Ordinary per-launch choices. Experiment slots are placeholders for
+    /// the positional bridge. PickerExperiments owns their actual state.
     @Published var quickOptionValues: [Int]
 
     @Published var headerColor = HeaderColor.saved {
@@ -761,6 +759,7 @@ final class PickerModel: ObservableObject {
             ?? 0
         gamesFolderContents = Self.contents(of: input.appsFolder)
         looseGames = Self.looseGames(beside: input.appsFolder)
+        PickerExperiments.shared.trace("picker-open", input: input)
     }
 
     /// Saves a photo as the wallpaper, in place of any other wallpaper file.
@@ -989,24 +988,20 @@ final class PickerModel: ObservableObject {
         else {
             return
         }
-        // A changed library invalidates an armed comparison.
-        let values = input.quickOptions.indices.map { i in
-            input.quickOptions[i].tests.isEmpty ? quickOptionValues[i] : 0
-        }
-        let lines = ["reload", String(page)] + values.map(String.init)
+        // The experiment selection stays in this process across reloads.
+        PickerExperiments.shared.trace("library-reload", input: input)
+        let lines = ["reload", String(page)] + quickOptionValues.map(String.init)
         result = lines.joined(separator: "\n")
     }
 
     /// Rust turns the quick option values into option arguments.
     func pick(_ app: Int) {
         markSeen(app)
-        let identifier = input.apps[app].identifier.lowercased()
-        let values = input.quickOptions.indices.map { i -> Int in
-            let tests = input.quickOptions[i].tests
-            if tests.isEmpty { return quickOptionValues[i] }
-            return tests.contains(where: { $0.identifier.lowercased() == identifier })
-                ? quickOptionValues[i] : 0
-        }
+        let experiments = PickerExperiments.shared
+        let values = experiments.launchValues(
+            input.quickOptions, ordinary: quickOptionValues, identifier: input.apps[app].identifier
+        )
+        experiments.trace("pick", input: input)
         let lines = [String(app)] + values.map(String.init)
         result = lines.joined(separator: "\n")
     }
@@ -1066,6 +1061,7 @@ final class PickerHostingController: UIHostingController<PickerView> {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
             guard let self, self.viewIfLoaded?.window?.isHidden == false, self.model.result == nil else { return }
             SceneTrace.shared.record("picker-idle")
+            PickerExperiments.shared.trace("picker-idle", input: self.model.input)
             reportPickerPerformance(self.model.input, "visible picker idle sample",
                                     performanceMicroseconds(self.performanceStartUptime))
         }
@@ -1460,6 +1456,11 @@ struct PickerView: View {
                 Text(model.importError ?? "")
             }
             .sheet(isPresented: $model.showingSettings, onDismiss: {
+                PickerExperiments.shared.trace("settings-closed", input: model.input)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak model = model] in
+                    guard let model, model.result == nil, !model.showingSettings else { return }
+                    PickerExperiments.shared.trace("five-seconds-after-settings", input: model.input)
+                }
                 if model.runDisplayProbeAfterDismissal && model.result == nil {
                     model.runDisplayProbeAfterDismissal = false
                     model.result = "display-probe"
@@ -2051,10 +2052,18 @@ struct ButtonRow: View {
     }
 }
 
-/// A standard iOS settings sheet. The options apply to the next app opened.
-/// Settings: the game options, with Theme Options on its own page.
+/// Ordinary game options apply to one launch. Experiments last until quit.
 struct SettingsView: View {
     @ObservedObject var model: PickerModel
+    @ObservedObject private var experiments = PickerExperiments.shared
+
+    private var experimentLabels: [String] {
+        PickerExperiments.labels(in: model.input.quickOptions)
+    }
+
+    private var experimentCount: String {
+        "\(experiments.enabled.count) of \(experimentLabels.count) on"
+    }
 
     var body: some View {
         NavigationStack {
@@ -2082,10 +2091,15 @@ struct SettingsView: View {
                     NavigationLink {
                         comparisonPage
                     } label: {
-                        Label("Experimental settings", systemImage: "switch.2")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Label("Experimental settings", systemImage: "switch.2")
+                            Text(experimentCount)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 } footer: {
-                    Text("For the next game only. Open a switch’s test list to see which games it applies to.")
+                    Text("Experiments stay on until you turn them off or quit iDared. Each applies only to its listed games.")
                 }
                 Section {
                     NavigationLink {
@@ -2267,14 +2281,17 @@ struct SettingsView: View {
     private var comparisonPage: some View {
         Form {
             Section {
-                Text("Play once with the switch off. Return here, turn it on, then repeat the same action with the same save and phone direction. Change one thing at a time.")
-                Text("Only listed games use each switch. Opening another game or refreshing the library clears the selection. Your saved settings stay unchanged.")
-                    .foregroundStyle(.secondary)
-                Button("Turn off all experiments") {
-                    for i in model.input.quickOptions.indices where !model.input.quickOptions[i].tests.isEmpty {
-                        model.quickOptionValues[i] = 0
-                    }
+                Text(experimentCount).font(.headline)
+                Button("Turn on all experiments") {
+                    experiments.setAll(experimentLabels, enabled: true)
                 }
+                .disabled(experiments.enabled.count == experimentLabels.count)
+                Button("Turn off all experiments") {
+                    experiments.setAll(experimentLabels, enabled: false)
+                }
+                .disabled(experiments.enabled.isEmpty)
+            } footer: {
+                Text("Only listed games use each switch. Your choices stay on between games and reset when you quit iDared. To compare results, change one switch and repeat the same action.")
             }
             ForEach(model.input.quickOptions.indices, id: \.self) { i in
                 if !model.input.quickOptions[i].tests.isEmpty {
@@ -2284,6 +2301,11 @@ struct SettingsView: View {
         }
         .navigationTitle("Experimental settings")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: experiments.enabled) { _ in
+            experiments.trace("switches-changed", input: model.input)
+        }
+        .onAppear { experiments.trace("experiments-open", input: model.input) }
+        .onDisappear { experiments.trace("experiments-closed", input: model.input) }
     }
 
     @ViewBuilder
@@ -2306,11 +2328,16 @@ struct SettingsView: View {
             }
         } else {
             Section {
-                Toggle(option.label, isOn: Binding(
-                    get: { value.wrappedValue != 0 },
-                    set: { value.wrappedValue = $0 ? 1 : 0 }
-                ))
-                if !option.tests.isEmpty {
+                if option.tests.isEmpty {
+                    Toggle(option.label, isOn: Binding(
+                        get: { value.wrappedValue != 0 },
+                        set: { value.wrappedValue = $0 ? 1 : 0 }
+                    ))
+                } else {
+                    Toggle(option.label, isOn: Binding(
+                        get: { experiments.enabled.contains(option.label) },
+                        set: { experiments.set(option.label, enabled: $0) }
+                    ))
                     Text(option.footer)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)

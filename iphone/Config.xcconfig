@@ -18,7 +18,7 @@
 // Development builds use this same canonical value for the picker, the app
 // bundle and delivered artifact names. The hosted packaging gate rejects any
 // disagreement instead of allowing a second independently maintained label.
-MARKETING_VERSION = 2.59
+MARKETING_VERSION = 2.59.1
 CURRENT_PROJECT_VERSION = 1
 
 #include? "../Local.xcconfig"

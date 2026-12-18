@@ -80,14 +80,14 @@ jobs:
           test -n "$development_version"
           test "$(grep -c '^MARKETING_VERSION = ' iphone/Config.xcconfig)" = 1
           artifact_role="${{ inputs.artifact_role }}"
-          if [[ "$GITHUB_REF" == "refs/heads/compatibility/development-2.59-display-diagnostic" ]]; then
+          if [[ "$GITHUB_REF" == "refs/heads/compatibility/development-2.59.1-display-diagnostic" ]]; then
             test "$artifact_role" = "display-diagnostic"
           fi
           case "$artifact_role" in
             replacement) artifact_suffix="" ;;
             lifecycle-diagnostic) artifact_suffix="-4GiB-lifecycle-diagnostic" ;;
             display-diagnostic)
-              test "$development_version" = "2.59"
+              test "$development_version" = "2.59.1"
               artifact_suffix="-display-diagnostic"
               ;;
             *) echo "Unsupported artifact role: $artifact_role" >&2; exit 1 ;;

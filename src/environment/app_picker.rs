@@ -2998,7 +2998,7 @@ fn comparison_games(option: &QuickOption) -> &'static [(&'static str, &'static s
     }
 }
 
-// Picker values live for one game. Ignore a selection for any unlisted bundle.
+// Each launch receives only the selected experiments for this bundle.
 // Preserve unrelated defaults and report pre-existing file overrides explicitly.
 #[cfg(any(target_os = "ios", test))]
 pub(crate) fn filter_comparisons(app_id: &str, args: &mut Vec<String>) {
@@ -3064,6 +3064,36 @@ fn phase26e_switches_reset_and_only_apply_to_listed_games() {
         assert!(quick_option_args(&values).next().is_none());
     }
     assert_eq!(count, 12);
+}
+
+#[test]
+fn phase27_all_experiments_remain_scoped_to_each_game() {
+    let mut labels = std::collections::HashSet::new();
+    let values: Vec<_> = quick_options()
+        .map(|option| {
+            if comparison_games(option).is_empty() {
+                option.default_value()
+            } else {
+                assert!(labels.insert(option.label));
+                1
+            }
+        })
+        .collect();
+    let all: Vec<_> = quick_option_args(&values).collect();
+    assert_eq!(all.len(), 12);
+    for (bundle, expected) in [
+        ("COM.TEAMPHOBIC.GRAVBOT", &["--rotate-indexed-window", "--objc-cxx-members", "--resize-flexible-views"][..]),
+        ("com.robtop.magegame", &["--limited-npot"][..]),
+        ("com.mumbojumbo.gf", &[][..]),
+        ("com.getsetgames.addicus", &[][..]),
+        ("com.teamphobic.gravbot.extra", &[][..]),
+    ] {
+        let mut args = all.clone();
+        args.push("--scale-hack=2".to_owned());
+        filter_comparisons(bundle, &mut args);
+        assert_eq!(args.pop().as_deref(), Some("--scale-hack=2"));
+        assert!(args.iter().map(String::as_str).eq(expected.iter().copied()));
+    }
 }
 
 struct QuickOptionsStuff {
