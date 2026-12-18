@@ -664,6 +664,10 @@ pub const CLASSES: ClassExports = objc_classes! {
                 TYPE_ID | TYPE_CLASS => {
                     () = msg_send(env, (this, sel, value));
                 },
+                TYPE_CHAR => {
+                    let value: i8 = msg![env; value charValue];
+                    () = msg_send(env, (this, sel, value));
+                },
                 TYPE_UCHAR => {
                     let value: u8 = msg![env; value unsignedCharValue];
                     () = msg_send(env, (this, sel, value));
@@ -726,6 +730,10 @@ pub const CLASSES: ClassExports = objc_classes! {
                         retain(env, value);
                         env.mem.write(ivar_ptr.cast(), value);
                         release(env, old);
+                    },
+                    TYPE_CHAR => {
+                        let value: i8 = msg![env; value charValue];
+                        env.mem.write(ivar_ptr.cast(), value);
                     },
                     TYPE_BOOL => {
                         let value: bool = msg![env; value boolValue];

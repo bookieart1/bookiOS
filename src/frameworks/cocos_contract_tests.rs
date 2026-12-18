@@ -557,3 +557,33 @@ fn phase24_shadow_color_lifetime_clip_and_disable() {
         env.mem.free(data);
     });
 }
+
+#[test]
+fn phase25_kvc_sets_signed_char_without_boolean_coercion() {
+    with_guest_test(|env| {
+        let class: id = msg_class![env; NSObject class];
+        let selector = env.objc.register_host_selector("setSignedByte:".into(), &mut env.mem);
+        let output = env.mem.alloc_and_write(0u32);
+        // Store the complete argument register so incorrect extension is observable.
+        let code = env.mem.alloc(16).cast::<u32>();
+        for (i, word) in [0xe59f_3004u32, 0xe583_2000, 0xe12f_ff1e, output.to_bits()]
+            .into_iter().enumerate()
+        {
+            env.mem.write(code + i as u32, word);
+        }
+        let implementation = GuestFunction::from_addr_with_thumb_bit(code.to_bits());
+        let types = env.mem.alloc_and_write_cstr(b"v12@0:4c8").cast_const();
+        let add = api(env, "_class_addMethod");
+        let added: bool = add.call_from_host(env, (class, selector, implementation, types));
+        assert!(added);
+        let object: id = msg![env; class new];
+        let key = from_rust_string(env, "signedByte".into());
+        for n in [-128i8, -1, 0, 1, 42, 127] {
+            let number: id = msg_class![env; NSNumber numberWithChar:n];
+            () = msg![env; object setValue:number forKey:key];
+            assert_eq!(env.mem.read(output), n as i32 as u32);
+        }
+        release(env, key);
+        release(env, object);
+    });
+}
