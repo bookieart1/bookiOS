@@ -31,10 +31,16 @@ impl State {
     }
 }
 
+fn single_integer_argument(types: &str) -> bool {
+    matches!(super::ns_object::method_type_tokens(types).as_slice(),
+             ['v', '@', ':', 'i' | 'I' | 'l' | 'L'])
+}
+
 struct NSOperationHostObject {
     target: id,
     selector: Option<SEL>,
     object: id,
+    argument_is_word: bool,
     invocation: id,
     /// NSBlockOperation owns a copy because the source can be a stack block.
     block: Option<CopiedBlock>,
@@ -70,6 +76,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         target: nil,
         selector: None,
         object: nil,
+        argument_is_word: false,
         invocation: nil,
         block: None,
         cancelled: false,
@@ -128,9 +135,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())removeDependency:(id)_operation {}
 
 - (())dealloc {
-    let (target, object, invocation) = {
+    let (target, object, invocation, word) = {
         let host_object = env.objc.borrow::<NSOperationHostObject>(this);
-        (host_object.target, host_object.object, host_object.invocation)
+        (host_object.target, host_object.object, host_object.invocation, host_object.argument_is_word)
     };
     let block = env
         .objc
@@ -138,7 +145,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         .block
         .take();
     release(env, target);
-    release(env, object);
+    if !word { release(env, object); }
     release(env, invocation);
     if let Some(block) = block {
         dispose_copied_block(env, block);
@@ -158,12 +165,18 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initWithTarget:(id)target selector:(SEL)selector object:(id)object {
+    // Some ARM callers pass a one-word integer in the object slot. Only
+    // classify it from the actual method, never from its address or value.
+    let word = target != nil && env.objc.class_get_method_types(
+        crate::objc::ObjC::read_isa(target, &env.mem), selector,
+    ).is_some_and(single_integer_argument);
     retain(env, target);
-    retain(env, object);
+    if !word { retain(env, object); }
     let host_object = env.objc.borrow_mut::<NSOperationHostObject>(this);
     host_object.target = target;
     host_object.selector = Some(selector);
     host_object.object = object;
+    host_object.argument_is_word = word;
     this
 }
 
@@ -177,7 +190,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         let _: () = msg![env; invocation invoke];
     } else if target != nil {
         if let Some(selector) = selector {
-            let _: () = msg_send_no_type_checking(env, (target, selector, object));
+            if host_object.argument_is_word {
+                let _: () = msg_send_no_type_checking(env, (target, selector, object.to_bits()));
+            } else {
+                let _: () = msg_send_no_type_checking(env, (target, selector, object));
+            }
         }
     }
 }
@@ -345,6 +362,37 @@ pub const CLASSES: ClassExports = objc_classes! {
 mod tests {
     use super::*;
     use crate::objc::msg_class;
+
+    #[test]
+    fn phase26c_operation_retains_objects_but_passes_integer_bits() {
+        assert!(single_integer_argument("v12@0:4i8"));
+        for t in ["v@:@", "v@:@?", "v@:q", "v@:^i", "v@:ii", "v@:{P=ii}", ""] {
+            assert!(!single_integer_argument(t));
+        }
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let target: id = msg_class![env; NSOperation new];
+        let selector = env.objc.register_host_selector("setQueuePriority:".to_owned(), &mut env.mem);
+        let op: id = msg_class![env; NSInvocationOperation alloc];
+        let word = id::from_bits(4);
+        let op: id = msg![env; op initWithTarget:target selector:selector object:word];
+        () = msg![env; op start];
+        let result: NSInteger = msg![env; target queuePriority];
+        assert_eq!(result, 4);
+        release(env, op);
+        let selector = env.objc.register_host_selector("isEqual:".to_owned(), &mut env.mem);
+        let arg: id = msg_class![env; NSObject new];
+        let op: id = msg_class![env; NSInvocationOperation alloc];
+        let op: id = msg![env; op initWithTarget:target selector:selector object:arg];
+        assert_eq!(env.objc.refcount_for_diagnostics(arg), Some(2));
+        release(env, op);
+        assert_eq!(env.objc.refcount_for_diagnostics(arg), Some(1));
+        release(env, arg);
+        release(env, target);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 
     #[test]
     fn invocation_operation_retains_and_invokes_its_invocation() {

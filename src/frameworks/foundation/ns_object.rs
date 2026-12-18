@@ -37,7 +37,7 @@ use crate::Environment;
 /// Decode the top-level Objective-C type tokens in a method encoding while
 /// ignoring stack offsets and the contents of compound types.  Old games use
 /// both compact encodings (v@:@) and offset-bearing encodings (v12@0:4i8).
-fn method_type_tokens(types: &str) -> Vec<char> {
+pub(super) fn method_type_tokens(types: &str) -> Vec<char> {
     fn skip_balanced(bytes: &[u8], index: &mut usize, open: u8, close: u8) {
         let mut depth = 1usize;
         while *index < bytes.len() && depth != 0 {
