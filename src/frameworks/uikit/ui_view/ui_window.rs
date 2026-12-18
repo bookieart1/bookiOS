@@ -162,6 +162,23 @@ fn log_startup_window_transition(
     );
 }
 
+// Interface Builder can save a design-time frame for another screen size.
+// Only an explicitly full-screen decoded window should adopt the main screen.
+fn apply_nib_screen(
+    env: &mut crate::Environment,
+    window: id,
+    resize: bool,
+    bounds: impl FnOnce(&mut crate::Environment) -> CGRect,
+) {
+    if resize {
+        let screen = bounds(env);
+        let frame: CGRect = msg![env; window frame];
+        if screen != frame {
+            () = msg![env; window setFrame:screen];
+        }
+    }
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -199,6 +216,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     // says so (UIHidden), which Interface Builder does unless it's "Visible
     // at Launch". Some games never make their window visible themselves.
     let this = msg_super![env; this initWithCoder:coder];
+    let key = ns_string::get_static_str(env, "UIResizesToFullScreen");
+    let resize: bool = msg![env; coder decodeBoolForKey:key];
+    apply_nib_screen(env, this, resize, |env| {
+        let screen: id = msg_class![env; UIScreen mainScreen];
+        msg![env; screen bounds]
+    });
 
     let state = &mut env.framework_state.uikit.ui_view.ui_window;
     state.windows.push(this);
@@ -669,6 +692,41 @@ pub const CONSTANTS: ConstantExports = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase25_nib_window_resizes_only_when_requested() {
+        use crate::frameworks::core_graphics::CGSize;
+        let env = &mut crate::Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let design = CGRect {
+            origin: CGPoint::default(),
+            size: CGSize { width: 768.0, height: 1024.0 },
+        };
+        let phone = CGRect {
+            origin: CGPoint::default(),
+            size: CGSize { width: 320.0, height: 480.0 },
+        };
+        let allocated: id = msg_class![env; UIWindow alloc];
+        let window: id = msg![env; allocated initWithFrame:design];
+        apply_nib_screen(env, window, false, |_| panic!("unexpected screen query"));
+        let untouched: CGRect = msg![env; window frame];
+        assert_eq!(untouched, design);
+        for _ in 0..2 {
+            apply_nib_screen(env, window, true, |_| phone);
+            let frame: CGRect = msg![env; window frame];
+            let bounds: CGRect = msg![env; window bounds];
+            let center: CGPoint = msg![env; window center];
+            assert_eq!(frame, phone);
+            assert_eq!(bounds, phone);
+            assert_eq!(center, CGPoint { x: 160.0, y: 240.0 });
+        }
+        () = msg![env; window release];
+        () = msg![env; pool drain];
+        env.mem.free(stack);
+    }
 
     #[test]
     fn phase20_launch_layout_is_opt_in_visible_and_once() {
