@@ -26,6 +26,9 @@ use crate::Environment;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) context_stack: Vec<CGContextRef>,
+    // Non-owning. The outer drawLayer call already pushed this context.
+    #[cfg(windows)]
+    pub(super) view_context: Option<CGContextRef>,
     image_contexts: Vec<CGContextRef>,
     focused_context_events: u8,
 }
@@ -284,5 +287,62 @@ fn phase23_pattern_background() {
     }
     UIGraphicsEndImageContext(env);
     release(env, view);
+    release(env, pool);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn phase26_view_rows_follow_view_scope_only() {
+    use crate::frameworks::core_graphics::{
+        cg_context::CGContextDrawImage, cg_image, CGPoint, CGRect,
+    };
+    use crate::objc::{msg, release};
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let source = vec![
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    let reversed = [&source[8..], &source[..8]].concat();
+    let bitmap = crate::image::Image::from_pixel_vec(source.clone(), (2, 2));
+    let cg = cg_image::from_image(env, bitmap);
+    let image: id = msg_class![env; UIImage imageWithCGImage:cg];
+    let rect = CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize { width: 2.0, height: 2.0 },
+    };
+    let sample = |env: &mut Environment| {
+        let snapshot = UIGraphicsGetImageFromCurrentImageContext(env);
+        let raw: id = msg![env; snapshot CGImage];
+        cg_image::borrow_image(&env.objc, raw).pixels().to_vec()
+    };
+    UIGraphicsBeginImageContext(env, rect.size);
+    let ctx = UIGraphicsGetCurrentContext(env);
+    assert!(!env.options.test_view_image_rows);
+    CGContextDrawImage(env, ctx, rect, cg);
+    let normal = sample(env);
+    assert_eq!(normal, source);
+    let opposite = reversed;
+    env.framework_state.uikit.ui_graphics.view_context = Some(ctx);
+    () = msg![env; image drawInRect:rect];
+    assert_eq!(sample(env), normal);
+    env.options.test_view_image_rows = true;
+    () = msg![env; image drawInRect:rect];
+    assert_eq!(sample(env), opposite);
+    UIGraphicsBeginImageContext(env, rect.size);
+    () = msg![env; image drawAtPoint:rect.origin];
+    assert_eq!(sample(env), normal);
+    UIGraphicsEndImageContext(env);
+    CGContextDrawImage(env, ctx, rect, cg);
+    assert_eq!(sample(env), normal);
+    () = msg![env; image drawAtPoint:rect.origin];
+    assert_eq!(sample(env), opposite);
+    env.framework_state.uikit.ui_graphics.view_context = None;
+    () = msg![env; image drawInRect:rect];
+    assert_eq!(sample(env), normal);
+    UIGraphicsEndImageContext(env);
+    CGImageRelease(env, cg);
     release(env, pool);
 }

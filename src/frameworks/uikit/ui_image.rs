@@ -227,7 +227,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())drawInRect:(CGRect)rect {
     let context = UIGraphicsGetCurrentContext(env);
     let image = env.objc.borrow::<UIImageHostObject>(this).cg_image;
-    CGContextDrawImage(env, context, rect, image);
+    draw_ui_image(env, context, rect, image);
 }
 
 - (())drawAtPoint:(CGPoint)point {
@@ -244,7 +244,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             height: CGImageGetHeight(env, image) as CGFloat,
         }
     };
-    CGContextDrawImage(env, context, rect, image);
+    draw_ui_image(env, context, rect, image);
 }
 
 - (())drawAsPatternInRect:(CGRect)rect {
@@ -476,4 +476,24 @@ mod tests {
         assert_eq!(image, nil);
         assert!(State::get(env).cached_images.is_empty());
     }
+}
+
+// A CGContext backed by a view is sampled in the opposite row order from
+// layer contents. Only UIImage painting inside that drawRect scope is tested.
+// A nested offscreen context, raw Quartz and GL uploads keep their own order.
+fn draw_ui_image(
+    env: &mut Environment,
+    context: crate::frameworks::core_graphics::cg_context::CGContextRef,
+    rect: CGRect,
+    image: CGImageRef,
+) {
+    #[cfg(windows)]
+    if env.options.test_view_image_rows
+        && env.framework_state.uikit.ui_graphics.view_context == Some(context)
+    {
+        use crate::frameworks::core_graphics::cg_bitmap_context;
+        cg_bitmap_context::draw_image_rows(env, context, rect, image, true);
+        return;
+    }
+    CGContextDrawImage(env, context, rect, image);
 }

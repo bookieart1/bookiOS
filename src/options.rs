@@ -143,6 +143,8 @@ pub struct Options {
     pub test_nil_scanner: bool,
     #[cfg(windows)]
     pub test_unpaired_view_commit: bool,
+    #[cfg(windows)]
+    pub test_view_image_rows: bool,
     /// Windows experiment for launch geometry sampled before the first frame.
     #[cfg(windows)]
     pub layout_visible_window: bool,
@@ -203,6 +205,8 @@ impl Default for Options {
             test_nil_scanner: false,
             #[cfg(windows)]
             test_unpaired_view_commit: false,
+            #[cfg(windows)]
+            test_view_image_rows: false,
             #[cfg(windows)]
             layout_visible_window: false,
             #[cfg(windows)]
@@ -299,6 +303,11 @@ impl Options {
         }
         if arg == "--keep-launch-landscape" {
             self.keep_launch_landscape = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--test-view-image-rows" {
+            self.test_view_image_rows = true;
             return Ok(true);
         }
         #[cfg(windows)]

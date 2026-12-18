@@ -992,6 +992,16 @@ pub(super) fn draw_image(
     rect: CGRect,
     image: CGImageRef,
 ) {
+    draw_image_rows(env, context, rect, image, false);
+}
+
+pub(crate) fn draw_image_rows(
+    env: &mut Environment,
+    context: CGContextRef,
+    rect: CGRect,
+    image: CGImageRef,
+    view_rows: bool,
+) {
     let image = cg_image::borrow_image(&env.objc, image);
 
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
@@ -1021,8 +1031,9 @@ pub(super) fn draw_image(
     drawer.paint(|drawer| {
         for ((x, y), (texel_x, texel_y)) in drawer.iter_transformed_pixels(rect) {
             let texel_x = (image_width as f32 * texel_x) as i32;
-            // Image is in top-to-bottom order, but the bitmap is bottom-to-top
-            let texel_y = (image_height as f32 * (1.0 - texel_y)) as i32;
+            // Quartz orders bitmap and image rows oppositely.
+            let sample_y = if view_rows { texel_y } else { 1.0 - texel_y };
+            let texel_y = (image_height as f32 * sample_y) as i32;
             // FIXME: might need alpha format conversion here
             if let Some(color) = image.get_pixel((texel_x, texel_y)) {
                 drawer.put_pixel((x, y), color, /* blend: */ true)
