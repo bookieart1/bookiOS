@@ -59,6 +59,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initWithString:(id)string { // NSString *
+    // A nil initializer result leaves the caller's scan output untouched.
+    // Comparison only until a historical device establishes return semantics.
+    #[cfg(windows)]
+    if string == nil && env.options.test_nil_scanner {
+        release(env, this);
+        return nil;
+    }
     assert!(string != nil);
     let string: id = msg![env; string copy]; // Same behaviour as simulator
     let len: NSUInteger = msg![env; string length];
@@ -516,4 +523,31 @@ mod tests {
         env.mem.free(output.cast());
         release(env, input);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn phase26_missing_scanner_is_opt_in_and_does_not_write_zero() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    assert!(!env.options.test_nil_scanner);
+    assert_eq!(env.options.parse_argument("--test-nil-scanner"), Ok(true));
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let scanner: id = msg_class![env; NSScanner scannerWithString:nil];
+    assert_eq!(scanner, nil);
+    let value = env.mem.alloc_and_write(0x1020304u32);
+    let ok: bool = msg![env; scanner scanHexInt:value];
+    assert!(!ok);
+    assert_eq!(env.mem.read(value), 0x1020304u32);
+    let text = crate::frameworks::foundation::ns_string::from_rust_string(env, "ff".to_owned());
+    let valid: id = msg_class![env; NSScanner scannerWithString:text];
+    let ok: bool = msg![env; valid scanHexInt:value];
+    assert!(ok);
+    assert_eq!(env.mem.read(value), 255);
+    release(env, text);
+    release(env, pool);
+    env.mem.free(value.cast());
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+    env.mem.free(stack);
 }

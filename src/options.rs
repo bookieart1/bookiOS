@@ -139,6 +139,8 @@ pub struct Options {
     pub navigation_back_control: bool,
     /// Diagnostic only. Treat a missing argument to plain compare: as unequal.
     pub compare_missing_string: bool,
+    #[cfg(windows)]
+    pub test_nil_scanner: bool,
     /// Windows experiment for launch geometry sampled before the first frame.
     #[cfg(windows)]
     pub layout_visible_window: bool,
@@ -195,6 +197,8 @@ impl Default for Options {
             stable_launch_art: false,
             navigation_back_control: false,
             compare_missing_string: false,
+            #[cfg(windows)]
+            test_nil_scanner: false,
             #[cfg(windows)]
             layout_visible_window: false,
             #[cfg(windows)]
@@ -291,6 +295,11 @@ impl Options {
         }
         if arg == "--keep-launch-landscape" {
             self.keep_launch_landscape = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--test-nil-scanner" {
+            self.test_nil_scanner = true;
             return Ok(true);
         }
         if arg == "--compare-missing-string" {
