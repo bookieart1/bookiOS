@@ -737,6 +737,79 @@ fn wcstoul(
     res
 }
 
+
+// Apple strtoll(3). Consume all valid digits even after overflow. Avoid
+// reading beyond the first non-digit (a caller can pass a bounded token).
+fn strtoll(env: &mut Environment, s: ConstPtr<u8>, end: MutPtr<MutPtr<u8>>, base: i32) -> i64 {
+    use crate::libc::errno::ERANGE;
+    if !end.is_null() {
+        env.mem.write(end, s.cast_mut());
+    }
+    if base != 0 && !(2..=36).contains(&base) {
+        set_errno(env, EINVAL);
+        return 0;
+    }
+    let mut i = 0u32;
+    let at = |idx: u32| env.mem.read(s + idx);
+    while matches!(at(i), b' ' | 9..=13) {
+        i += 1;
+    }
+    let negative = at(i) == b'-';
+    if negative || at(i) == b'+' {
+        i += 1;
+    }
+    let radix = if matches!(base, 0 | 16) && at(i) == b'0'
+        && matches!(at(i + 1), b'x' | b'X') && at(i + 2).is_ascii_hexdigit()
+    {
+        i += 2;
+        16
+    } else if base == 0 {
+        if at(i) == b'0' { 8 } else { 10 }
+    } else {
+        base as u32
+    };
+    let start = i;
+    let mut value = Some(0i64);
+    while let Some(d) = char::from(at(i)).to_digit(radix) {
+        let d = i64::from(d);
+        value = value.and_then(|n| n.checked_mul(i64::from(radix)))
+            .and_then(|n| n.checked_add(if negative { -d } else { d }));
+        i += 1;
+    }
+    if i != start && !end.is_null() {
+        env.mem.write(end, (s + i).cast_mut());
+    }
+    value.unwrap_or_else(|| {
+        set_errno(env, ERANGE);
+        if negative { i64::MIN } else { i64::MAX }
+    })
+}
+
+#[test]
+fn phase26c_strtoll_boundaries_radices_end_pointer_and_errno() {
+    use crate::libc::errno::{get_errno, ERANGE};
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    assert!(FUNCTIONS.iter().any(|(name, _)| *name == "_strtoll"));
+    let end = env.mem.alloc_and_write(MutPtr::<u8>::null());
+    for (text, base, want, consumed, err) in [
+        (" -9223372036854775808!", 10, i64::MIN, 21, 0),
+        ("9223372036854775807", 10, i64::MAX, 19, 0),
+        ("922337203685477580999x", 10, i64::MAX, 21, ERANGE),
+        ("-9223372036854775809", 10, i64::MIN, 20, ERANGE),
+        ("+0xffz", 0, 255, 5, 0), ("0x", 0, 0, 1, 0),
+        ("0778", 0, 63, 3, 0), (" z!", 36, 35, 2, 0),
+        (" -?", 10, 0, 0, 0), ("1", 37, 0, 0, EINVAL),
+    ] {
+        let s = env.mem.alloc_and_write_cstr(text.as_bytes());
+        set_errno(env, 0);
+        assert_eq!(strtoll(env, s.cast_const(), end, base), want);
+        assert_eq!(env.mem.read(end), s + consumed);
+        assert_eq!(get_errno(env), err);
+    }
+    let s = env.mem.alloc_and_write_cstr(b"-4294967297");
+    assert_eq!(strtoll(env, s.cast_const(), MutPtr::null(), 10), -4294967297);
+}
+
 fn strtoull(
     env: &mut Environment,
     str: ConstPtr<u8>,
@@ -999,6 +1072,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(strtoul(_, _, _)),
     export_c_func!(wcstoul(_, _, _)),
     export_c_func!(strtoull(_, _, _)),
+    export_c_func!(strtoll(_, _, _)),
     export_c_func!(strtol(_, _, _)),
     export_c_func!(wcstol(_, _, _)),
     export_c_func!(realpath(_, _)),
