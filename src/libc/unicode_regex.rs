@@ -152,15 +152,41 @@ fn uregex_open(
     _parse_error: MutVoidPtr,
     status: MutPtr<UErrorCode>,
 ) -> MutVoidPtr {
-    if !status.is_null() {
-        env.mem.write(status, U_ZERO_ERROR);
+    if !status.is_null() && env.mem.read(status) > 0 {
+        return MutVoidPtr::null();
     }
+    if pattern.is_null() || pattern_length < -1 || pattern_length == 0 {
+        if !status.is_null() {
+            env.mem.write(status, 1); // U_ILLEGAL_ARGUMENT_ERROR
+        }
+        return MutVoidPtr::null();
+    }
+    let len = if pattern_length == -1 {
+        let mut n = 0;
+        while env.mem.read(pattern + n) != 0 {
+            n += 1;
+        }
+        n
+    } else {
+        pattern_length as u32
+    };
 
-    // Preserve enough state to give the guest a stable, non-null opaque
-    // handle. The pattern remains owned by the caller, as in ICU.
-    let handle: MutPtr<u32> = env.mem.alloc(28).cast();
-    env.mem.write(handle + PATTERN_PTR, pattern.to_bits());
-    env.mem.write(handle + PATTERN_LEN, pattern_length.max(0) as u32);
+    // ICU copies the pattern at open. Callers can immediately reuse
+    // temporary UTF-16 buffers, while the input text supplied by setText
+    // stays borrowed. Store the pattern inline so close frees both.
+    const HEADER_WORDS: u32 = MATCH_END + 1;
+    let Some(total) = len.checked_mul(2).and_then(|n| n.checked_add(HEADER_WORDS * 4 + 2)) else {
+        if !status.is_null() {
+            env.mem.write(status, 7); // U_MEMORY_ALLOCATION_ERROR
+        }
+        return MutVoidPtr::null();
+    };
+    let handle: MutPtr<u32> = env.mem.alloc(total).cast();
+    let copy: MutPtr<UChar> = (handle + HEADER_WORDS).cast();
+    env.mem.memmove(copy.cast(), pattern.cast(), len * 2);
+    env.mem.write(copy + len, 0);
+    env.mem.write(handle + PATTERN_PTR, copy.to_bits());
+    env.mem.write(handle + PATTERN_LEN, len);
     env.mem.write(handle + FLAGS, flags);
     env.mem.write(handle + TEXT_PTR, 0);
     env.mem.write(handle + TEXT_LEN, 0);
@@ -429,6 +455,29 @@ mod lifetime_tests {
             env.mem.write(out + i as u32, ch);
         }
         (out, len as i32)
+    }
+
+    #[test]
+    fn phase28_icu_pattern_boundaries_and_preexisting_errors() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let (buf, _) = input(env, "a(b)");
+        let status = env.mem.alloc_and_write(3i32);
+        let open = |env: &mut Environment, len| {
+            uregex_open(env, buf.cast_const(), len, 0, MutVoidPtr::null(), status)
+        };
+        assert!(open(env, 4).is_null());
+        assert_eq!(env.mem.read(status), 3);
+        for (len, expected) in [(-2, 1), (0, 1), (i32::MAX, 7)] {
+            env.mem.write(status, 0);
+            assert!(open(env,len).is_null());
+            assert_eq!(env.mem.read(status), expected);
+        }
+        env.mem.write(status, 0);
+        let handle = open(env, 1);
+        assert_eq!(uregex_groupCount(env, handle, status), 0);
+        uregex_close(env, handle);
+        env.mem.free(status.cast());
+        env.mem.free(buf.cast());
     }
 
     #[test]
