@@ -727,6 +727,29 @@ pub fn CGContextConcatCTM(
     let host_obj = env.objc.borrow_mut::<CGContextHostObject>(context);
     host_obj.transform = transform.concat(host_obj.transform);
 }
+// Intersect the frozen device-space bounds before converting back into
+// current user space. Conservative for nonrectangular or rotated clips.
+fn CGContextGetClipBoundingBox(env: &mut Environment, context: CGContextRef) -> CGRect {
+    let mut right = cg_bitmap_context::CGBitmapContextGetWidth(env, context) as CGFloat;
+    let mut top = CGBitmapContextGetHeight(env, context) as CGFloat;
+    let (mut left, mut bottom) = (0.0f32, 0.0f32);
+    let state = env.objc.borrow::<CGContextHostObject>(context);
+    for clip in &state.clip_paths {
+        let b = clip.bounds;
+        left = left.max(b.origin.x);
+        bottom = bottom.max(b.origin.y);
+        right = right.min(b.origin.x + b.size.width);
+        top = top.min(b.origin.y + b.size.height);
+    }
+    if right <= left || top <= bottom {
+        return super::cg_geometry::CGRectNull;
+    }
+    state.transform.invert().apply_to_rect(CGRect {
+        origin: CGPoint { x: left, y: bottom },
+        size: CGSize { width: right-left, height: top-bottom },
+    })
+}
+
 pub fn CGContextGetCTM(env: &mut Environment, context: CGContextRef) -> CGAffineTransform {
     let res = env.objc.borrow::<CGContextHostObject>(context).transform;
     log_dbg!("CGContextGetCTM() => {:?}", res);
@@ -1095,6 +1118,25 @@ mod dev_246_graphics_state_tests {
         assert!(pixels.chunks(64).all(|row| row[..10].iter().all(|a| *a == 0)));
         CGContextRelease(env, ctx);
         env.mem.free(glyphs.cast());
+        env.mem.free(data);
+    }
+
+    #[test]
+    fn phase28_clip_bounds_follow_saved_device_clip_and_current_user_space() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.alloc(32);
+        let ctx = CGBitmapContextCreate(env, data, 8, 4, 8, 8, Ptr::null(), kCGImageAlphaOnly);
+        let rect = |x,y,width,height| CGRect { origin: CGPoint{x,y}, size: CGSize{width,height} };
+        assert_eq!(CGContextGetClipBoundingBox(env, ctx), rect(0.,0.,8.,4.));
+        CGContextSaveGState(env, ctx);
+        CGContextClipToRect(env, ctx, rect(2.,1.,10.,2.));
+        CGContextScaleCTM(env, ctx, 2.,1.);
+        assert_eq!(CGContextGetClipBoundingBox(env, ctx), rect(1.,1.,3.,2.));
+        CGContextClipToRect(env, ctx, rect(4.,0.,1.,2.));
+        assert_eq!(CGContextGetClipBoundingBox(env, ctx), crate::frameworks::core_graphics::cg_geometry::CGRectNull);
+        CGContextRestoreGState(env, ctx);
+        assert_eq!(CGContextGetClipBoundingBox(env, ctx), rect(0.,0.,8.,4.));
+        CGContextRelease(env, ctx);
         env.mem.free(data);
     }
 
@@ -1726,6 +1768,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGContextClipToRect(_, _)),
     export_c_func!(CGContextClipToMask(_, _, _)),
     export_c_func!(CGContextConcatCTM(_, _)),
+    export_c_func!(CGContextGetClipBoundingBox(_)),
     export_c_func!(CGContextGetCTM(_)),
     export_c_func!(CGContextGetUserSpaceToDeviceSpaceTransform(_)),
     export_c_func!(CGContextRotateCTM(_, _)),
