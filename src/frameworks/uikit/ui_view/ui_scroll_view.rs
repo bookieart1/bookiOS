@@ -317,12 +317,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     todo_objc_setter!(this, style);
 }
 
-- (bool)isClipsToBounds {
-    // TODO: Remove once clips to bounds is implemented properly
-    // and use "true" as the default value.
-    true
-}
-
 - (())touchesMoved:(id)touches // NSSet* of UITouch*
          withEvent:(id)_event { // UIEvent*
     let scroll_enabled: bool = msg![env; this scrollEnabled];
@@ -594,5 +588,34 @@ fn phase24_zoom_positions_content_and_clamps_edges() {
     release(env, child);
     release(env, scroll);
     release(env, pool);
+    env.mem.free(stack);
+}
+
+#[test]
+fn phase28_clips_to_bounds_drives_layer_and_scroll_defaults() {
+    use crate::objc::{msg_class, release};
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let plain: id = msg_class![env; UIView new];
+    let scroll: id = msg_class![env; UIScrollView new];
+    for (view, initial) in [(plain, false), (scroll, true)] {
+        let layer: id = msg![env; view layer];
+        let masked: bool = msg![env; layer masksToBounds];
+        assert_eq!(masked, initial);
+        for expected in [initial, !initial, initial] {
+            () = msg![env; view setClipsToBounds:expected];
+            let clipped: bool = msg![env; view clipsToBounds];
+            let masked: bool = msg![env; layer masksToBounds];
+            assert_eq!((clipped, masked), (expected, expected));
+        }
+        let changed = !initial;
+        () = msg![env; layer setMasksToBounds:changed];
+        let clipped: bool = msg![env; view clipsToBounds];
+        assert_eq!(clipped, changed);
+        release(env, view);
+    }
+    () = msg![env; pool drain];
     env.mem.free(stack);
 }

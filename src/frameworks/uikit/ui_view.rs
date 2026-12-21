@@ -373,6 +373,16 @@ fn init_common(env: &mut Environment, this: id) -> id {
     () = msg![env; layer setOpaque:true];
 
     env.objc.borrow_mut::<UIViewHostObject>(this).layer = layer;
+    // Scroll containers clip by default, including subclasses initialized
+    // from a nib. Avoid sending an overridable setter during initialization.
+    let mut host = env.objc.get_host_object(this);
+    while let Some(object) = host {
+        if object.as_any().is::<ui_scroll_view::UIScrollViewHostObject>() {
+            () = msg![env; layer setMasksToBounds:true];
+            break;
+        }
+        host = object.as_superclass();
+    }
 
     env.framework_state.uikit.ui_view.views.push(this);
 
@@ -1216,11 +1226,17 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; layer setHidden:hidden]
 }
 
+- (bool)clipsToBounds {
+    let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
+    msg![env; layer masksToBounds]
+}
 - (bool)isClipsToBounds {
-    false
+    let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
+    msg![env; layer masksToBounds]
 }
 - (())setClipsToBounds:(bool)clips {
-    todo_objc_setter!(this, clips);
+    let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
+    () = msg![env; layer setMasksToBounds:clips];
 }
 
 - (bool)isOpaque {
