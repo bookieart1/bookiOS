@@ -70,6 +70,7 @@ pub const kAudioFileReadPermission: AudioFilePermissions = 1;
 
 /// Usually a FourCC.
 type AudioFileTypeID = u32;
+const kAudioFileWAVEType: AudioFileTypeID = fourcc(b"WAVE");
 const kAudioFileCAFType: AudioFileTypeID = fourcc(b"caff");
 const kAudioFileAAC_ADTSType: AudioFileTypeID = fourcc(b"adts");
 const kAUdioFileAIFFType: AudioFileTypeID = fourcc(b"AIFF");
@@ -107,7 +108,7 @@ pub fn AudioFileOpenURL(
         }
         // ADTS already has a byte-level detector in audio::sniff_file_type.
         // The caller's hint alone does not prove that the file can be decoded.
-        kAudioFileAAC_ADTSType => {}
+        kAudioFileAAC_ADTSType | kAudioFileWAVEType => {}
         kAUdioFileAIFFType => {
             log!("Ignoring 'AIFF' file type hint for AudioFileOpenURL()");
         }
@@ -681,7 +682,7 @@ pub(crate) fn guest_audio_file_read_from_vec(
 }
 
 #[test]
-fn phase26_adts_hint_does_not_create_a_handle_for_missing_data() {
+fn phase28_wav_and_adts_hints_do_not_create_handles_for_missing_data() {
     use crate::frameworks::foundation::ns_string::from_rust_string;
     use crate::objc::{id, msg, msg_class, release};
     let env = &mut Environment::new_fake_for_test_with_thread();
@@ -694,7 +695,7 @@ fn phase26_adts_hint_does_not_create_a_handle_for_missing_data() {
     assert!(!url.is_null());
     let out = env.mem.alloc(4).cast::<AudioFileID>();
     let mut results = Vec::new();
-    for hint in [0, kAudioFileCAFType, kAUdioFileAIFFType, 0x61647473] {
+    for hint in [0, kAudioFileCAFType, kAUdioFileAIFFType, kAudioFileWAVEType, 0x61647473] {
         let status = AudioFileOpenURL(env, url, kAudioFileReadPermission, hint, out);
         assert_ne!(status, 0);
         results.push(status);
