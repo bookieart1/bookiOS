@@ -222,6 +222,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     deserialize_plist_from_file(env, &path, /* array_expected: */ true)
 }
 
+- (bool)writeToURL:(id)url
+        atomically:(bool)atomically {
+    if url == nil {
+        return false;
+    }
+    let is_file: bool = msg![env; url isFileURL];
+    if !is_file {
+        return false;
+    }
+    let path: id = msg![env; url path];
+    if path == nil {
+        return false;
+    }
+    msg![env; this writeToFile:path atomically:atomically]
+}
+
 - (bool)writeToFile:(id)path // NSString*
          atomically:(bool)atomically {
     let error_desc: MutPtr<id> = Ptr::null();
@@ -1551,6 +1567,62 @@ fn collect_nil_terminated_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn phase28_array_url_writer_round_trip_and_replace() {
+        let host = std::env::temp_dir().join(format!(
+            "phase28-url-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&host).unwrap();
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        *env.fs = crate::fs::Fs::new_fake_fs_with_writable_host_root(&host);
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let path = ns_string::get_static_str(env, "/level list.plist");
+        let url: id = msg_class![env; NSURL fileURLWithPath:path];
+        let value = ns_string::get_static_str(env, "first");
+        let fixed: id = msg_class![env; NSArray arrayWithObject:value];
+        let editable: id = msg_class![env; NSMutableArray arrayWithObject:value];
+        () = msg![env; editable addObject:value];
+        for (array, atomic, expected) in [(fixed, false, 1u32), (editable, true, 2u32)] {
+            let saved: bool = msg![env; array writeToURL:url atomically:atomic];
+            assert!(saved);
+            let loaded: id = msg_class![env; NSArray arrayWithContentsOfURL:url];
+            let count: u32 = msg![env; loaded count];
+            assert_eq!(count, expected);
+            let first: id = msg![env; loaded objectAtIndex:0u32];
+            assert_eq!(ns_string::to_rust_string(env, first), "first");
+        }
+        () = msg![env; pool drain];
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+        std::fs::remove_file(host.join("level list.plist")).unwrap();
+        std::fs::remove_dir(host).unwrap();
+    }
+
+    #[test]
+    fn phase28_array_url_writer_rejects_nil_and_remote_for_both_classes() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let text = ns_string::get_static_str(env, "https://example.invalid/levels.plist");
+        let url: id = msg_class![env; NSURL URLWithString:text];
+        assert_ne!(url, nil);
+        let fixed: id = msg_class![env; NSArray array];
+        let editable: id = msg_class![env; NSMutableArray array];
+        for array in [fixed, editable] {
+            assert_ne!(array, nil);
+            for destination in [nil, url] {
+                for atomic in [true, false] {
+                    let ok: bool = msg![env; array writeToURL:destination atomically:atomic];
+                    assert!(!ok);
+                }
+            }
+        }
+        () = msg![env; pool drain];
+    }
 
     #[test]
     fn phase28_collection_kvc_dispatches_to_members_and_preserves_lifetime() {
