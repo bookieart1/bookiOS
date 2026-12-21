@@ -23,7 +23,7 @@ pub struct State {
     main_queue: MutVoidPtr,
     global_queues: HashMap<i32, MutVoidPtr>,
     copied_blocks: HashMap<u32, OwnedBlock>,
-    synchronous_queue_stack: Vec<MutVoidPtr>,
+    synchronous_queue_stack: Vec<(usize, MutVoidPtr)>,
 }
 
 struct OwnedBlock {
@@ -288,7 +288,7 @@ fn dispatch_get_global_queue(
     queue
 }
 
-fn dispatch_retain(env: &mut Environment, object: MutVoidPtr) {
+pub(crate) fn dispatch_retain(env: &mut Environment, object: MutVoidPtr) {
     if object.is_null() {
         return;
     }
@@ -302,7 +302,7 @@ fn dispatch_retain(env: &mut Environment, object: MutVoidPtr) {
         .write(queue + QUEUE_RETAIN_COUNT_OFFSET, count.checked_add(1).unwrap());
 }
 
-fn dispatch_release(env: &mut Environment, object: MutVoidPtr) {
+pub(crate) fn dispatch_release(env: &mut Environment, object: MutVoidPtr) {
     if object.is_null() {
         return;
     }
@@ -332,47 +332,68 @@ pub(crate) fn invoke_block_synchronously(env: &mut Environment, block: MutPtr<Bl
     () = invoke.call_from_host(env, (block.cast_void(),));
 }
 
-fn dispatch_async(env: &mut Environment, _queue: MutVoidPtr, block: MutPtr<BlockLiteral>) {
+// Queue identity belongs to the guest thread currently executing work.
+// Guest threads may yield inside a block, even on a single host CPU.
+fn dispatch_get_current_queue(env: &mut Environment) -> MutVoidPtr {
+    let tid = env.current_thread;
+    if let Some((_, queue)) = env.libc_state.dispatch.synchronous_queue_stack
+        .iter().rev().find(|(owner, _)| *owner == tid) {
+        return *queue;
+    }
+    if tid == 0 {
+        get_main_queue(env)
+    } else {
+        dispatch_get_global_queue(env, 0, 0)
+    }
+}
+
+pub(crate) fn is_main_queue(env: &Environment, queue: MutVoidPtr) -> bool {
+    queue.is_null() || queue == env.libc_state.dispatch.main_queue
+}
+
+pub(crate) fn with_queue(env: &mut Environment, queue: MutVoidPtr, work: impl FnOnce(&mut Environment)) {
+    let tid = env.current_thread;
+    // Synchronous dispatch borrows the queue for the duration of this call.
+    // The deferred Bluetooth caller holds its own reference.
+    env.libc_state.dispatch.synchronous_queue_stack.push((tid, queue));
+    work(env);
+    assert_eq!(tid, env.current_thread);
+    let stack = &mut env.libc_state.dispatch.synchronous_queue_stack;
+    let i = stack.iter().rposition(|(owner, _)| *owner == tid).unwrap();
+    assert_eq!(stack.remove(i), (tid, queue));
+}
+
+fn dispatch_async(env: &mut Environment, queue: MutVoidPtr, block: MutPtr<BlockLiteral>) {
     // A full GCD implementation needs to copy stack blocks and schedule them
     // on a queue. Until that machinery exists, invoking before this function
     // returns is the safest lifetime-correct fallback: captured stack data is
     // still valid, and callers still get the work performed.
     log_once!("TODO: dispatch_async executes its block synchronously");
-    invoke_block_synchronously(env, block);
+    with_queue(env, queue, |env| invoke_block_synchronously(env, block));
 }
 
 fn dispatch_sync(env: &mut Environment, queue: MutVoidPtr, block: MutPtr<BlockLiteral>) {
     assert!(!queue.is_null());
     assert_eq!(env.mem.read(queue.cast::<u32>()), QUEUE_MAGIC);
     assert!(
-        !env
+        env.libc_state.dispatch.global_queues.values().any(|q| *q == queue) || !env
             .libc_state
             .dispatch
             .synchronous_queue_stack
-            .contains(&queue),
+            .contains(&(env.current_thread, queue)),
         "dispatch_sync to the currently executing serial queue would deadlock"
     );
 
     // The bounded dispatch implementation executes queue work cooperatively
     // on the calling guest thread. A synchronous block therefore needs no
     // copy: its stack captures remain valid until this function returns.
-    env.libc_state
-        .dispatch
-        .synchronous_queue_stack
-        .push(queue);
-    invoke_block_synchronously(env, block);
-    let popped = env
-        .libc_state
-        .dispatch
-        .synchronous_queue_stack
-        .pop();
-    assert_eq!(popped, Some(queue));
+    with_queue(env, queue, |env| invoke_block_synchronously(env, block));
 }
 
 fn dispatch_group_async(
     env: &mut Environment,
     _group: MutVoidPtr,
-    _queue: MutVoidPtr,
+    queue: MutVoidPtr,
     block: MutPtr<BlockLiteral>,
 ) {
     // Running the block before returning also gives the minimal group
@@ -381,7 +402,7 @@ fn dispatch_group_async(
     // dispatch_async's lifetime-safe fallback until real queue scheduling is
     // implemented.
     log_once!("TODO: dispatch_group_async executes its block synchronously");
-    invoke_block_synchronously(env, block);
+    with_queue(env, queue, |env| invoke_block_synchronously(env, block));
 }
 
 fn dispatch_once(env: &mut Environment, predicate: MutPtr<i32>, block: MutPtr<BlockLiteral>) {
@@ -529,6 +550,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(dispatch_queue_create(_, _)),
     export_c_func!(dispatch_group_create()),
     export_c_func!(dispatch_get_global_queue(_, _)),
+    export_c_func!(dispatch_get_current_queue()),
     export_c_func!(dispatch_retain(_)),
     export_c_func!(dispatch_release(_)),
     export_c_func!(dispatch_async(_, _)),
@@ -564,6 +586,31 @@ mod tests {
             }
         }
         panic!("dispatch guest fixture exceeded its yield budget");
+    }
+
+    #[test]
+    fn phase28_queue_identity_survives_nested_and_interleaved_guest_work() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let main = get_main_queue(env);
+        let global = dispatch_get_global_queue(env, 0, 0);
+        let serial = new_queue_object(env, false);
+        assert_eq!(dispatch_get_current_queue(env), main);
+        with_queue(env, serial, |env| {
+            assert_eq!(dispatch_get_current_queue(env), serial);
+            with_queue(env, global, |env| assert_eq!(dispatch_get_current_queue(env), global));
+            assert_eq!(dispatch_get_current_queue(env), serial);
+            env.current_thread = 1;
+            assert_eq!(dispatch_get_current_queue(env), global);
+            with_queue(env, main, |env| {
+                env.current_thread = 0;
+                assert_eq!(dispatch_get_current_queue(env), serial);
+                env.current_thread = 1;
+                assert_eq!(dispatch_get_current_queue(env), main);
+            });
+            env.current_thread = 0;
+        });
+        assert_eq!(dispatch_get_current_queue(env), main);
+        dispatch_release(env, serial);
     }
 
     #[test]
@@ -877,7 +924,7 @@ mod tests {
         env.libc_state
             .dispatch
             .synchronous_queue_stack
-            .push(queue);
+            .push((env.current_thread, queue));
         let block = MutPtr::<BlockLiteral>::null();
         dispatch_sync(&mut env, queue, block);
     }
