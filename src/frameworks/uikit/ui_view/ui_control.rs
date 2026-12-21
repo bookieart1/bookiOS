@@ -55,6 +55,10 @@ pub(super) struct UIControlHostObject {
     /// `UITouch*` of the touch currently being tracked, [nil] if none
     tracked_touch: id,
     tracking: bool,
+    // Pinned only during a touch on a direct child of a scroll view.
+    pan_parent: id,
+    pan_anchor: CGPoint,
+    pan_started: bool,
     /// See `addTarget:action:forControlEvents:`. The target is a weak
     /// reference!
     action_targets: Vec<(id, SEL, UIControlEvents)>,
@@ -71,6 +75,9 @@ impl Default for UIControlHostObject {
             contentVerticalAlignment: UIControlContentVerticalAlignmentCenter,
             tracked_touch: nil,
             tracking: false,
+            pan_parent: nil,
+            pan_anchor: CGPoint::default(),
+            pan_started: false,
             action_targets: Vec::new(),
         }
     }
@@ -83,6 +90,38 @@ const UIControlStateDisabled: UIControlState = 1 << 1;
 const UIControlStateSelected: UIControlState = 1 << 2;
 #[allow(dead_code)]
 const UIControlStateFocused: UIControlState = 1 << 3;
+
+// Opt-in experiment. Observe a direct button child of a scrolling container.
+// The UITouch keeps its original view even after control cancellation.
+fn scroll_parent(env: &Environment, this: id) -> Option<id> {
+    use super::ui_scroll_view::UIScrollViewHostObject;
+    if !env.options.test_button_pan ||
+        !env.objc.get_host_object(this)?.as_any().is::<ui_button::UIButtonHostObject>() {
+        return None;
+    }
+    let parent = env.objc.borrow::<super::UIViewHostObject>(this).superview;
+    if parent != nil && env.objc.get_host_object(parent)?.as_any().is::<UIScrollViewHostObject>() {
+        Some(parent)
+    } else {None}
+}
+
+fn end_button_pan(env: &mut Environment, this: id, touches: id, event: id, cancelled: bool) -> bool {
+    let host = env.objc.borrow_mut::<UIControlHostObject>(this);
+    let parent = std::mem::take(&mut host.pan_parent);
+    if parent == nil {return false;}
+    let started = std::mem::take(&mut host.pan_started);
+    if started {
+        let touch = std::mem::take(&mut host.tracked_touch);
+        release(env,touch);
+        if cancelled || scroll_parent(env,this)!=Some(parent) {
+            ()=msg![env; parent touchesCancelled:touches withEvent:event];
+        } else {
+            ()=msg![env; parent touchesEnded:touches withEvent:event];
+        }
+    }
+    release(env,parent);
+    started
+}
 
 /// Returns whether there were any actions to send.
 pub(super) fn send_actions(
@@ -133,6 +172,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         contentHorizontalAlignment: _,
         contentVerticalAlignment: _,
         tracking: _,
+        pan_parent,
+        pan_anchor: _,
+        pan_started: _,
         action_targets: _, // targets are weak references, nothing to do
         tracked_touch,
     } = std::mem::take(env.objc.borrow_mut(this));
@@ -141,6 +183,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<UIControlHostObject>(this).superclass = superclass;
 
     release(env, tracked_touch);
+    release(env, pan_parent);
 
     msg_super![env; this dealloc]
 }
@@ -242,6 +285,16 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
+    if env.options.test_button_pan {
+        end_button_pan(env,this,nil,event,true);
+        if let Some(parent) = scroll_parent(env,this) {
+            retain(env,parent);
+            let pos: CGPoint = msg![env; touch locationInView:parent];
+            let button = env.objc.borrow_mut::<UIControlHostObject>(this);
+            button.pan_anchor = pos;
+            button.pan_parent = parent;
+        }
+    }
     retain(env, touch);
     let host_obj = env.objc.borrow_mut::<UIControlHostObject>(this);
     host_obj.tracking = true;
@@ -267,7 +320,44 @@ pub const CLASSES: ClassExports = objc_classes! {
     if tracked_touch != touch {
         return;
     }
+    let parent = env.objc.borrow::<UIControlHostObject>(this).pan_parent;
+    if parent != nil {
+        use crate::frameworks::core_graphics::{CGRect, CGSize};
+        let host = env.objc.borrow::<UIControlHostObject>(this);
+        let anchor = host.pan_anchor;
+        let started = host.pan_started;
+        if scroll_parent(env,this) != Some(parent) {
+            if started { return; }
+            end_button_pan(env,this,touches,event,true);
+        } else {
+            let current: CGPoint = msg![env; touch locationInView:parent];
+            let delta = ((current.x-anchor.x).abs(),(current.y-anchor.y).abs());
+            let bounds: CGRect = msg![env; parent bounds];
+            let size: CGSize = msg![env; parent contentSize];
+            let eligible = (size.height>bounds.size.height && delta.1>delta.0 && delta.1>=10.)
+                || (size.width>bounds.size.width && delta.0>delta.1 && delta.0>=10.);
+            let enabled:bool = msg![env; parent isScrollEnabled];
+            let can_cancel:bool = msg![env; parent canCancelContentTouches];
+            let delays:bool = msg![env; parent delaysContentTouches];
+            if started || (eligible && enabled && can_cancel && delays) {
+                if !started {
+                    let host = env.objc.borrow_mut::<UIControlHostObject>(this);
+                    host.pan_started=true;
+                    host.tracking=false;
+                    ()=msg![env;this cancelTrackingWithEvent:event];
+                    ()=msg![env;this setHighlighted:false];
+                    send_actions(env,this,event,1<<8);
+                }
+                if env.objc.borrow::<UIControlHostObject>(this).tracked_touch==touch
+                    && scroll_parent(env,this)==Some(parent) {
+                    ()=msg![env;parent touchesMoved:touches withEvent:event];
+                }
+                return;
+            }
+        }
+    }
     if !msg![env; this continueTrackingWithTouch:touch withEvent:event] {
+        end_button_pan(env,this,touches,event,true);
         release(env, tracked_touch);
         env.objc.borrow_mut::<UIControlHostObject>(this).tracked_touch = nil;
         env.objc.borrow_mut::<UIControlHostObject>(this).tracking = false;
@@ -292,6 +382,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     let touch: id = msg![env; touches anyObject];
     let tracked_touch = env.objc.borrow::<UIControlHostObject>(this).tracked_touch;
     if tracked_touch != touch {
+        return;
+    }
+    if env.options.test_button_pan && end_button_pan(env,this,touches,event,false) {
         return;
     }
     () = msg![env; this endTrackingWithTouch:touch withEvent:event];

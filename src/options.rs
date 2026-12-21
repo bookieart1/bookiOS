@@ -144,6 +144,7 @@ pub struct Options {
     pub test_mutable_split: bool,
     pub test_array_file: bool,
     pub test_nil_scanner: bool,
+    pub test_button_pan: bool,
     #[cfg(windows)]
     pub test_unpaired_view_commit: bool,
     #[cfg(windows)]
@@ -209,6 +210,7 @@ impl Default for Options {
             test_mutable_split: false,
             test_array_file: false,
             test_nil_scanner: false,
+            test_button_pan: false,
             #[cfg(windows)]
             test_unpaired_view_commit: false,
             #[cfg(windows)]
@@ -332,6 +334,10 @@ impl Options {
         }
         if arg == "--test-nil-scanner" {
             self.test_nil_scanner = true;
+            return Ok(true);
+        }
+        if arg == "--test-button-pan" {
+            self.test_button_pan = true;
             return Ok(true);
         }
         if arg == "--test-array-file" {

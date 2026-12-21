@@ -2941,6 +2941,17 @@ const QUICK_OPTIONS: &[QuickOption] = &[
         },
         desktop_only: false,
     },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Scroll by dragging a menu button",
+        footer: "Lets a swipe move the list even when your finger starts on a button. A small slip may cancel a tap.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--test-button-pan"),
+            off: None,
+        },
+        desktop_only: false,
+    },
     QuickOption {
         label: "Fullscreen (override)",
         footer: "",
@@ -3032,6 +3043,9 @@ fn comparison_games(option: &QuickOption) -> &'static [(&'static str, &'static s
         "--test-nil-scanner" => &[
             ("com.tayasui.catagugl", "CataGugl", "Keep missing text on. Try a first throw, go back to the menu, throw again and check the high score. A saved score may hide the original problem."),
         ],
+        "--test-button-pan" => &[
+            ("com.iugo.Pinball", "Freeballin’", "Keep the missing text option on. Choose Score Attack. Swipe up on Dreams & Nightmares, then tap Neometric. Check that the swipe itself never picks a table."),
+        ],
         "--test-array-file" => &[
             ("com.xmgstudio.cannoncadets", "Cannon Cadets", "With an existing save, look for Crash Landing. Enter a level and return. Reopen the game and compare your progress."),
         ],
@@ -3083,6 +3097,7 @@ pub(crate) fn log_comparisons(app_id: &str, args: &[String], opts: &Options) {
     trace!("--limited-npot", limited_npot);
     trace!("--stable-launch-art", stable_launch_art);
     trace!("--test-mutable-split", test_mutable_split);
+    trace!("--test-button-pan", test_button_pan);
     trace!("--test-array-file", test_array_file);
     trace!("--test-nil-scanner", test_nil_scanner);
 }
@@ -3114,7 +3129,7 @@ fn phase26e_switches_reset_and_only_apply_to_listed_games() {
         values[i] = 2;
         assert!(quick_option_args(&values).next().is_none());
     }
-    assert_eq!(count, 15);
+    assert_eq!(count, 16);
 }
 
 #[test]
@@ -3131,10 +3146,12 @@ fn phase27_all_experiments_remain_scoped_to_each_game() {
         })
         .collect();
     let all: Vec<_> = quick_option_args(&values).collect();
-    assert_eq!(all.len(), 15);
+    assert_eq!(all.len(), 16);
     for (bundle, expected) in [
         ("com.backflipstudios.ninjump", &["--objc-cxx-members"][..]),
         ("com.backflipstudios.ragdollblaster3", &["--objc-cxx-members"][..]),
+        ("com.iugo.Pinball", &["--compare-missing-string", "--test-button-pan"][..]),
+        ("com.iugo.Pinball.other", &[][..]),
         ("com.backflipstudios.other", &[][..]),
         ("COM.TEAMPHOBIC.GRAVBOT", &["--rotate-indexed-window", "--objc-cxx-members", "--resize-flexible-views"][..]),
         ("com.robtop.magegame", &["--limited-npot"][..]),

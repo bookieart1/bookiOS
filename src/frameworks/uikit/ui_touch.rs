@@ -801,6 +801,99 @@ mod phase1_ownership {
         release(env,touch);
     }
     #[test]
+    fn phase28_button_pan_cannot_jump_between_scroll_views() {
+        let (mut e,_,root) = setup();
+        let env=&mut e;
+        env.options.test_button_pan=true;
+        let one:id=msg_class![env;UIScrollView new];
+        let two:id=msg_class![env;UIScrollView new];
+        let button:id=msg_class![env;UIButton new];
+        let frame=CGRect{origin:CGPoint::default(),size:CGSize{width:200.,height:100.}};
+        for scroll in [two,one] {
+            ()=msg![env;scroll setFrame:frame];
+            ()=msg![env;root addSubview:scroll];
+            ()=msg![env;scroll setContentSize:(CGSize{width:200.,height:360.})];
+        }
+        ()=msg![env;button setFrame:frame];
+        ()=msg![env;one addSubview:button];
+        let refs=env.objc.get_refcount(one);
+        let at=|y|HashMap::from([(FingerId::Touch(7),(80.,y))]);
+        handle_event(env,Event::TouchesDown(at(80.)));
+        handle_event(env,Event::TouchesMove(at(60.)));
+        let dragging:bool=msg![env;one isDragging];
+        assert!(dragging);
+        ()=msg![env;two addSubview:button];
+        handle_event(env,Event::TouchesMove(at(40.)));
+        handle_event(env,Event::TouchesUp(at(40.)));
+        for scroll in [one,two] {
+            let moving:bool=msg![env;scroll isDragging];
+            assert!(!moving);
+        }
+        let offset:CGPoint=msg![env;two contentOffset];
+        assert_eq!(offset,CGPoint::default());
+        assert_eq!(env.objc.get_refcount(one),refs);
+        release(env,button);
+        for scroll in [one,two] {
+            ()=msg![env;scroll removeFromSuperview];
+            release(env,scroll);
+            assert!(env.objc.get_host_object(scroll).is_none());
+        }
+    }
+
+    #[test]
+    fn phase28_button_drag_scrolls_without_changing_the_original_hit_view() {
+        for (enabled, cancel, delayed, distance, expect_pan) in [
+            (true,true,true,30.,true),
+            (true,true,true,2.,false),
+            (true,false,true,30.,false),
+            (true,true,false,30.,false),
+            (false,true,true,30.,false),
+        ] {
+            let (mut e,_,root) = setup();
+            let env = &mut e;
+            env.options.test_button_pan = true;
+            let scroll: id = msg_class![env; UIScrollView new];
+            let button: id = msg_class![env; UIButton new];
+            let frame = CGRect { origin: CGPoint::default(), size: CGSize { width:200.,height:100. } };
+            () = msg![env; scroll setFrame:frame];
+            () = msg![env; button setFrame:frame];
+            () = msg![env; root addSubview:scroll];
+            () = msg![env; scroll addSubview:button];
+            () = msg![env; scroll setContentSize:(CGSize { width:200.,height:240. })];
+            () = msg![env; scroll setScrollEnabled:enabled];
+            () = msg![env; scroll setCanCancelContentTouches:cancel];
+            () = msg![env; scroll setDelaysContentTouches:delayed];
+            let marker:id=msg_class![env;UIView new];
+            ()=msg![env;root addSubview:marker];
+            let action=env.objc.register_host_selector("removeFromSuperview".into(), &mut env.mem);
+            ()=msg![env;button addTarget:marker action:action forControlEvents:(1u32 << 6)];
+            let f=FingerId::Touch(6);
+            let at=|y|HashMap::from([(f,(85.,y))]);
+            handle_event(env,Event::TouchesDown(at(80.)));
+            let touch=env.framework_state.uikit.ui_touch.current_touches[&f];
+            handle_event(env,Event::TouchesMove(at(80.-distance)));
+            let offset:CGPoint=msg![env; scroll contentOffset];
+            let tracking:bool=msg![env;button tracking];
+            let dragging:bool=msg![env;scroll isDragging];
+            assert_eq!(env.objc.borrow::<UITouchHostObject>(touch).view,button);
+            assert_eq!(tracking,!expect_pan);
+            assert_eq!(dragging,expect_pan);
+            assert_eq!({offset.y},if expect_pan {distance}else{0.});
+            handle_event(env,Event::TouchesUp(at(80.-distance)));
+            let dragging:bool=msg![env;scroll isDragging];
+            assert!(!dragging);
+            let owner:id=msg![env; marker superview];
+            assert_eq!(owner,if expect_pan {root}else{nil});
+            ()=msg![env; marker removeFromSuperview];
+            release(env,marker);
+            assert!(env.objc.get_host_object(touch).is_none());
+            () = msg![env; scroll removeFromSuperview];
+            release(env,button);
+            release(env,scroll);
+        }
+    }
+
+    #[test]
     fn phase1_sustained_drag_taps_and_two_fingers(){
         let(mut e,w,v)=setup();
         let env=&mut e;
