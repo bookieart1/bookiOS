@@ -11,7 +11,7 @@ use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::NSInteger;
 use crate::frameworks::uikit::ui_geometry::UIEdgeInsets;
 use crate::objc::{
-    id, impl_HostObject_with_superclass, msg, msg_send, nil, objc_classes, todo_objc_setter,
+    id, impl_HostObject_with_superclass, msg, msg_class, msg_send, msg_super, nil, objc_classes, todo_objc_setter,
     ClassExports, NSZonePtr, SEL,
 };
 use crate::Environment;
@@ -52,6 +52,9 @@ pub struct UIScrollViewHostObject {
     maximum_zoom: CGFloat,
     bounces_zoom: bool,
     zooming: bool,
+    show_indicators: [bool; 2],
+    indicator_style: UIScrollViewIndicatorStyle,
+    flashing_layers: Vec<id>,
     content_offset: CGPoint,
     content_size: CGSize,
 }
@@ -75,6 +78,9 @@ impl Default for UIScrollViewHostObject {
             maximum_zoom: 1.0,
             bounces_zoom: true,
             zooming: false,
+            show_indicators: [true; 2],
+            indicator_style: 0,
+            flashing_layers: Vec::new(),
             content_offset: CGPoint { x: 0.0, y: 0.0 },
             content_size: CGSize {
                 width: 0.0,
@@ -82,6 +88,32 @@ impl Default for UIScrollViewHostObject {
             },
         }
     }
+}
+
+fn hide_indicators(env: &mut Environment, scroll: id) {
+    let layers = std::mem::take(&mut env.objc.borrow_mut::<UIScrollViewHostObject>(scroll).flashing_layers);
+    for layer in layers {
+        () = msg![env; layer removeFromSuperlayer];
+        crate::objc::release(env, layer);
+    }
+}
+
+fn flash_rect(bounds: CGRect, content: CGSize, vertical: bool) -> Option<CGRect> {
+    let CGSize {width: w, height: h} = bounds.size;
+    let CGPoint {x, y} = bounds.origin;
+    let (span, total, offset) = if vertical { (h, content.height, y) } else { (w, content.width, x) };
+    if !(w > 8.0 && h > 8.0 && total > span) || ![w,h,x,y,total].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let track = span - 8.0;
+    let length = (track * (span / total)).max(12.0).min(track);
+    let start = 4.0 + (track - length) * (offset / (total - span)).clamp(0.0, 1.0);
+    let (dx, dy, width, height) = if vertical {
+        (w - 5.0, start, 3.0, length)
+    } else {
+        (start, h - 5.0, length, 3.0)
+    };
+    Some(CGRect { origin: CGPoint { x: x + dx, y: y + dy }, size: CGSize { width, height } })
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -99,6 +131,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         obj
     }
 }
+
+- (())dealloc {
+    hide_indicators(env, this);
+    msg_super![env; this dealloc]
+}
+
 
 - (id)delegate {
     env.objc.borrow::<UIScrollViewHostObject>(this).delegate
@@ -222,12 +260,53 @@ pub const CLASSES: ClassExports = objc_classes! {
     todo_objc_setter!(this, enabled);
 }
 
+- (bool)showsHorizontalScrollIndicator {
+    env.objc.borrow::<UIScrollViewHostObject>(this).show_indicators[0]
+}
+- (bool)showsVerticalScrollIndicator {
+    env.objc.borrow::<UIScrollViewHostObject>(this).show_indicators[1]
+}
 - (())setShowsHorizontalScrollIndicator:(bool)value {
-    todo_objc_setter!(this, value);
+    env.objc.borrow_mut::<UIScrollViewHostObject>(this).show_indicators[0] = value;
+    if !value { hide_indicators(env, this); }
+}
+- (())setShowsVerticalScrollIndicator:(bool)value {
+    env.objc.borrow_mut::<UIScrollViewHostObject>(this).show_indicators[1] = value;
+    if !value { hide_indicators(env, this); }
 }
 
-- (())setShowsVerticalScrollIndicator:(bool)value {
-    todo_objc_setter!(this, value);
+// Use layers. Indicators must not become guest subviews or capture touches.
+// Repeated flashes renew a single pending removal on the main run loop.
+- (())flashScrollIndicators {
+    use crate::frameworks::foundation::ns_run_loop;
+    use crate::frameworks::core_graphics::cg_color::CGColorRef;
+    let selector = env.objc.lookup_selector("_touchHLEEndIndicatorFlash:").unwrap();
+    let run_loop: id = msg_class![env; NSRunLoop mainRunLoop];
+    ns_run_loop::cancel_perform_requests(env, run_loop, this, selector, nil);
+    hide_indicators(env, this);
+    let bounds: CGRect = msg![env; this bounds];
+    let content: CGSize = msg![env; this contentSize];
+    let obj = env.objc.borrow::<UIScrollViewHostObject>(this);
+    let visible = obj.show_indicators;
+    let white: CGFloat = if obj.indicator_style == 2 { 1.0 } else { 0.0 };
+    for (axis, show) in visible.into_iter().enumerate() {
+        if !show { continue; }
+        let Some(frame) = flash_rect(bounds, content, axis == 1) else { continue; };
+        let color: id = msg_class![env; UIColor colorWithWhite:white alpha:0.55f32];
+        let cg: CGColorRef = msg![env; color CGColor];
+        let parent: id = msg![env; this layer];
+        let layer: id = msg_class![env; CALayer new];
+        () = msg![env; layer setFrame:frame];
+        () = msg![env; layer setBackgroundColor:cg];
+        () = msg![env; parent addSublayer:layer];
+        env.objc.borrow_mut::<UIScrollViewHostObject>(this).flashing_layers.push(layer);
+    }
+    if !env.objc.borrow::<UIScrollViewHostObject>(this).flashing_layers.is_empty() {
+        ns_run_loop::add_perform_request(env, run_loop, this, selector, nil, Some(0.65), false);
+    }
+}
+- (())_touchHLEEndIndicatorFlash:(id)_arg {
+    hide_indicators(env, this);
 }
 
 - (())setContentInset:(UIEdgeInsets)insets {
@@ -242,6 +321,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<UIScrollViewHostObject>(this).content_offset
 }
 - (())setContentOffset:(CGPoint)offset {
+    hide_indicators(env, this);
     env.objc.borrow_mut::<UIScrollViewHostObject>(this).content_offset = offset;
     // Bounds origin should be equals to the content offset
     let mut bounds: CGRect = msg![env; this bounds];
@@ -310,11 +390,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<UIScrollViewHostObject>(this).content_size
 }
 - (())setContentSize:(CGSize)size {
+    hide_indicators(env, this);
     env.objc.borrow_mut::<UIScrollViewHostObject>(this).content_size = size;
 }
 
 - (())setIndicatorStyle:(UIScrollViewIndicatorStyle)style {
-    todo_objc_setter!(this, style);
+    env.objc.borrow_mut::<UIScrollViewHostObject>(this).indicator_style = style;
+}
+- (UIScrollViewIndicatorStyle)indicatorStyle {
+    env.objc.borrow::<UIScrollViewHostObject>(this).indicator_style
 }
 
 - (())touchesMoved:(id)touches // NSSet* of UITouch*
@@ -617,5 +701,46 @@ fn phase28_clips_to_bounds_drives_layer_and_scroll_defaults() {
         release(env, view);
     }
     () = msg![env; pool drain];
+    env.mem.free(stack);
+}
+
+#[test]
+fn phase28_flash_has_one_expiration_no_touch_view_and_no_content_movement() {
+    use crate::frameworks::foundation::ns_run_loop;
+    use crate::objc::release;
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let frame = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 100.0, height: 80.0 } };
+    let scroll: id = msg_class![env; UIScrollView alloc];
+    let scroll: id = msg![env; scroll initWithFrame:frame];
+    let run_loop: id = msg_class![env; NSRunLoop mainRunLoop];
+    let selector = env.objc.lookup_selector("_touchHLEEndIndicatorFlash:").unwrap();
+    () = msg![env; scroll flashScrollIndicators];
+    assert_eq!(ns_run_loop::pending_perform_request_count(env, run_loop, scroll, selector), 0);
+    let content = CGSize {width: 200.0, height: 160.0};
+    let offset = CGPoint {x: 0.0, y: 80.0};
+    () = msg![env; scroll setContentSize:content];
+    () = msg![env; scroll setContentOffset:offset];
+    () = msg![env; scroll setShowsHorizontalScrollIndicator:false];
+    for _ in 0..3 {
+        () = msg![env; scroll flashScrollIndicators];
+        assert_eq!(ns_run_loop::pending_perform_request_count(env, run_loop, scroll, selector), 1);
+        let obj = env.objc.borrow::<UIScrollViewHostObject>(scroll);
+        assert_eq!(obj.flashing_layers.len(), 1);
+        assert_eq!(obj.content_offset, offset);
+        let indicator = obj.flashing_layers[0];
+        let rect: CGRect = msg![env; indicator frame];
+        assert_eq!({rect.origin}, CGPoint {x: 95.0, y: 120.0});
+        let views: id = msg![env; scroll subviews];
+        let count: u32 = msg![env; views count];
+        assert_eq!(count, 0);
+    }
+    ns_run_loop::cancel_perform_requests(env, run_loop, scroll, selector, nil);
+    () = msg![env; scroll _touchHLEEndIndicatorFlash:nil];
+    assert!(env.objc.borrow::<UIScrollViewHostObject>(scroll).flashing_layers.is_empty());
+    release(env, scroll);
+    release(env, pool);
     env.mem.free(stack);
 }
