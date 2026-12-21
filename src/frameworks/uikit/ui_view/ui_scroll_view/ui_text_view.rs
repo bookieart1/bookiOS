@@ -37,6 +37,7 @@ pub struct UITextViewHostObject {
     text_alignment: UITextAlignment,
     keyboard_type: NSInteger,
     keyboard_appearance: NSInteger,
+    input_accessory: id,
     automatic_return: bool,
 }
 impl_HostObject_with_superclass!(UITextViewHostObject);
@@ -51,6 +52,7 @@ impl Default for UITextViewHostObject {
             text_alignment: UITextAlignmentLeft,
             keyboard_type: 0,
             keyboard_appearance: 0,
+            input_accessory: nil,
             automatic_return: false,
         }
     }
@@ -125,6 +127,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     this
 }
 
+// Keep the guest's optional toolbar alive while installed. Actual
+// presentation above a native keyboard remains a separate responsibility.
+- (id)inputAccessoryView {
+    env.objc.borrow::<UITextViewHostObject>(this).input_accessory
+}
+- (())setInputAccessoryView:(id)view {
+    crate::objc::retain(env, view);
+    let host = env.objc.borrow_mut::<UITextViewHostObject>(this);
+    let previous = std::mem::replace(&mut host.input_accessory, view);
+    release(env, previous);
+}
+
 - (())dealloc {
     let UITextViewHostObject {
         superclass: _,
@@ -135,9 +149,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         text_alignment: _,
         keyboard_type: _,
         keyboard_appearance: _,
+        input_accessory,
         automatic_return: _,
     } = std::mem::take(env.objc.borrow_mut(this));
 
+    release(env, input_accessory);
     release(env, font);
     release(env, text_color);
     release(env, text);
@@ -215,6 +231,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())scrollRangeToVisible:(NSRange)range {
     let &mut UITextViewHostObject {
+        input_accessory: _,
         font,
         text,
         ..
@@ -305,6 +322,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let context = UIGraphicsGetCurrentContext(env);
 
     let &mut UITextViewHostObject {
+        input_accessory: _,
         superclass: _,
         editable: _,
         font,
@@ -365,4 +383,33 @@ mod tests {
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);
     }
+}
+
+
+#[test]
+fn phase28_accessory_view_is_retained_until_replacement_or_disposal() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let accessory: id = msg_class![env; UIView new];
+    let field: id = msg_class![env; UITextField new];
+    let view: id = msg_class![env; UITextView new];
+    for owner in [field, view] {
+        let initial: id = msg![env; owner inputAccessoryView];
+        assert_eq!(initial, nil);
+        for next in [accessory, accessory, nil, accessory] {
+            () = msg![env; owner setInputAccessoryView:next];
+            let read: id = msg![env; owner inputAccessoryView];
+            assert_eq!(read, next);
+            let expected = if next == nil { 1 } else { 2 };
+            assert_eq!(env.objc.refcount_for_diagnostics(accessory), Some(expected));
+        }
+        release(env, owner);
+        assert_eq!(env.objc.refcount_for_diagnostics(accessory), Some(1));
+    }
+    release(env, accessory);
+    release(env, pool);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+    env.mem.free(stack);
 }

@@ -49,6 +49,7 @@ struct UITextFieldHostObject {
     /// Copied, like UIKit's `placeholder` property.
     placeholder: id,
     secure_text_entry: bool,
+    input_accessory: id,
     automatic_return: bool,
 }
 impl_HostObject_with_superclass!(UITextFieldHostObject);
@@ -61,6 +62,7 @@ impl Default for UITextFieldHostObject {
             text_label: nil,
             placeholder: nil,
             secure_text_entry: false,
+            input_accessory: nil,
             automatic_return: false,
         }
     }
@@ -120,13 +122,27 @@ pub const CLASSES: ClassExports = objc_classes! {
     this
 }
 
+// Keep the guest's optional toolbar alive while installed. Actual
+// presentation above a native keyboard remains a separate responsibility.
+- (id)inputAccessoryView {
+    env.objc.borrow::<UITextFieldHostObject>(this).input_accessory
+}
+- (())setInputAccessoryView:(id)view {
+    crate::objc::retain(env, view);
+    let host = env.objc.borrow_mut::<UITextFieldHostObject>(this);
+    let previous = std::mem::replace(&mut host.input_accessory, view);
+    release(env, previous);
+}
+
 - (())dealloc {
     let UITextFieldHostObject {
         text_label,
         placeholder,
+        input_accessory,
         ..
     } = std::mem::take(env.objc.borrow_mut(this));
 
+    release(env, input_accessory);
     release(env, text_label);
     release(env, placeholder);
     msg_super![env; this dealloc]
