@@ -18,6 +18,28 @@ mod tests {
     use crate::objc::{msg, msg_class, release};
 
     #[test]
+    fn phase28_unavailable_gyro_never_interferes_with_accelerometer() {
+        let env = &mut crate::Environment::new_fake_for_test_with_thread();
+        let manager: id = msg_class![env; CMMotionManager new];
+        () = msg![env; manager startAccelerometerUpdates];
+        () = msg![env; manager setGyroUpdateInterval:0.25f64];
+        let dt: NSTimeInterval = msg![env; manager gyroUpdateInterval];
+        assert_eq!(dt, 0.25);
+        for _ in 0..2 {
+            () = msg![env; manager startGyroUpdates];
+            let available: bool = msg![env; manager isGyroAvailable];
+            let active: bool = msg![env; manager isGyroActive];
+            let sample: id = msg![env; manager gyroData];
+            assert_eq!((available, active, sample), (false, false, nil));
+            () = msg![env; manager stopGyroUpdates];
+            let accel: bool = msg![env; manager isAccelerometerActive];
+            assert!(accel);
+        }
+        () = msg![env; manager stopAccelerometerUpdates];
+        release(env, manager);
+    }
+
+    #[test]
     fn device_motion_interval_is_stable_without_claiming_motion_availability() {
         let mut env = crate::Environment::new_fake_for_test_with_thread();
         let env = &mut env;
@@ -70,6 +92,7 @@ struct CMMotionManagerHostObject {
     accelerometer_update_interval: NSTimeInterval,
     /// Strong reference to the latest polling sample while active.
     accelerometer_data: id,
+    gyro_update_interval: NSTimeInterval,
     device_motion_update_interval: NSTimeInterval,
     device_motion_active: bool,
 }
@@ -79,6 +102,7 @@ impl Default for CMMotionManagerHostObject {
             accelerometer_active: false,
             accelerometer_update_interval: DEFAULT_UPDATE_INTERVAL,
             accelerometer_data: nil,
+            gyro_update_interval: DEFAULT_UPDATE_INTERVAL,
             device_motion_update_interval: DEFAULT_UPDATE_INTERVAL,
             device_motion_active: false,
         }
@@ -149,6 +173,25 @@ const CLASSES: ClassExports = objc_classes! {
     log!("TODO: [(CMMotionManager *){:?} isGyroAvailable] -> false", this);
     false
 }
+// Some games start every available API before polling the active
+// status. The emulated device has no gyroscope. Do not invent samples
+// from its accelerometer or start a sampling thread.
+- (())startGyroUpdates {}
+- (())stopGyroUpdates {}
+- (bool)isGyroActive { false }
+- (id)gyroData { nil }
+- (NSTimeInterval)gyroUpdateInterval {
+    env.objc.borrow::<CMMotionManagerHostObject>(this).gyro_update_interval
+}
+- (())setGyroUpdateInterval:(NSTimeInterval)interval {
+    let interval = if interval.is_finite() {
+        interval.max(DEFAULT_UPDATE_INTERVAL)
+    } else {
+        DEFAULT_UPDATE_INTERVAL
+    };
+    env.objc.borrow_mut::<CMMotionManagerHostObject>(this).gyro_update_interval = interval;
+}
+
 - (bool)isDeviceMotionAvailable {
     log!("TODO: [(CMMotionManager *){:?} isDeviceMotionAvailable] -> false", this);
     // According to docs, this is functionally equivalent to `isGyroAvailable`
