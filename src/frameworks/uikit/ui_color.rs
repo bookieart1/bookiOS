@@ -120,6 +120,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)groupTableViewBackgroundColor { get_standard_color(env, _cmd, 0.78, 0.80, 0.84, 1.0) }
 + (id)clearColor    { get_standard_color(env, _cmd, 0.0, 0.0, 0.0, 0.0) }
 + (id)blackColor    { get_standard_color(env, _cmd, 0.0, 0.0, 0.0, 1.0) }
+// Fixed, non-adapting UIKit text colors. Use the standard-color cache so
+// ownership follows the same rules as whiteColor and blackColor.
++ (id)lightTextColor { get_standard_color(env, _cmd, 1.0, 1.0, 1.0, 0.6) }
++ (id)darkTextColor  { get_standard_color(env, _cmd, 0.0, 0.0, 0.0, 1.0) }
 + (id)whiteColor    { get_standard_color(env, _cmd, 1.0, 1.0, 1.0, 1.0) }
 + (id)darkGrayColor {
     get_standard_color(env, _cmd, 1.0/3.0, 1.0/3.0, 1.0/3.0, 1.0)
@@ -356,4 +360,21 @@ pub const CLASSES: ClassExports = objc_classes! {
 pub fn get_rgba(objc: &ObjC, ui_color: id) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
     let color = objc.borrow::<UIColorHostObject>(ui_color).cg_color;
     cg_color::to_rgba(objc, color)
+}
+
+#[test]
+fn phase28_static_text_colors_are_stable_and_distinct() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let light: id = msg_class![env; UIColor lightTextColor];
+    let dark: id = msg_class![env; UIColor darkTextColor];
+    let white: id = msg_class![env; UIColor whiteColor];
+    let again: id = msg_class![env; UIColor lightTextColor];
+    assert_eq!(light, again);
+    assert_eq!(get_rgba(&env.objc, light), (1.0, 1.0, 1.0, 0.6));
+    assert_eq!(get_rgba(&env.objc, dark), (0.0, 0.0, 0.0, 1.0));
+    assert_eq!(get_rgba(&env.objc, white), (1.0, 1.0, 1.0, 1.0));
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+    env.mem.free(stack);
 }
