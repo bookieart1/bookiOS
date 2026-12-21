@@ -2997,6 +2997,8 @@ fn comparison_games(option: &QuickOption) -> &'static [(&'static str, &'static s
             ("Eden", "Eden", "Read the title and check where Play responds."),
         ],
         "--objc-cxx-members" => &[
+            ("com.backflipstudios.ninjump", "NinJump", "Wait for Play. Try Options and Back, then jump between walls and retry after falling."),
+            ("com.backflipstudios.ragdollblaster3", "Ragdoll Blaster 3", "Open the first world, fire at the target, then try the next level."),
             ("com.teamphobic.gravbot", "GravBot", "Keep landscape fixed. Open Options and tap Done. Check the end of Starting Out and Next if available."),
             ("com.armorgames.flight", "Flight!", "Throw the plane, wait for the reward and try another throw."),
             ("com.lemondoo.RageWars", "Rage Wars", "Keep direction fixed. Move and fire, lose, then retry twice."),
@@ -3131,6 +3133,9 @@ fn phase27_all_experiments_remain_scoped_to_each_game() {
     let all: Vec<_> = quick_option_args(&values).collect();
     assert_eq!(all.len(), 15);
     for (bundle, expected) in [
+        ("com.backflipstudios.ninjump", &["--objc-cxx-members"][..]),
+        ("com.backflipstudios.ragdollblaster3", &["--objc-cxx-members"][..]),
+        ("com.backflipstudios.other", &[][..]),
         ("COM.TEAMPHOBIC.GRAVBOT", &["--rotate-indexed-window", "--objc-cxx-members", "--resize-flexible-views"][..]),
         ("com.robtop.magegame", &["--limited-npot"][..]),
         ("com.andyqua.CubeRunner", &["--test-mutable-split"][..]),
