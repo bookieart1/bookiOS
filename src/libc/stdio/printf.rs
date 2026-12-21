@@ -696,6 +696,35 @@ mod tests {
     use crate::Environment;
 
     #[test]
+    fn phase28_asprintf_owns_bytes_and_consumes_registers_and_stack() {
+        use crate::abi::DotDotDot;
+        use crate::mem::MutPtr;
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let dst = env.mem.alloc_and_write(MutPtr::<u8>::from_bits(0));
+        let stack = env.mem.alloc_and_write(72i32);
+        let text = env.mem.alloc_and_write_cstr(b"score");
+        env.cpu.regs_mut()[2] = text.to_bits();
+        env.cpu.regs_mut()[3] = (-2i32) as u32;
+        for (fmt, expected) in [
+            (&b"%s:%d/%03d"[..], &b"score:-2/072\0"[..]),
+            (&b""[..], &b"\0"[..]),
+        ] {
+            let format = env.mem.alloc_and_write_cstr(fmt);
+            let args = DotDotDot::for_test(2, stack.cast_const().cast());
+            let n = super::asprintf(env, dst, format.cast_const(), args);
+            assert_eq!(n as usize, expected.len() - 1);
+            let ptr = env.mem.read(dst);
+            assert!(!ptr.is_null());
+            assert_eq!(env.mem.bytes_at(ptr, n as u32 + 1), expected);
+            env.mem.free(ptr.cast());
+            env.mem.free(format.cast());
+        }
+        env.mem.free(text.cast());
+        env.mem.free(stack.cast());
+        env.mem.free(dst.cast());
+    }
+
+    #[test]
     fn phase28_positioned_score_and_reordered_arguments() {
         use crate::frameworks::foundation::ns_string::{from_rust_string, to_rust_string};
         use crate::objc::{id, msg_class, msg_send_no_type_checking, release};
@@ -911,6 +940,15 @@ fn snprintf(
     log_dbg!("snprintf() implemented as a wrapper of vsnprintf()");
 
     vsnprintf(env, dest, n, format, args.start())
+}
+
+fn asprintf(
+    env: &mut Environment,
+    ret: MutPtr<MutPtr<u8>>,
+    format: ConstPtr<u8>,
+    args: DotDotDot,
+) -> i32 {
+    vasprintf(env, ret, format, args.start())
 }
 
 fn vasprintf(
@@ -1829,6 +1867,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(fscanf(_, _, _)),
     export_c_func!(snprintf(_, _, _, _)),
     export_c_func!(__snprintf_chk(_, _, _, _, _, _)),
+    export_c_func!(asprintf(_, _, _)),
     export_c_func!(vasprintf(_, _, _)),
     export_c_func!(vprintf(_, _)),
     export_c_func!(vwprintf(_, _)),
