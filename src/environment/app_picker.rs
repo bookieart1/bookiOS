@@ -3018,6 +3018,17 @@ const QUICK_OPTIONS: &[QuickOption] = &[
         },
         desktop_only: false,
     },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Handle a missing reminder date",
+        footer: "Tries to open the level list after a win. The game may show a reminder sooner than expected.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--test-nil-date"),
+            off: None,
+        },
+        desktop_only: false,
+    },
     QuickOption {
         label: "Fullscreen (override)",
         footer: "",
@@ -3125,6 +3136,9 @@ fn comparison_games(option: &QuickOption) -> &'static [(&'static str, &'static s
         "--test-layer-color" => &[
             ("com.ngmoco.Topple2", "Topple 2", "Keep Start game screens when they appear on. Dismiss the music tip, tap Play and try the red marker."),
         ],
+        "--test-nil-date" => &[
+            ("com.chillingo.contrejourhd", "Contre Jour", "Keep the other switches unchanged. Finish level 1 and tap the nine squares. Check that level 2 opens and that stars are saved."),
+        ],
         "--test-array-file" => &[
             ("com.xmgstudio.cannoncadets", "Cannon Cadets", "With an existing save, look for Crash Landing. Enter a level and return. Reopen the game and compare your progress."),
         ],
@@ -3181,6 +3195,7 @@ pub(crate) fn log_comparisons(app_id: &str, args: &[String], opts: &Options) {
     trace!("--test-atlas-rows", test_atlas_rows);
     trace!("--test-launch-views", test_launch_views);
     trace!("--test-layer-color", test_layer_color);
+    trace!("--test-nil-date", test_nil_date);
     trace!("--test-array-file", test_array_file);
     trace!("--test-nil-scanner", test_nil_scanner);
 }
@@ -3212,7 +3227,7 @@ fn phase26e_switches_reset_and_only_apply_to_listed_games() {
         values[i] = 2;
         assert!(quick_option_args(&values).next().is_none());
     }
-    assert_eq!(count, 20);
+    assert_eq!(count, 21);
 }
 
 #[test]
@@ -3229,7 +3244,7 @@ fn phase27_all_experiments_remain_scoped_to_each_game() {
         })
         .collect();
     let all: Vec<_> = quick_option_args(&values).collect();
-    assert_eq!(all.len(), 20);
+    assert_eq!(all.len(), 21);
     for (bundle, expected) in [
         ("com.backflipstudios.ninjump", &["--objc-cxx-members"][..]),
         ("com.backflipstudios.ragdollblaster3", &["--objc-cxx-members"][..]),
@@ -3243,6 +3258,8 @@ fn phase27_all_experiments_remain_scoped_to_each_game() {
         ("com.ngmoco.Topple.other", &[][..]),
         ("com.ngmoco.Topple2", &["--test-launch-views", "--test-layer-color"][..]),
         ("com.ngmoco.Topple2.other", &[][..]),
+        ("com.chillingo.contrejourhd", &["--keep-launch-landscape", "--objc-cxx-members", "--compare-missing-string", "--test-nil-date"][..]),
+        ("com.chillingo.contrejourhd.other", &[][..]),
         ("com.backflipstudios.other", &[][..]),
         ("COM.TEAMPHOBIC.GRAVBOT", &["--rotate-indexed-window", "--objc-cxx-members", "--resize-flexible-views"][..]),
         ("com.robtop.magegame", &["--limited-npot"][..]),

@@ -173,6 +173,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (NSTimeInterval)timeIntervalSinceDate:(id)anotherDate {
+    // Apple's documented nil case is undefined. Opt-in comparison only:
+    // model subtraction using a nil receiver's zero reference-date interval.
+    if anotherDate == nil && env.options.test_nil_date {
+        log_once!("phase28 nil date probe exercised");
+        return env.objc.borrow::<NSDateHostObject>(this).time_interval;
+    }
     assert!(!anotherDate.is_null());
     let host_object = env.objc.borrow::<NSDateHostObject>(this);
     let another_date_host_object = env.objc.borrow::<NSDateHostObject>(anotherDate);
@@ -259,6 +265,25 @@ pub const CLASSES: ClassExports = objc_classes! {
 mod tests {
     use super::*;
     use crate::Environment;
+
+    #[test]
+    fn phase28_reference_interval_probe_only_applies_to_absent_date() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        assert!(!env.options.test_nil_date);
+        env.options.test_nil_date = true;
+        let a: id = msg_class![env; NSDate alloc];
+        let a: id = msg![env; a initWithTimeIntervalSinceReferenceDate:28.0f64];
+        let b: id = msg_class![env; NSDate alloc];
+        let b: id = msg![env; b initWithTimeIntervalSinceReferenceDate:37.0f64];
+        let diff: f64 = msg![env; a timeIntervalSinceDate:b];
+        let probe: f64 = msg![env; a timeIntervalSinceDate:nil];
+        assert_eq!((diff,probe), (-9.0,28.0));
+        release(env, a);
+        release(env, b);
+        env.mem.free(stack);
+    }
 
     #[test]
     fn date_keyed_archive_round_trip_preserves_reference_interval() {

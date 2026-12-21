@@ -144,6 +144,7 @@ pub struct Options {
     pub test_mutable_split: bool,
     pub test_array_file: bool,
     pub test_nil_scanner: bool,
+    pub test_nil_date: bool,
     pub test_layer_color: bool,
     pub test_launch_views: bool,
     pub test_atlas_rows: bool,
@@ -214,6 +215,7 @@ impl Default for Options {
             test_mutable_split: false,
             test_array_file: false,
             test_nil_scanner: false,
+            test_nil_date: false,
             test_layer_color: false,
             test_launch_views: false,
             test_atlas_rows: false,
@@ -342,6 +344,10 @@ impl Options {
         }
         if arg == "--test-nil-scanner" {
             self.test_nil_scanner = true;
+            return Ok(true);
+        }
+        if arg == "--test-nil-date" {
+            self.test_nil_date = true;
             return Ok(true);
         }
         if arg == "--test-layer-color" {
