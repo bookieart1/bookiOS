@@ -55,6 +55,7 @@ pub(crate) struct UIViewControllerHostObject {
     /// The window's root view, hidden (removed) while a modal view controller
     /// covers it, and its index in the window. Retained.
     covered_view: Option<(id, NSUInteger)>,
+    dismissing: bool,
 }
 impl HostObject for UIViewControllerHostObject {}
 
@@ -146,6 +147,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         title,
         navigation_item,
         modal_view_controller,
+        covered_view,
         ..
     } = env.objc.borrow(this);
     if modal_view_controller != nil {
@@ -155,6 +157,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     }
     release(env, modal_view_controller);
+    if let Some((root, _)) = covered_view {
+        release(env, root);
+    }
 
     if view != nil {
         set_view_controller(env, view, nil);
@@ -327,6 +332,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 // slide animation: it appears and disappears at once.
 - (())presentModalViewController:(id)modal // UIViewController*
                          animated:(bool)animated {
+    if env.objc.borrow::<UIViewControllerHostObject>(this).dismissing { return; }
     if env.objc.borrow::<UIViewControllerHostObject>(this).modal_view_controller != nil {
         log!("Warning: {:?} is already presenting a modal view controller", this);
         return;
@@ -381,6 +387,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dismissModalViewControllerAnimated:(bool)animated {
     let host_obj = env.objc.borrow::<UIViewControllerHostObject>(this);
+    if host_obj.dismissing { return; }
     let (modal, parent) = (host_obj.modal_view_controller, host_obj.parent_view_controller);
     if modal == nil {
         // Sent to the modal view controller itself: its presenter dismisses it.
@@ -390,9 +397,28 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
-    () = msg![env; modal viewWillDisappear:animated];
+    // Dismissing a presenter removes its whole presented suffix. With
+    // full-screen modals only the last descendant still has a window.
+    // Restoring the intermediate views would also send spurious appearances.
+    let mut chain = vec![this, modal];
+    let mut visible = modal;
+    loop {
+        let next = env.objc.borrow::<UIViewControllerHostObject>(visible).modal_view_controller;
+        if next == nil { break; }
+        assert!(!chain.contains(&next), "cycle in modal presentation");
+        chain.push(next);
+        visible = next;
+    }
+    if chain.iter().any(|&c| env.objc.borrow::<UIViewControllerHostObject>(c).dismissing) {
+        return;
+    }
+    retain(env, this);
+    for &controller in &chain {
+        env.objc.borrow_mut::<UIViewControllerHostObject>(controller).dismissing = true;
+    }
+    () = msg![env; visible viewWillDisappear:animated];
     () = msg![env; this viewWillAppear:animated];
-    let modal_view: id = msg![env; modal view];
+    let modal_view: id = msg![env; visible view];
     let window: id = msg![env; modal_view window];
     let covered = env.objc.borrow_mut::<UIViewControllerHostObject>(this).covered_view.take();
     if let Some((root, index)) = covered {
@@ -400,13 +426,27 @@ pub const CLASSES: ClassExports = objc_classes! {
         release(env, root);
     }
     () = msg![env; modal_view removeFromSuperview];
-    () = msg![env; modal viewDidDisappear:animated];
+    () = msg![env; visible viewDidDisappear:animated];
     () = msg![env; this viewDidAppear:animated];
 
-    env.objc.borrow_mut::<UIViewControllerHostObject>(modal).parent_view_controller = nil;
-    env.objc.borrow_mut::<UIViewControllerHostObject>(this).modal_view_controller = nil;
-    // The modal view controller is often what's dismissing itself.
-    autorelease(env, modal);
+    // Pop from the visible end. Each presentation owns its immediate
+    // child and, when replacing a window root, one covered view.
+    for pair in chain.windows(2).rev() {
+        let (owner, child) = (pair[0],pair[1]);
+        let state = env.objc.borrow_mut::<UIViewControllerHostObject>(owner);
+        state.modal_view_controller = nil;
+        let hidden = state.covered_view.take();
+        env.objc.borrow_mut::<UIViewControllerHostObject>(child).parent_view_controller = nil;
+        if let Some((covered, _)) = hidden {
+            release(env, covered);
+        }
+        // A modal may be dismissing itself inside a guest callback.
+        autorelease(env, child);
+    }
+    for controller in chain {
+        env.objc.borrow_mut::<UIViewControllerHostObject>(controller).dismissing = false;
+    }
+    release(env, this);
 }
 - (())dismissMoviePlayerViewControllerAnimated {
     log!("TODO: [(UIViewController*){:?} dismissMoviePlayerViewControllerAnimated]", this); // TODO
@@ -623,4 +663,65 @@ fn phase28_parent_dies_before_retained_modal() {
     release(env,child);
     env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
     env.mem.free(stack);
+}
+
+#[test]
+fn phase28_dismissing_lower_presenter_clears_only_its_presented_suffix() {
+    use crate::frameworks::core_graphics::CGSize;
+    for start in 0..=2 {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits()+0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let frame = CGRect {origin: CGPoint::default(), size: CGSize {width:320.,height:480.}};
+        let win: id = msg_class![env; UIWindow alloc];
+        let win: id = msg![env; win initWithFrame:frame];
+        let mut controllers = [nil;4];
+        let mut views = [nil;4];
+        for i in 0..4 {
+            let c: id = msg_class![env; UIViewController new];
+            let v: id = msg_class![env; UIView alloc];
+            let v: id = msg![env; v initWithFrame:frame];
+            () = msg![env; c setView:v];
+            controllers[i] = c;
+            views[i] = v;
+            if i == 0 {
+                () = msg![env; win addSubview:v];
+            } else {
+                let before = controllers[i - 1];
+                () = msg![env; before presentModalViewController:c animated:false];
+            }
+        }
+        let dismiss = controllers[start];
+        () = msg![env; dismiss dismissModalViewControllerAnimated:false];
+        for i in 0..4 {
+            let v = views[i];
+            let c = controllers[i];
+            let mounted: id = msg![env; v superview];
+            assert_eq!(mounted, if i == start {win} else {nil}, "mounted view {i}, start={start}");
+            let child: id = msg![env; c modalViewController];
+            let parent: id = msg![env; c parentViewController];
+            assert_eq!(child, if i < start {controllers[i+1]} else {nil});
+            assert_eq!(parent, if i>0 && i<=start {controllers[i-1]} else {nil});
+            assert_eq!(env.objc.borrow::<UIViewControllerHostObject>(c).covered_view.is_some(),i<start);
+        }
+        let first = controllers[0];
+        if start>0 {
+            () = msg![env; first dismissModalViewControllerAnimated:false];
+        }
+        let v = views[0];
+        () = msg![env; v removeFromSuperview];
+        for i in 0..4 {
+            release(env,controllers[i]);
+            release(env,views[i]);
+        }
+        release(env,win);
+        release(env,pool);
+        for obj in controllers.into_iter().chain(views) {
+            assert!(env.objc.get_host_object(obj).is_none(),"leaked {obj:?}");
+        }
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 }
