@@ -423,6 +423,21 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 };
 
+// Registration is weak. An earlier layout callback can remove another
+// view and drain its last owner. As in UIView.layoutIfNeeded, pin this
+// finite snapshot before delivering any callbacks and release as we go.
+// New views join regular layout, never this already-started pass.
+fn visit_launch_views(env: &mut Environment, mut visit: impl FnMut(&mut Environment, id)) {
+    let views = env.framework_state.uikit.ui_view.views.clone();
+    for &view in &views {
+        retain(env, view);
+    }
+    for view in views {
+        visit(env, view);
+        release(env, view);
+    }
+}
+
 /// `UIApplicationMain`, the entry point of the application.
 ///
 /// This function should never return.
@@ -563,10 +578,9 @@ pub(super) fn UIApplicationMain(
 
     // Call layoutSubviews on all views in the view hierarchy.
     // See https://medium.com/geekculture/uiview-lifecycle-part-5-faa2d44511c9
-    let views = env.framework_state.uikit.ui_view.views.clone();
-    for view in views {
+    visit_launch_views(env, |env, view| {
         () = msg![env; view layoutIfNeeded];
-    }
+    });
 
     // FIXME: There are more messages we should send.
 
@@ -809,6 +823,37 @@ pub const FUNCTIONS: FunctionExports = &[export_c_func!(UIApplicationMain(_, _, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_launch_snapshot_pins_later_view_until_visited_once() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let root: id = msg_class![env; UIView new];
+        let loading: id = msg_class![env; UIImageView new];
+        () = msg![env; root addSubview:loading];
+        release(env, loading);
+        let mut seen = Vec::new();
+        let mut late = nil;
+        visit_launch_views(env, |env, view| {
+            seen.push(view);
+            if view == root {
+                () = msg![env; loading removeFromSuperview];
+                late = msg_class![env; UIView new];
+                assert!(env.objc.get_host_object(loading).is_some());
+            }
+            () = msg![env; view layoutIfNeeded];
+        });
+        assert_eq!(seen, [root,loading]);
+        release(env, pool);
+        assert!(env.objc.get_host_object(loading).is_none());
+        assert_eq!(env.objc.refcount_for_diagnostics(root), Some(1));
+        release(env,late);
+        release(env,root);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 
     #[test]
     fn phase23_background_execution_unavailable() {
