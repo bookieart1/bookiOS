@@ -75,6 +75,7 @@ pub(super) struct HostObjectEntry {
 
 #[derive(Copy, Clone, Debug)]
 struct ZeroRefcountOrigin {
+    inside_dealloc: bool,
     thread: ThreadId,
     pc: u32,
     lr: u32,
@@ -422,6 +423,27 @@ impl super::ObjC {
         }
     }
 
+    pub(crate) fn mark_dealloc_call(&mut self, object: id, thread: ThreadId, active: bool) {
+        // A normal super dealloc removes the entry before the call returns.
+        // A replacement allocated at that address must not be touched.
+        if let Some(origin) = self.objects.get_mut(&object)
+            .and_then(|entry| entry.zero_refcount_origin.as_mut()) {
+            if origin.thread == thread {
+                origin.inside_dealloc = active;
+            }
+        }
+    }
+
+    // objc4-532.2 _objc_rootRetainCount reports one while only the
+    // deallocating bit is set. Restrict that observation to the finalizer
+    // on its own thread. Actual ownership and lifetime checks never change.
+    pub(crate) fn inside_final_release(&self, object: id, thread: ThreadId) -> bool {
+        self.objects.get(&object).is_some_and(|entry| {
+            !entry.static_lifetime && entry.refcount.is_none() &&
+                entry.zero_refcount_origin.is_some_and(|o| o.inside_dealloc && o.thread == thread)
+        })
+    }
+
     /// Getting a refcount of an object.
     /// While Apple's docs advise to not relay on the returned value,
     /// some games (like "Cut the Rope") does call `retainCount`.
@@ -510,6 +532,7 @@ impl super::ObjC {
         if refcount.get() == 1 {
             entry.refcount = None;
             entry.zero_refcount_origin = Some(ZeroRefcountOrigin {
+                inside_dealloc: false,
                 thread: current_thread,
                 pc,
                 lr,
@@ -562,4 +585,26 @@ pub(super) fn object_getClass(env: &mut Environment, obj: id) -> Class {
     } else {
         super::ObjC::read_isa(obj, &env.mem)
     }
+}
+
+#[test]
+fn phase28_retain_count_inside_dealloc_has_no_ownership_effect() {
+    use crate::objc::msg;
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let cls = env.objc.get_known_class("NSObject", &mut env.mem);
+    let obj = env.objc.alloc_object(cls, Box::new(TrivialHostObject), &mut env.mem);
+    let thread = env.current_thread;
+    assert!(env.objc.decrement_refcount(obj, thread, 0, 0));
+    assert!(!env.objc.inside_final_release(obj, thread));
+    env.objc.mark_dealloc_call(obj, thread, true);
+    assert!(env.objc.inside_final_release(obj, thread));
+    assert!(!env.objc.inside_final_release(obj, thread + 1));
+    let observed: u32 = msg![env; obj retainCount];
+    assert_eq!(observed, 1);
+    assert_eq!(env.objc.refcount_for_diagnostics(obj), None);
+    env.objc.mark_dealloc_call(obj, thread, false);
+    assert!(!env.objc.inside_final_release(obj, thread));
+    env.objc.dealloc_object(obj, &mut env.mem);
+    env.objc.mark_dealloc_call(obj, thread, false);
+    assert!(!env.objc.inside_final_release(obj, thread));
 }

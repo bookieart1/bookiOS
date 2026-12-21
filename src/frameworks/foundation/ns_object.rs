@@ -398,6 +398,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (NSUInteger)retainCount {
     if env.objc.has_static_lifetime(this) {
         NSUInteger::MAX
+    } else if env.objc.inside_final_release(this, env.current_thread) {
+        1
     } else {
         env.objc.get_refcount(this).into()
     }
@@ -430,7 +432,9 @@ pub const CLASSES: ClassExports = objc_classes! {
             after,
         );
         if reached_zero {
+            env.objc.mark_dealloc_call(this, env.current_thread, true);
             () = msg![env; this dealloc];
+            env.objc.mark_dealloc_call(this, env.current_thread, false);
         }
     }
 }
