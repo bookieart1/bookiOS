@@ -585,6 +585,29 @@ fn remove_dot_segments(path: &str) -> String {
     output.join("/")
 }
 
+/// Byte-based Core Foundation URL creation also supports the legacy
+/// web interpretation of a same-scheme reference and of a bare suffix.
+/// Keep this distinct from the normal NSURL reference rules.
+pub(crate) fn resolve_byte_reference(base: Option<&str>, reference: &str, compatibility: bool) -> String {
+    let Some(base) = base else {
+        if !compatibility || split_url(reference).0.is_none() {
+            return reference.to_owned();
+        }
+        return resolve_url_reference("", reference);
+    };
+    if compatibility {
+        if reference.starts_with(['?', '#', ';']) {
+            return format!("{base}{reference}");
+        }
+        if let Some(scheme) = split_url(base).0 {
+            if let Some(rest) = reference.strip_prefix(scheme).and_then(|s| s.strip_prefix(':')) {
+                return resolve_url_reference(base, rest);
+            }
+        }
+    }
+    resolve_url_reference(base, reference)
+}
+
 /// Resolves a URL reference against a base URL (RFC 3986 section 5.2).
 fn resolve_url_reference(base: &str, reference: &str) -> String {
     let (b_scheme, b_authority, b_path, b_query, _) = split_url(base);

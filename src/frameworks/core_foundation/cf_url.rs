@@ -172,6 +172,43 @@ pub fn CFURLCreateFromFileSystemRepresentation(
     res
 }
 
+// Constructs a URL only. No access to the referenced resource.
+// Reference: Apple CFURL.c, CFURLCreateAbsoluteURLWithBytes.
+fn CFURLCreateAbsoluteURLWithBytes(
+    env: &mut Environment,
+    allocator: CFAllocatorRef,
+    bytes: ConstPtr<u8>,
+    length: CFIndex,
+    encoding: CFStringEncoding,
+    base: CFURLRef,
+    compatibility: bool,
+) -> CFURLRef {
+    use crate::frameworks::foundation::ns_url::resolve_byte_reference;
+    assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default());
+    if length < 0 || bytes.is_null() || !matches!(encoding, kCFStringEncodingASCII | kCFStringEncodingUTF8) {
+        return nil;
+    }
+    let base = if base == nil {
+        None
+    } else {
+        let file: bool = msg![env; base isFileURL];
+        let string: id = if file { CFURLGetString(env, base) } else { msg![env; base absoluteString] };
+        if string == nil { return nil; }
+        Some(to_rust_string(env, string).into_owned())
+    };
+    let data = env.mem.bytes_at(bytes, length as u32);
+    if encoding == kCFStringEncodingASCII && !data.is_ascii() {
+        return nil;
+    }
+    let Ok(reference) = std::str::from_utf8(data) else { return nil };
+    let result = resolve_byte_reference(base.as_deref(), reference, compatibility);
+    let string = from_rust_string(env, result);
+    let url: id = msg_class![env; NSURL alloc];
+    let url: id = msg![env; url initWithString:string];
+    release(env, string);
+    url
+}
+
 fn CFURLCreateWithBytes(
     env: &mut Environment,
     allocator: CFAllocatorRef,
@@ -361,6 +398,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFURLGetFileSystemRepresentation(_, _, _, _)),
     export_c_func!(CFURLCreatePropertyFromResource(_, _, _, _)),
     export_c_func!(CFURLCreateFromFileSystemRepresentation(_, _, _, _)),
+    export_c_func!(CFURLCreateAbsoluteURLWithBytes(_, _, _, _, _, _)),
     export_c_func!(CFURLCreateWithBytes(_, _, _, _, _)),
     export_c_func!(CFURLCreateWithFileSystemPath(_, _, _, _)),
     export_c_func!(CFURLCreateWithString(_, _, _)),
@@ -457,4 +495,45 @@ mod tests {
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);
     }
+}
+
+#[test]
+fn phase28_url_absolute_bytes_keep_escapes_and_resolve_against_owned_base() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    env.is_app_picker = true;
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    fn make(env: &mut Environment, bytes: &[u8], base: id, legacy: bool) -> id {
+        let len = bytes.len() as u32;
+        let storage = env.mem.alloc(len);
+        env.mem.bytes_at_mut(storage.cast(), len).copy_from_slice(bytes);
+        let url = CFURLCreateAbsoluteURLWithBytes(env, kCFAllocatorDefault,
+            storage.cast_const().cast(), len as CFIndex, kCFStringEncodingUTF8, base, legacy);
+        env.mem.free(storage);
+        url
+    }
+    let base = make(env, b"https://example.invalid/a/b?q", nil, true);
+    for (data, legacy, spelling) in [
+        (&b"../c%20d#z"[..], false, "https://example.invalid/c%20d#z"),
+        (b"https:local", true, "https://example.invalid/a/local"),
+        (b"https:local", false, "https:local"),
+        (b"?new", false, "https://example.invalid/a/b?new"),
+        (b"?new", true, "https://example.invalid/a/b?q?new"),
+    ] {
+        let u = make(env, data, base, legacy);
+        let text = CFURLGetString(env, u);
+        assert_eq!(to_rust_string(env, text), spelling);
+        assert_eq!(env.objc.refcount_for_diagnostics(u), Some(1));
+        release(env, u);
+    }
+    release(env, base);
+    let file = make(env, b"file:///a/f%20g", nil, true);
+    let path: id = msg![env; file path];
+    assert_eq!(to_rust_string(env, path), "/a/f g");
+    release(env, file);
+    assert_eq!(make(env, &[255], nil, true), nil);
+    release(env,pool);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+    env.mem.free(stack);
 }
