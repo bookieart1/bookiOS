@@ -210,6 +210,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithFrame:(CGRect)frame {
     let this: id = msg_super![env; this initWithFrame:frame];
 
+    // UIButton already installed its label and image views when a
+    // factory-created button was first initialized. Keep those children.
+    if env.objc.borrow::<UIButtonHostObject>(this).title_label != nil {
+        return this;
+    }
     let bg_color: id = msg_class![env; UIColor clearColor];
     () = msg![env; this setBackgroundColor:bg_color];
 

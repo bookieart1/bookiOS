@@ -373,6 +373,15 @@ pub fn layout_if_needed(env: &mut Environment) {
 ///
 /// Do not call this in subclasses of `UIView`.
 fn init_common(env: &mut Environment, this: id) -> id {
+    // A factory-created view may receive initWithFrame: again. Its
+    // layer already owns the sublayer tree and the registry holds one
+    // non-owning entry. A second entry survives deallocation and can alias
+    // an unrelated object when the guest allocator reuses the address.
+    if env.objc.borrow::<UIViewHostObject>(this).layer != nil {
+        log_dbg!("UIView already initialized: {this:?}");
+        return this;
+    }
+
     let view_class: Class = msg![env; this class];
     let layer_class: Class = msg![env; view_class layerClass];
     let layer: id = msg![env; layer_class layer];
@@ -1936,6 +1945,34 @@ mod tests {
         release(env, root);
         release(env, pool);
     }
+    #[test]
+    fn phase28_factory_button_second_init_reuses_view_and_weak_slot() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        for _ in 0..16 {
+            let pool: id = msg_class![env; NSAutoreleasePool new];
+            let button: id = msg_class![env; UIButton buttonWithType:0i32];
+            let original: id = msg![env; button layer];
+            let title: id = msg![env; button titleLabel];
+            let frame = CGRect { origin: CGPoint { x: 3., y: 4. }, size: CGSize { width: 74., height: 30. } };
+            let again: id = msg![env; button initWithFrame:frame];
+            let current: id = msg![env; button layer];
+            let label: id = msg![env; button titleLabel];
+            let actual: CGRect = msg![env; button frame];
+            assert_eq!(again,button);
+            assert_eq!(current,original);
+            assert_eq!(label,title);
+            assert_eq!(actual,frame);
+            assert_eq!(env.framework_state.uikit.ui_view.views.iter().filter(|&&v|v==button).count(),1);
+            release(env,pool);
+            assert!(env.objc.get_host_object(button).is_none());
+            assert!(!env.framework_state.uikit.ui_view.views.contains(&button));
+        }
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
     #[test]
     fn phase7_find_nested_controls_and_forget_detached_subtrees() {
         let env = &mut Environment::new_fake_for_test_with_thread();
