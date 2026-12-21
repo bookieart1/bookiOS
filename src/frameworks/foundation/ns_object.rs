@@ -47,6 +47,35 @@ fn three_byte_struct(types: &str, encoding: &[u8], bytes: &[u8]) -> Option<u32> 
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]))
 }
 
+// Exact, unqualified, flat three-float setter. On 32-bit ARM the
+// first two words travel in r2/r3, the third at the top of the stack.
+#[derive(Debug, PartialEq)]
+struct TripleFloat([u32; 3]);
+
+impl crate::abi::GuestArg for TripleFloat {
+    const REG_COUNT: usize = 3;
+    fn from_regs(regs: &[u32]) -> Self {
+        Self(regs[..3].try_into().unwrap())
+    }
+    fn to_regs(self, regs: &mut [u32]) {
+        regs[..3].copy_from_slice(&self.0);
+    }
+}
+
+fn triple_float(types: &str, encoding: &[u8], bytes: &[u8]) -> Option<TripleFloat> {
+    let start = types.find('{')?;
+    let dest = types[start..].trim_end_matches(|c: char| c.is_ascii_digit());
+    let name = dest.strip_prefix('{')?.strip_suffix("=fff}")?;
+    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'?')
+        || dest.as_bytes() != encoding || bytes.len() != 12
+    {
+        return None;
+    }
+    Some(TripleFloat(std::array::from_fn(|i| {
+        u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap())
+    })))
+}
+
 // The generic tokenizer intentionally collapses every aggregate to
 // a single brace. Require exact legacy iPhone CGPoint float layout.
 fn point_setter(types: &str) -> bool {
@@ -794,6 +823,20 @@ pub const CLASSES: ClassExports = objc_classes! {
                     }.expect("expected a matching three-byte value");
                     () = msg_send(env,(this,sel,word));
                 }
+                '{' => {
+                    use super::ns_value::NSValueHostObject;
+                    let triple = match env.objc.get_host_object(value)
+                        .and_then(|o| o.as_any().downcast_ref::<NSValueHostObject>()) {
+                        Some(NSValueHostObject::Raw { bytes, obj_c_type }) =>
+                            triple_float(&types, env.mem.cstr_at(*obj_c_type), bytes),
+                        _ => None,
+                    };
+                    if let Some(triple) = triple {
+                        () = msg_send(env, (this, sel, triple));
+                    } else {
+                        unimplemented!("Unsupported KVC aggregate setter {types} for {key_string}");
+                    }
+                }
                 argument_type => unimplemented!("TODO: [(NSObject*){:?} setValue:{:?} forKey:{:?}]: Received an NSValue which must be unwrapped to type {}", this, value, key, argument_type)
             };
         } else {
@@ -1089,6 +1132,42 @@ mod tests {
         assert_eq!(three_byte_struct(t, b"{Other=CCC}", &[1,2,3]),None);
         assert_eq!(three_byte_struct("v11@0:4{A=ccc}8", b"{A=ccc}", &[1,2,3]),None);
         assert_eq!(three_byte_struct("v11@0:4{X={A=CCC}}8", b"{X={A=CCC}}", &[1,2,3]),None);
+    }
+
+    #[test]
+    fn phase28_triple_float_requires_exact_flat_layout() {
+        use crate::abi::GuestArg;
+        let words = [0.0f32.to_bits(), (-2000.0f32).to_bits(), 3.5f32.to_bits()];
+        let bytes = words.map(u32::to_le_bytes).concat();
+        let setter = "v20@0:4{Vector=fff}8";
+        let kind = b"{Vector=fff}";
+        let value = triple_float(setter, kind, &bytes).unwrap();
+        let mut regs = [1, 2, 3, 4];
+        value.to_regs(&mut regs);
+        assert_eq!(regs[..3],words);
+        assert_eq!(regs[3],4);
+        assert_eq!(TripleFloat::from_regs(&regs),TripleFloat(words));
+        let mut env = crate::Environment::new_fake_for_test_with_thread();
+        let mut regs = [0u32; 16];
+        let stack: crate::mem::MutPtr<u32> = env.mem.alloc(12).cast();
+        env.mem.write(stack, 0xaaaaaaaa_u32);
+        env.mem.write(stack+2, 0xcccccccc_u32);
+        regs[13] = (stack+2).to_bits();
+        let old_sp = crate::abi::extend_stack_for_args(5,&mut regs);
+        let mut offset = 2;
+        crate::abi::write_next_arg(&mut offset,&mut regs,&mut env.mem,
+            TripleFloat(words));
+        assert_eq!(offset, 5);
+        assert_eq!(regs[..4], [0,0,words[0],words[1]]);
+        assert_eq!(regs[13], old_sp-4);
+        assert_eq!(env.mem.read(stack+1),words[2]);
+        assert_eq!(env.mem.read(stack),0xaaaaaaaa);
+        assert_eq!(env.mem.read(stack+2),0xcccccccc);
+        env.mem.free(stack.cast());
+        assert!(triple_float(setter, b"{Color=fff}", &bytes).is_none());
+        assert!(triple_float(setter, kind, &bytes[..8]).is_none());
+        assert!(triple_float("v@:{A=iii}", b"{A=iii}", &bytes).is_none());
+        assert!(triple_float("v@:{V={A=fff}}", b"{V={A=fff}}", &bytes).is_none());
     }
 
     #[test]
