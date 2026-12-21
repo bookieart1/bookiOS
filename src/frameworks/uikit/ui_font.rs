@@ -101,6 +101,12 @@ pub const UITextAlignmentLeft: UITextAlignment = 0;
 pub const UITextAlignmentCenter: UITextAlignment = 1;
 pub const UITextAlignmentRight: UITextAlignment = 2;
 
+fn ui_letter_height(env: &mut Environment, this: id, capital: bool) -> CGFloat {
+    let host = env.objc.borrow::<UIFontHostObject>(this);
+    let font = env.framework_state.uikit.ui_font.get_font_by_kind(host.kind);
+    host.size * font.letter_height(capital) as CGFloat / font.units_per_em() as CGFloat
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -240,6 +246,15 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (CGFloat)pointSize {
     let host_object = env.objc.borrow::<UIFontHostObject>(this);
     host_object.size
+}
+
+// UIFont reports points. CGFont stores these metrics in design units.
+- (CGFloat)capHeight {
+    ui_letter_height(env, this, true)
+}
+
+- (CGFloat)xHeight {
+    ui_letter_height(env, this, false)
 }
 
 - (CGFloat)ascender {
@@ -825,4 +840,25 @@ fn get_equivalent_font(system_font: &str) -> Option<FontKind> {
         "Georgia-Italic" => None,
         _ => None,
     }
+}
+
+#[test]
+fn phase28_cap_and_x_height_follow_face_and_point_size() {
+    use crate::objc::{msg_class, release};
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let face = Font::from_vec(include_bytes!("../../../touchHLE_fonts/LiberationSans-Regular.ttf").to_vec());
+    let units = face.units_per_em() as CGFloat;
+    let caps = face.letter_height(true) as CGFloat;
+    let lower = face.letter_height(false) as CGFloat;
+    assert!(lower>0. && caps>lower);
+    env.framework_state.uikit.ui_font.fonts.insert(FontKind::SansRegular, face);
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    for size in [12.5f32,25.0] {
+        let font: id = msg_class![env; UIFont systemFontOfSize:size];
+        let cap: CGFloat = msg![env; font capHeight];
+        let x: CGFloat = msg![env; font xHeight];
+        assert!((cap - caps * size/units).abs()<0.0001);
+        assert!((x - lower * size/units).abs()<0.0001);
+    }
+    release(env,pool);
 }
