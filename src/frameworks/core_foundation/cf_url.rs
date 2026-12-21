@@ -46,6 +46,18 @@ const kCFURLHFSPathStyle: CFURLPathStyle = 1;
 #[allow(dead_code)]
 const kCFURLWindowsPathStyle: CFURLPathStyle = 2;
 
+#[test]
+fn phase28_absent_url_does_not_touch_output() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let buffer = env.mem.alloc(8);
+    env.mem.bytes_at_mut(buffer.cast(), 8).fill(0x5a);
+    for resolve in [true, false] {
+        assert!(!CFURLGetFileSystemRepresentation(env, nil, resolve, buffer.cast(), 8));
+        assert_eq!(env.mem.bytes_at(buffer.cast(), 8), &[0x5a; 8]);
+    }
+    env.mem.free(buffer);
+}
+
 pub fn CFURLGetFileSystemRepresentation(
     env: &mut Environment,
     url: CFURLRef,
@@ -53,6 +65,9 @@ pub fn CFURLGetFileSystemRepresentation(
     buffer: MutPtr<u8>,
     buffer_size: CFIndex,
 ) -> bool {
+    if url == nil || buffer.is_null() || buffer_size <= 0 {
+        return false;
+    }
     if resolve_against_base {
         // this function usually called to resolve resources from the main
         // bundle
@@ -60,7 +75,9 @@ pub fn CFURLGetFileSystemRepresentation(
         // TODO: use absoluteURL instead once implemented
         let path = msg![env; url path];
         // TODO: avoid copy
-        assert!(to_rust_string(env, path).starts_with('/'));
+        if path == nil || !to_rust_string(env, path).starts_with('/') {
+            return false;
+        }
     }
     let buffer_size: NSUInteger = buffer_size.try_into().unwrap();
 
