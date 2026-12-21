@@ -13,6 +13,7 @@ use super::{
     _nib_archive_decoder, ns_keyed_unarchiver, ns_string, ns_url, NSComparisonResult, NSNotFound,
     NSRange, NSUInteger,
 };
+use crate::frameworks::core_foundation::cf_allocator::CFAllocatorRef;
 use crate::abi::{CallFromHost, DotDotDot, GuestFunction};
 use crate::frameworks::foundation::ns_keyed_archiver::{
     encode_object, get_value_to_encode_for_current_key,
@@ -82,6 +83,7 @@ pub(super) struct ArrayHostObject {
     /// fixed upper bound. Foundation's `initWithCapacity:` is only a storage
     /// hint, so ordinary NSMutableArray instances leave this unset.
     fixed_capacity: Option<usize>,
+    cf_cleanup: Option<(CFAllocatorRef, GuestFunction)>,
 }
 impl HostObject for ArrayHostObject {}
 
@@ -710,6 +712,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_object = Box::new(ArrayHostObject {
         array: Vec::new(),
         fixed_capacity: None,
+        cf_cleanup: None,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -819,6 +822,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dealloc {
+    let state = env.objc.borrow_mut::<ArrayHostObject>(this);
+    if let Some((allocator, release)) = state.cf_cleanup.take() {
+        for item in std::mem::take(&mut state.array) {
+            () = release.call_from_host(env, (allocator, item));
+        }
+    }
     env.objc.dealloc_object(this, &mut env.mem)
 }
 
@@ -847,6 +856,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_object = Box::new(ArrayHostObject {
         array: Vec::new(),
         fixed_capacity: None,
+        cf_cleanup: None,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -1252,6 +1262,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+// Callback arrays can contain raw non-object pointers. In particular a
+// release-only table transfers ownership without an implicit retain.
+pub(crate) fn from_cf_values(env: &mut Environment, items: Vec<id>,
+    cleanup: Option<(CFAllocatorRef, GuestFunction)>) -> id {
+    let result: id = msg_class![env; _touchHLE_NSArray_non_retaining alloc];
+    let host = env.objc.borrow_mut::<ArrayHostObject>(result);
+    host.array = items;
+    host.cf_cleanup = cleanup;
+    result
+}
 
 fn checked_slice(count: NSUInteger, range: NSRange) -> std::ops::Range<NSUInteger> {
     let start = range.location;

@@ -10,7 +10,11 @@
 
 use super::cf_allocator::{kCFAllocatorDefault, CFAllocatorRef};
 use super::CFIndex;
-use crate::dyld::{export_c_func, FunctionExports};
+use crate::dyld::{export_c_func, FunctionExports, ConstantExports, HostConstant};
+use crate::abi::CallFromHost;
+use crate::mem::ConstPtr;
+// Same 32-bit layout and callback signatures as the dictionary value callbacks.
+use crate::frameworks::foundation::ns_dictionary::CFDictionaryValueCallBacks as CFArrayCallBacks;
 use crate::frameworks::foundation::{ns_array, NSUInteger};
 use crate::mem::ConstVoidPtr;
 use crate::objc::{id, msg, msg_class};
@@ -19,6 +23,57 @@ use crate::Environment;
 #[allow(dead_code)]
 pub type CFArrayRef = super::CFTypeRef;
 pub type CFMutableArrayRef = super::CFTypeRef;
+
+pub const CONSTANTS: ConstantExports = &[(
+    "_kCFTypeArrayCallBacks",
+    HostConstant::Custom(|env| {
+        let common = super::cf_dictionary::create_default_callback_functions(&mut env.mem, &mut env.dyld);
+        env.mem.alloc_and_write(CFArrayCallBacks {
+            version: 0,
+            retain: common.retain,
+            release: common.release,
+            copy_desc: common.copy_desc,
+            equal: common.equal,
+        }).cast_void().cast_const()
+    }),
+)];
+
+fn CFArrayCreate(
+    env: &mut Environment,
+    allocator: CFAllocatorRef,
+    values: ConstPtr<ConstVoidPtr>,
+    count: CFIndex,
+    callbacks: ConstPtr<CFArrayCallBacks>,
+) -> CFArrayRef {
+    assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default());
+    let count = u32::try_from(count).expect("negative CFArray element count");
+    if count > 0 {
+        let bytes = count.checked_mul(crate::mem::guest_size_of::<ConstVoidPtr>()).unwrap();
+        let _ = env.mem.bytes_at(values.cast(), bytes);
+    }
+    let callbacks = if callbacks.is_null() {
+        None
+    } else {
+        let table = env.mem.read(callbacks);
+        assert!(table.version == 0);
+        Some(table)
+    };
+    let mut items: Vec<id> = (0..count).map(|i| env.mem.read(values + i).cast_mut().cast()).collect();
+    let mut cleanup = None;
+    if let Some(table) = callbacks {
+        let retain = table.retain;
+        if !retain.to_ptr().is_null() {
+            for item in &mut items {
+                *item = retain.call_from_host(env, (allocator, *item));
+            }
+        }
+        let release = table.release;
+        if !release.to_ptr().is_null() {
+            cleanup = Some((allocator,release));
+        }
+    }
+    ns_array::from_cf_values(env,items,cleanup)
+}
 
 fn CFArrayCreateMutable(
     env: &mut Environment,
@@ -99,6 +154,7 @@ fn CFArrayRemoveValueAtIndex(env: &mut Environment, array: CFMutableArrayRef, id
 }
 
 pub const FUNCTIONS: FunctionExports = &[
+    export_c_func!(CFArrayCreate(_, _, _, _)),
     export_c_func!(CFArrayCreateMutable(_, _, _)),
     export_c_func!(CFArrayGetCount(_)),
     export_c_func!(CFArrayGetValues(_, _, _)),
@@ -186,4 +242,19 @@ fn phase3_bulk_range_contents() {
     assert!(env.mem.read(output + 2).is_null());
     crate::objc::release(env, a);
     env.mem.free(output.cast());
+}
+
+#[test]
+fn phase28_cfarray_null_callbacks_copy_opaque_slots() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let first = ConstVoidPtr::from_bits(0x21);
+    let values = env.mem.alloc_and_write(first);
+    let a = CFArrayCreate(env, kCFAllocatorDefault, values.cast_const(), 1, ConstPtr::null());
+    env.mem.free(values.cast());
+    assert_eq!(CFArrayGetCount(env,a),1);
+    assert_eq!(CFArrayGetValueAtIndex(env,a,0),first);
+    crate::objc::release(env,a);
+    let a = CFArrayCreate(env,kCFAllocatorDefault,ConstPtr::null(),0,ConstPtr::null());
+    assert_eq!(CFArrayGetCount(env,a),0);
+    crate::objc::release(env,a);
 }

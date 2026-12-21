@@ -762,3 +762,47 @@ fn phase26e_failed_scroll_members_unwind_before_view_init() {
         assert_eq!(env.mem.read(witness), 0x124);
     });
 }
+
+#[test]
+fn phase28_guest_array_release_only_and_retained_roundtrip() {
+    use crate::frameworks::core_foundation::cf_allocator::kCFAllocatorDefault;
+    use crate::frameworks::foundation::ns_dictionary::CFDictionaryValueCallBacks;
+    with_guest_test(|env| {
+        let create = api(env, "_CFArrayCreate");
+        // Callback receives allocator in r0 and value in r1. Return r1
+        // from retain and count each release in the guest-owned slot.
+        let words = [0xe1a00001u32,0xe12fff1e,0xe5912000,0xe2822001,0xe5812000,0xe12fff1e];
+        let code=env.mem.alloc(24).cast::<u32>();
+        for (i,word) in words.into_iter().enumerate() { env.mem.write(code + i as u32,word); }
+        let counter=env.mem.alloc_and_write(0u32);
+        let slots = env.mem.alloc_and_write(counter);
+        for copy in [false,true] {
+            let cb=env.mem.alloc_and_write(CFDictionaryValueCallBacks {
+                version:0, retain:if copy {GuestFunction::from_addr_with_thumb_bit(code.to_bits())} else {GuestFunction::null_ptr()},
+                release:GuestFunction::from_addr_with_thumb_bit(code.to_bits()+8),
+                copy_desc:GuestFunction::null_ptr(), equal:GuestFunction::null_ptr()
+            });
+            let a:id=create.call_from_host(env,(kCFAllocatorDefault,slots,1i32,cb));
+            env.mem.free(cb.cast());
+            let v:id=msg![env; a objectAtIndex:0u32];
+            assert_eq!(v.to_bits(),counter.to_bits());
+            release(env,a);
+        }
+        assert_eq!(env.mem.read(counter),2);
+        let value: id = msg_class![env; NSObject new];
+        let owned_slots=env.mem.alloc_and_write(value);
+        let (_,crate::dyld::HostConstant::Custom(make)) =
+            &crate::frameworks::core_foundation::cf_array::CONSTANTS[0] else { unreachable!() };
+        let table = make(env);
+        let a:id = create.call_from_host(env,(kCFAllocatorDefault,owned_slots,1i32,table));
+        assert_eq!(env.objc.get_refcount(value).get(),2);
+        release(env,a);
+        assert_eq!(env.objc.get_refcount(value).get(),1);
+        release(env,value);
+        env.mem.free(owned_slots.cast());
+
+        env.mem.free(slots.cast());
+        env.mem.free(counter.cast());
+        env.mem.free(code.cast());
+    });
+}
