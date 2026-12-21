@@ -361,6 +361,36 @@ fn init_with_dictionary_common(env: &mut Environment, this: id, other_dict: id) 
     this
 }
 
+// Snapshot the source before dispatching copy. A guest's copyWithZone:
+// may re-enter the dictionary. The source must remain visible throughout.
+fn init_dictionary_copying_items(env: &mut Environment, this: id, source: id, copy: bool) -> id {
+    let keys: id = msg![env; source allKeys];
+    let count: NSUInteger = msg![env; keys count];
+    let mut entries = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let key: id = msg![env; keys objectAtIndex:index];
+        let value: id = msg![env; source objectForKey:key];
+        assert!(key != nil && value != nil);
+        entries.push((retain(env, key), retain(env, value)));
+    }
+    let mut result = DictionaryHostObject::default();
+    for (key, value) in entries {
+        if copy {
+            // One level only. The ordinary insertion path copies the key.
+            let item: id = msg![env; value copy];
+            assert_ne!(item, nil);
+            result.insert(env, key, item, true);
+            release(env, item);
+        } else {
+            result.insert(env, key, value, true);
+        }
+        release(env, key);
+        release(env, value);
+    }
+    *env.objc.borrow_mut(this) = result;
+    this
+}
+
 /// Helper function so share `initWithObjects:ForKeys:` implementations
 fn init_with_objects_for_keys_common(env: &mut Environment, this: id, objects: id, keys: id) -> id {
     let keys_size: NSUInteger = msg![env; keys count];
@@ -981,6 +1011,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithDictionary:(id)dictionary {
     init_with_dictionary_common(env, this, dictionary)
 }
+- (id)initWithDictionary:(id)dictionary copyItems:(bool)copy_items {
+    init_dictionary_copying_items(env, this, dictionary, copy_items)
+}
 
 - (id)initWithObjects:(id)objects //NSArray *
               forKeys:(id)keys { //NSArray *
@@ -1082,6 +1115,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)initWithDictionary:(id)dictionary {
     init_with_dictionary_common(env, this, dictionary)
+}
+- (id)initWithDictionary:(id)dictionary copyItems:(bool)copy_items {
+    init_dictionary_copying_items(env, this, dictionary, copy_items)
 }
 
 - (id)init {
@@ -1536,6 +1572,48 @@ fn encode_with_coder_inner(env: &mut Environment, dict: id, coder: id) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_dictionary_copy_options_preserve_depth_ownership_and_mutability() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let key = get_static_str(env, "first");
+        let second = get_static_str(env, "second");
+        let value: id = msg_class![env; NSMutableString new];
+        () = msg![env; value appendString:key];
+        let nested: id = msg_class![env; NSMutableArray arrayWithObject:value];
+        let source: id = msg_class![env; NSMutableDictionary new];
+        () = msg![env; source setObject:value forKey:key];
+        () = msg![env; source setObject:nested forKey:second];
+        let a: id = msg_class![env; NSDictionary alloc];
+        let a: id = msg![env; a initWithDictionary:source copyItems:false];
+        let b: id = msg_class![env; NSMutableDictionary alloc];
+        let b: id = msg![env; b initWithDictionary:source copyItems:true];
+        let count: NSUInteger = msg![env; source count];
+        assert_eq!(count, 2);
+        release(env, source);
+        release(env, pool);
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        () = msg![env; value appendString:second];
+        let alias: id = msg![env; a objectForKey:key];
+        let snapshot: id = msg![env; b objectForKey:key];
+        assert_eq!(alias, value);
+        assert_ne!(snapshot, value);
+        let unchanged: bool = msg![env; snapshot isEqual:key];
+        assert!(unchanged);
+        let array: id = msg![env; b objectForKey:second];
+        assert_ne!(array, nested);
+        let inner: id = msg![env; array objectAtIndex:0u32];
+        assert_eq!(inner, value);
+        () = msg![env; b removeObjectForKey:key];
+        let count: NSUInteger = msg![env; b count];
+        assert_eq!(count, 1);
+        release(env, a);
+        release(env, b);
+        release(env, pool);
+        assert_eq!(env.objc.get_refcount(value).get(), 1);
+        release(env, value);
+    }
 
     #[test]
     fn development_256_mutable_dictionary_inherits_all_keys_for_object() {
