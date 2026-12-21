@@ -98,7 +98,39 @@ const CONSTANTS: ConstantExports = &[
         HostConstant::Custom(|env| env.mem.alloc_and_write(-1f64).cast().cast_const()),
     ),
     (
+        "_kCLLocationAccuracyThreeKilometers",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(3000f64).cast().cast_const()),
+    ),
+    (
+        "_kCLLocationAccuracyHundredMeters",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(100f64).cast().cast_const()),
+    ),
+    (
+        "_kCLLocationAccuracyNearestTenMeters",
+        HostConstant::Custom(|env| env.mem.alloc_and_write(10f64).cast().cast_const()),
+    ),
+    (
         "_kCLLocationAccuracyKilometer",
         HostConstant::Custom(|env| env.mem.alloc_and_write(1000f64).cast().cast_const()),
     ),
 ];
+
+
+#[test]
+fn phase28_accuracy_constants_are_double_meters_even_without_a_provider() {
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    for (name,expected) in [
+        ("_kCLLocationAccuracyBest",-1.0f64),
+        ("_kCLLocationAccuracyNearestTenMeters",10.0),
+        ("_kCLLocationAccuracyHundredMeters",100.0),
+        ("_kCLLocationAccuracyKilometer",1000.0),
+        ("_kCLLocationAccuracyThreeKilometers",3000.0),
+    ] {
+        let mut values = CONSTANTS.iter().filter(|(key,_)| *key == name);
+        let Some((_, HostConstant::Custom(create))) = values.next() else { panic!("missing {name}") };
+        let addr = create(env);
+        let value: CLLocationAccuracy = env.mem.read(addr.cast());
+        assert_eq!(value,expected);
+        assert!(values.next().is_none());
+    }
+}
