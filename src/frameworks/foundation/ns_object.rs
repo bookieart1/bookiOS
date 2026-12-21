@@ -34,6 +34,26 @@ use crate::objc::{
 };
 use crate::Environment;
 
+// The generic tokenizer intentionally collapses every aggregate to
+// a single brace. Require exact legacy iPhone CGPoint float layout.
+fn point_setter(types: &str) -> bool {
+    types.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with("{CGPoint=ff}")
+}
+
+fn unbox_point(env: &Environment, value: id) -> Option<crate::frameworks::core_graphics::CGPoint> {
+    use super::ns_value::NSValueHostObject;
+    use crate::frameworks::core_graphics::CGPoint;
+    match env.objc.get_host_object(value)?.as_any().downcast_ref::<NSValueHostObject>()? {
+        NSValueHostObject::CGPoint(point) => Some(*point),
+        NSValueHostObject::Raw { bytes, obj_c_type } if bytes.len() == 8 &&
+            env.mem.cstr_at(*obj_c_type) == b"{CGPoint=ff}" => Some(CGPoint {
+            x: f32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            y: f32::from_le_bytes(bytes[4..].try_into().unwrap()),
+        }),
+        _ => None,
+    }
+}
+
 /// Decode the top-level Objective-C type tokens in a method encoding while
 /// ignoring stack offsets and the contents of compound types.  Old games use
 /// both compact encodings (v@:@) and offset-bearing encodings (v12@0:4i8).
@@ -725,6 +745,10 @@ pub const CLASSES: ClassExports = objc_classes! {
                     let value: u64 = msg![env; value unsignedLongLongValue];
                     () = msg_send(env, (this, sel, value));
                 },
+                '{' if point_setter(&types) => {
+                    let point = unbox_point(env, value).expect("CGPoint setter requires a matching point value");
+                    () = msg_send(env, (this, sel, point));
+                }
                 argument_type => unimplemented!("TODO: [(NSObject*){:?} setValue:{:?} forKey:{:?}]: Received an NSValue which must be unwrapped to type {}", this, value, key, argument_type)
             };
         } else {
@@ -980,6 +1004,35 @@ forUndefinedKey:(id)key { // NSString*
 mod tests {
     use super::*;
     use crate::objc::release;
+
+    #[test]
+    fn phase28_point_setter_rejects_unrelated_same_size_boxes() {
+        use crate::frameworks::core_graphics::{CGPoint, CGSize};
+        assert!(point_setter("v16@0:4{CGPoint=ff}8"));
+        assert!(point_setter("v@:{CGPoint=ff}"));
+        assert!(!point_setter("v16@0:4{CGSize=ff}8"));
+        assert!(!point_setter("v24@0:4{CGPoint=dd}8"));
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let point = CGPoint { x: -1.25, y: 42.75 };
+        let value: id = msg_class![env; NSValue valueWithCGPoint:point];
+        assert_eq!(unbox_point(env,value),Some(point));
+        let size = CGSize { width: -1.25, height: 42.75 };
+        let value: id = msg_class![env; NSValue valueWithCGSize:size];
+        assert_eq!(unbox_point(env,value),None);
+        let storage = env.mem.alloc_and_write(point);
+        let kind = env.mem.alloc_and_write_cstr(b"{CGPoint=ff}");
+        let ptr:crate::mem::ConstVoidPtr = storage.cast_const().cast();
+        let value: id = msg_class![env; NSValue valueWithBytes:ptr objCType:(kind.cast_const())];
+        env.mem.free(storage);
+        env.mem.free(kind);
+        assert_eq!(unbox_point(env,value),Some(point));
+        release(env,pool);
+        env.cpu.regs_mut()[Cpu::SP]=0;
+        env.mem.free(stack);
+    }
 
     #[test]
     fn method_type_parser_handles_offsets_and_compound_arguments() {
