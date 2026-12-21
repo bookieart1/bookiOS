@@ -17,6 +17,7 @@ use crate::Environment;
 const UISegmentedControlNoSegment: NSInteger = -1;
 
 struct Segment {
+    archived: id,
     title: id,
     image: id,
     enabled: bool,
@@ -26,6 +27,7 @@ struct Segment {
 impl Default for Segment {
     fn default() -> Self {
         Self {
+            archived: nil,
             title: nil,
             image: nil,
             enabled: true,
@@ -80,6 +82,10 @@ fn segment_for_item(env: &mut Environment, item: id) -> Segment {
 }
 
 fn release_segment(env: &mut Environment, segment: Segment) {
+    if segment.archived != nil {
+        () = msg![env; (segment.archived) removeFromSuperview];
+        release(env, segment.archived);
+    }
     release(env, segment.title);
     release(env, segment.image);
 }
@@ -88,6 +94,85 @@ fn checked_index(host: &UISegmentedControlHostObject, index: NSUInteger) -> usiz
     let index = usize::try_from(index).unwrap();
     assert!(index < host.segments.len());
     index
+}
+
+// Archives contain two orderings: the segment list is logical, the
+// subview array is back-to-front and can be the exact reverse.
+#[derive(Default)]
+struct ArchivedSegment {
+    superclass: super::UIControlHostObject,
+    info: id,
+    label: id,
+}
+impl_HostObject_with_superclass!(ArchivedSegment);
+
+fn sync_archived(env: &mut Environment, control: id) {
+    let host = env.objc.borrow::<UISegmentedControlHostObject>(control);
+    let selected = host.selected_segment_index;
+    let rows: Vec<_> = host.segments.iter().enumerate()
+        .filter(|(_, s)| s.archived != nil)
+        .map(|(i, s)| (i as NSInteger, s.archived, s.title, s.enabled)).collect();
+    for (i, child, title, enabled) in rows {
+        let label = env.objc.borrow::<ArchivedSegment>(child).label;
+        if label == nil { continue; }
+        let fg: id = msg_class![env; UIColor whiteColor];
+        let bg: id = if i == selected {
+            msg_class![env; UIColor colorWithRed:0.12f32 green:0.35f32 blue:0.65f32 alpha:1.0f32]
+        } else {
+            msg_class![env; UIColor colorWithWhite:0.23f32 alpha:1.0f32]
+        };
+        let alpha = if enabled { 1.0f32 } else { 0.5f32 };
+        () = msg![env; child setAlpha:alpha];
+        () = msg![env; label setText:title];
+        () = msg![env; label setTextColor:fg];
+        () = msg![env; label setBackgroundColor:bg];
+    }
+}
+
+// Prefer the decoded frames, including nonuniform widths. Never let a
+// drag ending above or below a row toggle an unrelated mode.
+fn tracked_index(env: &mut Environment, control: id, bounds: CGRect, point: CGPoint) -> Option<usize> {
+    let x = point.x - bounds.origin.x;
+    let y = point.y - bounds.origin.y;
+    if !(x >= 0.0 && x < bounds.size.width && y >= 0.0 && y < bounds.size.height) {
+        return None;
+    }
+    let host = env.objc.borrow::<UISegmentedControlHostObject>(control);
+    let count = host.segments.len();
+    if count == 0 { return None; }
+    if host.segments.iter().all(|s| s.archived != nil) {
+        let children: Vec<id> = host.segments.iter().map(|s| s.archived).collect();
+        for (i, child) in children.into_iter().enumerate() {
+            let frame: CGRect = msg![env; child frame];
+            if point.x >= frame.origin.x && point.x < frame.origin.x + frame.size.width {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+    Some(((x / bounds.size.width * count as f32) as usize).min(count - 1))
+}
+
+fn load_segments(env: &mut Environment, control: id, items: id) {
+    let count: NSUInteger = msg![env; items count];
+    let mut decoded = Vec::new();
+    for i in 0..count {
+        let child: id = msg![env; items objectAtIndex:i];
+        let segment = if let Some(obj) = env.objc.get_host_object(child)
+            .and_then(|o| o.as_any().downcast_ref::<ArchivedSegment>()) {
+            let info = obj.info;
+            let mut segment = if info == nil { Segment::default() } else { segment_for_item(env, info) };
+            segment.archived = retain(env, child);
+            let frame: CGRect = msg![env; child frame];
+            segment.width = frame.size.width;
+            () = msg![env; child setUserInteractionEnabled:false];
+            segment
+        } else {
+            segment_for_item(env, child)
+        };
+        decoded.push(segment);
+    }
+    env.objc.borrow_mut::<UISegmentedControlHostObject>(control).segments = decoded;
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -120,18 +205,40 @@ pub const CLASSES: ClassExports = objc_classes! {
     this
 }
 
-// Archived segment subviews remain a rendering limitation, but the control
-// now has valid bounded state and accessors.
 - (id)initWithCoder:(id)coder {
-    msg_super![env; this initWithCoder:coder]
+    use crate::frameworks::foundation::ns_string::get_static_str;
+    let this: id = msg_super![env; this initWithCoder:coder];
+    let key = get_static_str(env, "UISegments");
+    let items: id = msg![env; coder decodeObjectForKey:key];
+    if items != nil {
+        load_segments(env, this, items);
+        let key = get_static_str(env, "UISegmentedControlStyle");
+        let style: NSInteger = msg![env; coder decodeIntegerForKey:key];
+        let key = get_static_str(env, "UISegmentedControlTintColor");
+        let tint: id = msg![env; coder decodeObjectForKey:key];
+        retain(env, tint);
+        let host = env.objc.borrow_mut::<UISegmentedControlHostObject>(this);
+        host.style = style;
+        host.tint_color = tint;
+        let key = get_static_str(env, "UISelectedSegmentIndex");
+        if msg![env; coder containsValueForKey:key] {
+            let index: NSInteger = msg![env; coder decodeIntegerForKey:key];
+            () = msg![env; this setSelectedSegmentIndex:index];
+        } else {
+            sync_archived(env, this);
+        }
+    }
+    this
 }
 
 - (())dealloc {
-    let host = std::mem::take(env.objc.borrow_mut::<UISegmentedControlHostObject>(this));
-    for segment in host.segments {
+    let host = env.objc.borrow_mut::<UISegmentedControlHostObject>(this);
+    let tint = host.tint_color;
+    let segments = std::mem::take(&mut host.segments);
+    for segment in segments {
         release_segment(env, segment);
     }
-    release(env, host.tint_color);
+    release(env, tint);
     msg_super![env; this dealloc]
 }
 
@@ -195,6 +302,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let old_image = std::mem::replace(&mut host.segments[index].image, nil);
     release(env, old_title);
     release(env, old_image);
+    sync_archived(env, this);
 }
 
 - (id)imageForSegmentAtIndex:(NSUInteger)index {
@@ -213,6 +321,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let old_title = std::mem::replace(&mut host.segments[index].title, nil);
     release(env, old_image);
     release(env, old_title);
+    sync_archived(env, this);
 }
 
 - (NSInteger)selectedSegmentIndex {
@@ -223,6 +332,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let count = env.objc.borrow::<UISegmentedControlHostObject>(this).segments.len() as NSInteger;
     assert!(index == UISegmentedControlNoSegment || (0..count).contains(&index));
     env.objc.borrow_mut::<UISegmentedControlHostObject>(this).selected_segment_index = index;
+    sync_archived(env, this);
 }
 
 - (bool)isMomentary {
@@ -265,6 +375,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         checked_index(host, index)
     };
     env.objc.borrow_mut::<UISegmentedControlHostObject>(this).segments[index].enabled = enabled;
+    sync_archived(env, this);
 }
 
 - (f32)widthForSegmentAtIndex:(NSUInteger)index {
@@ -283,19 +394,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())endTrackingWithTouch:(id)touch withEvent:(id)event {
     let bounds: CGRect = msg![env; this bounds];
     let point: CGPoint = msg![env; touch locationInView:this];
-    let (count, momentary) = {
+    if let Some(index) = tracked_index(env, this, bounds, point) {
         let host = env.objc.borrow::<UISegmentedControlHostObject>(this);
-        (host.segments.len(), host.momentary)
-    };
-    if count > 0 && bounds.size.width > 0.0 &&
-        point.x >= bounds.origin.x && point.x < bounds.origin.x + bounds.size.width {
-        let relative = (point.x - bounds.origin.x) / bounds.size.width;
-        let index = ((relative * count as f32) as usize).min(count - 1);
-        if env.objc.borrow::<UISegmentedControlHostObject>(this).segments[index].enabled {
+        let momentary = host.momentary;
+        if host.segments[index].enabled && (momentary || host.selected_segment_index != index as NSInteger) {
             env.objc.borrow_mut::<UISegmentedControlHostObject>(this).selected_segment_index = index as NSInteger;
+            sync_archived(env, this);
             send_actions(env, this, event, UIControlEventValueChanged);
             if momentary {
                 env.objc.borrow_mut::<UISegmentedControlHostObject>(this).selected_segment_index = UISegmentedControlNoSegment;
+                sync_archived(env, this);
             }
         }
     }
@@ -307,19 +415,96 @@ pub const CLASSES: ClassExports = objc_classes! {
 // Undocumented class used by UISegmentedControl
 @implementation UISegment: UIControl
 
-- (id)initWithFrame:(CGRect)frame {
-    log!("[(UISegment*){:?} initWithFrame:{:?}] Attempted to initialize undocumented class from outside of the NIB.", this, frame);
-    unreachable!()
+ + (id)allocWithZone:(NSZonePtr)_zone {
+    env.objc.alloc_object(this, Box::<ArchivedSegment>::default(), &mut env.mem)
 }
 
-// NSCoding implementation
 - (id)initWithCoder:(id)coder {
-    log!("[(UISegment*){:?} initWithCoder:{:?}] TODO: UISegment archive rendering remains unsupported.", this, coder);
-    msg_super![env; this initWithCoder:coder]
+    use crate::frameworks::foundation::ns_string::get_static_str;
+    use crate::frameworks::uikit::ui_font::UITextAlignmentCenter;
+    let this: id = msg_super![env; this initWithCoder:coder];
+    let key = get_static_str(env, "UISegmentInfo");
+    let info: id = msg![env; coder decodeObjectForKey:key];
+    if info != nil {
+        retain(env, info);
+        env.objc.borrow_mut::<ArchivedSegment>(this).info = info;
+        let string_class: Class = msg_class![env; NSString class];
+        if msg![env; info isKindOfClass:string_class] {
+            let mut rect: CGRect = msg![env; this bounds];
+            rect.origin.x = rect.origin.x + 0.5;
+            rect.size.width = (rect.size.width - 1.0).max(0.0);
+            let label: id = msg_class![env; UILabel alloc];
+            let label: id = msg![env; label initWithFrame:rect];
+            let font: id = msg_class![env; UIFont boldSystemFontOfSize:12.0f32];
+            () = msg![env; label setFont:font];
+            () = msg![env; label setTextAlignment:UITextAlignmentCenter];
+            () = msg![env; label setText:info];
+            () = msg![env; this addSubview:label];
+            env.objc.borrow_mut::<ArchivedSegment>(this).label = label;
+        }
+    }
+    this
 }
-
-// TODO: all of it
+- (())dealloc {
+    let state = env.objc.borrow::<ArchivedSegment>(this);
+    let (info, label) = (state.info, state.label);
+    release(env, info);
+    release(env, label);
+    msg_super![env; this dealloc]
+}
 
 @end
-
 };
+
+#[test]
+fn phase28_segments_use_logical_array_order_and_real_selection() {
+    use crate::frameworks::foundation::{ns_string::get_static_str, ns_array};
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let frame = CGRect::default();
+    let control: id = msg_class![env; UISegmentedControl alloc];
+    let control: id = msg![env; control initWithFrame:frame];
+    let mut logical = Vec::new();
+    for text in ["Left", "Right"] {
+        let view: id = msg_class![env; UISegment alloc];
+        let view: id = msg![env; view initWithFrame:frame];
+        let title = get_static_str(env, text);
+        retain(env, title);
+        env.objc.borrow_mut::<ArchivedSegment>(view).info = title;
+        logical.push(view);
+    }
+    let mut bounds = frame;
+    bounds.size.width = 160.0;
+    bounds.size.height = 25.0;
+    for (child, x, width) in [(logical[0], 0.0, 100.0), (logical[1], 100.0, 60.0)] {
+        let mut rect = bounds;
+        rect.origin.x = x;
+        rect.size.width = width;
+        () = msg![env; child setFrame:rect];
+    }
+    for &child in logical.iter().rev() {
+        () = msg![env; control addSubview:child];
+    }
+    let items = ns_array::from_vec(env, logical);
+    load_segments(env, control, items);
+    release(env, items);
+    for (x,y,expected) in [(90.0, 11.0, Some(0)), (100.0, 11.0, Some(1)),
+            (160.0, 11.0, None), (20.0, -1.0, None), (10.0, 25.0, None)] {
+        assert_eq!(tracked_index(env, control, bounds, CGPoint{x,y}), expected);
+    }
+    let count: NSUInteger = msg![env; control numberOfSegments];
+    assert_eq!(count, 2);
+    let title: id = msg![env; control titleForSegmentAtIndex:0u32];
+    assert_eq!(title, get_static_str(env, "Left"));
+    () = msg![env; control setSelectedSegmentIndex:1i32];
+    let selected: NSInteger = msg![env; control selectedSegmentIndex];
+    assert_eq!(selected, 1);
+    () = msg![env; control removeSegmentAtIndex:0u32 animated:false];
+    let selected: NSInteger = msg![env; control selectedSegmentIndex];
+    assert_eq!(selected, 0);
+    release(env, control);
+    release(env, pool);
+    env.mem.free(stack);
+}
