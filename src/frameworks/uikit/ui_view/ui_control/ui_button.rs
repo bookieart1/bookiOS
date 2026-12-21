@@ -87,6 +87,27 @@ impl Default for UIButtonHostObject {
     }
 }
 
+// Foreground button art is distinct from the stretchable background.
+// Preserve the full control bounds for hit testing. This handles image-only
+// controls and leaves combined title/image layout to the legacy path.
+fn foreground_rect(bounds: CGRect, size: CGSize, h: NSInteger, v: NSInteger) -> CGRect {
+    fn axis(origin: CGFloat, span: CGFloat, pixels: CGFloat, alignment: NSInteger) -> (CGFloat, CGFloat) {
+        if pixels <= 0.0 || pixels >= span || alignment == 3 {
+            return (origin, span);
+        }
+        let offset = match alignment {
+            0 => ((span - pixels) * 0.5).floor(),
+            1 => 0.0,
+            2 => span - pixels,
+            _ => return (origin, span),
+        };
+        (origin + offset, pixels)
+    }
+    let (x, width) = axis(bounds.origin.x, bounds.size.width, size.width, h);
+    let (y, height) = axis(bounds.origin.y, bounds.size.height, size.height, v);
+    CGRect { origin: CGPoint { x, y }, size: CGSize { width, height } }
+}
+
 fn update(env: &mut Environment, this: id) {
     let title_label: id = msg![env; this titleLabel];
     let title: id = msg![env; this currentTitle];
@@ -98,7 +119,11 @@ fn update(env: &mut Environment, this: id) {
 
     let image_view: id = msg![env; this imageView];
     let image: id = msg![env; this currentImage];
+    let previous: id = msg![env; image_view image];
     () = msg![env; image_view setImage:image];
+    if image != previous {
+        () = msg![env; this setNeedsLayout];
+    }
 
     let background_image_view: id = msg![env; this backgroundImageView];
     let background_image: id = msg![env; this currentBackgroundImage];
@@ -295,7 +320,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     () = msg![env; title_label setFrame:bounds];
     () = msg![env; background_image_view setFrame:bounds];
-    () = msg![env; image_view setFrame:bounds];
+    let image: id = msg![env; image_view image];
+    let title: id = msg![env; title_label text];
+    let image_rect = if image != nil && title == nil {
+        let size: CGSize = msg![env; image size];
+        let host = env.objc.borrow::<UIButtonHostObject>(this);
+        foreground_rect(bounds, size, host.superclass.contentHorizontalAlignment,
+            host.superclass.contentVerticalAlignment)
+    } else {
+        bounds
+    };
+    () = msg![env; image_view setFrame:image_rect];
 }
 
 - (UIButtonType)buttonType {
@@ -592,6 +627,23 @@ pub const CLASSES: ClassExports = objc_classes! {
 mod tests {
     use super::*;
     use crate::{msg_class, Environment};
+
+    #[test]
+    fn phase28_button_art_center_fill_edges() {
+        let bounds = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: 140.0, height: 32.0 },
+        };
+        let back = CGSize { width: 59.0, height: 32.0 };
+        let play = CGSize { width: 56.0, height: 32.0 };
+        assert_eq!(foreground_rect(bounds, back, 0, 0).size, back);
+        assert_eq!({ foreground_rect(bounds, back, 0, 0).origin.x }, 40.0);
+        assert_eq!({ foreground_rect(bounds, play, 0, 0).origin.x }, 42.0);
+        assert_eq!({ foreground_rect(bounds, play, 1, 0).origin.x }, 0.0);
+        assert_eq!({ foreground_rect(bounds, back, 2, 0).origin.x }, 81.0);
+        assert_eq!(foreground_rect(bounds, play, 3, 3), bounds);
+        assert_eq!(foreground_rect(bounds, bounds.size, 0, 0), bounds);
+    }
 
     #[test]
     fn ui_button_content_edge_insets_defaults_and_round_trips() {
