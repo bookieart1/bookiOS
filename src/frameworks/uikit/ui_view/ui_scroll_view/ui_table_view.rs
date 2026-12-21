@@ -24,6 +24,15 @@ const UITableViewScrollPositionTop: UITableViewScrollPosition = 1;
 const UITableViewScrollPositionMiddle: UITableViewScrollPosition = 2;
 const UITableViewScrollPositionBottom: UITableViewScrollPosition = 3;
 
+// locationInView: is already in the table's bounds space. Scrolling
+// changes the bounds origin, so adding contentOffset again skips rows.
+fn row_for_touch(point: CGPoint, row_height: CGFloat) -> NSInteger {
+    if !point.y.is_finite() || !row_height.is_finite() || row_height <= 0.0 {
+        return -1;
+    }
+    (point.y / row_height).floor() as NSInteger
+}
+
 fn index_path_for_flat_row(
     section_row_counts: &[NSInteger],
     mut flat_row: NSInteger,
@@ -561,7 +570,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     let touch: id = msg![env; touches anyObject];
     let point: CGPoint = msg![env; touch locationInView:this];
-    let flat = ((point.y + offset.y) / row_height).floor() as NSInteger;
+    let flat = row_for_touch(point, row_height);
     let selected = index_path_for_flat_row(&counts, flat);
     let should_log = {
         let host = env.objc.borrow_mut::<UITableViewHostObject>(this);
@@ -639,6 +648,34 @@ pub(crate) const TABLE_SOURCE: ClassExports = objc_classes! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phase28_scrolled_table_tap_uses_content_space_once() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let parent: id = msg_class![env; UIView new];
+        let table: id = msg_class![env; UITableView new];
+        let frame = CGRect {
+            origin: CGPoint { x: 30.0, y: 58.0 },
+            size: CGSize { width: 420.0, height: 203.0 },
+        };
+        () = msg![env; table setFrame:frame];
+        () = msg![env; parent addSubview:table];
+        for (offset, finger_y, expected) in [(0.0,106.0,0),(113.0,176.0,2),(113.0,211.0,3)] {
+            let origin = CGPoint { x: 0.0, y: offset };
+            () = msg![env; table setContentOffset:origin];
+            let tap = CGPoint { x: 200.0, y: finger_y };
+            let point: CGPoint = msg![env; table convertPoint:tap fromView:parent];
+            let row = row_for_touch(point, 79.0);
+            assert_eq!(index_path_for_flat_row(&[4], row), Some((0, expected)));
+        }
+        release(env, table);
+        release(env, parent);
+        () = msg![env; pool drain];
+        env.mem.free(stack);
+    }
+
     #[test]
     fn phase26_visible_rows_include_partial_cells_and_exclude_exact_edges() {
         let env = &mut Environment::new_fake_for_test_with_thread();
