@@ -1026,8 +1026,8 @@ mod tests {
         let kind = env.mem.alloc_and_write_cstr(b"{CGPoint=ff}");
         let ptr:crate::mem::ConstVoidPtr = storage.cast_const().cast();
         let value: id = msg_class![env; NSValue valueWithBytes:ptr objCType:(kind.cast_const())];
-        env.mem.free(storage);
-        env.mem.free(kind);
+        env.mem.free(storage.cast());
+        env.mem.free(kind.cast());
         assert_eq!(unbox_point(env,value),Some(point));
         release(env,pool);
         env.cpu.regs_mut()[Cpu::SP]=0;
