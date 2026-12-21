@@ -74,6 +74,36 @@ impl RasterGlyph<'_> {
     }
 }
 
+// The high-level string layout path must not substitute .notdef boxes
+// for the NUL control character. Keep the original string and UTF-16
+// indices intact, including for callers of break_lines.
+fn visible_line(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.contains('\0') {
+        std::borrow::Cow::Owned(line.replace('\0', ""))
+    } else {
+        std::borrow::Cow::Borrowed(line)
+    }
+}
+
+#[test]
+fn phase28_nonprinting_nul_does_not_truncate_or_add_boxes() {
+    let font = Font::from_vec(include_bytes!("../touchHLE_fonts/LiberationSans-Regular.ttf").to_vec());
+    let rendered = |text: &str| {
+        let mut glyphs = Vec::new();
+        font.draw(16.0, text, (0.0, 0.0), None, TextAlignment::Center, 1.0, |g| {
+            glyphs.push((g.origin(), g.size()));
+        });
+        (font.calculate_text_size(16.0, text, None), glyphs)
+    };
+    let original = "A\0V\0 \0X\0";
+    let normal = rendered("AV X");
+    assert_eq!(normal.1.len(), 3);
+    assert_eq!(rendered(original), normal);
+    assert_eq!(font.break_lines(16.0, original, None)[0].1, original);
+    assert_ne!(rendered("A V X"), normal);
+    assert_eq!(rendered("\0").1.len(), 0);
+}
+
 #[test]
 fn phase11_provider_size_matches_em_and_application_font() {
     let bytes = include_bytes!("../touchHLE_fonts/LiberationSans-Regular.ttf");
@@ -337,9 +367,10 @@ impl Font {
         let mut line_x_min: f32 = 0.0;
         let mut line_x_max: f32 = 0.0;
 
+        let line = visible_line(line);
         for glyph in self
             .font
-            .layout(line, self.scale(font_size), Default::default())
+            .layout(&line, self.scale(font_size), Default::default())
         {
             let position = glyph.position();
             let h_metrics = glyph.unpositioned().h_metrics();
@@ -547,8 +578,9 @@ impl Font {
                 TextAlignment::Center => -line_width / 2.0,
                 TextAlignment::Right => -line_width,
             };
+            let line_text = visible_line(line_text);
             for glyph in self.font.layout(
-                line_text,
+                &line_text,
                 self.scale(font_size * oversample),
                 Point {
                     x: (origin.0 + line_x_offset) * oversample,
