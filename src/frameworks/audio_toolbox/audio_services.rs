@@ -140,6 +140,13 @@ fn AudioServicesGetProperty(
 }
 
 fn AudioServicesPlaySystemSound(env: &mut Environment, sys_sound_id: SystemSoundID) {
+    // Zero is the unset slot before resource initialization. A void
+    // playback request cannot produce audio for an unassigned identifier.
+    // Do not initialize an OpenAL context or report a successful creation.
+    if sys_sound_id == 0 {
+        log_once!("AudioServicesPlaySystemSound: unassigned sound 0");
+        return;
+    }
     if sys_sound_id == kSystemSoundID_Vibrate {
         log!("TODO: vibration (AudioServicesPlaySystemSound)");
     } else {
@@ -206,3 +213,13 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(AudioServicesPlaySystemSound(_)),
     export_c_func!(AudioServicesDisposeSystemSoundID(_)),
 ];
+
+
+#[test]
+fn phase28_unassigned_sound_does_not_allocate_or_consume_an_id() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    for _ in 0..3 { AudioServicesPlaySystemSound(env, 0); }
+    let sounds = &env.framework_state.audio_toolbox.audio_services;
+    assert!(sounds.sounds.is_empty());
+    assert_eq!(sounds.data_top, INITIAL_SYSTEM_SOUND_ID);
+}
