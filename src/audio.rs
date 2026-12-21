@@ -369,7 +369,7 @@ fn aiff_to_pcm16(bytes: &[u8]) -> Option<symphonia_formats::SymphoniaDecodedToPc
                     u64::from_be_bytes(bytes.get(start + 10..start + 18)?.try_into().ok()?);
                 let shift = (16383 + 63u32).checked_sub(u32::from(exp & 0x7fff))?;
                 let rate = mantissa.checked_shr(shift)?;
-                if channels == 0 || !(1..=32).contains(&bits) {
+                if channels == 0 || bits > 32 {
                     return None;
                 }
                 let compression = if is_aifc {
@@ -382,6 +382,9 @@ fn aiff_to_pcm16(bytes: &[u8]) -> Option<symphonia_formats::SymphoniaDecodedToPc
                 } else {
                     *b"twos"
                 };
+                if bits == 0 && compression != *b"ima4" {
+                    return None;
+                }
                 comm = Some((channels, frames, bits, rate, compression));
             }
             b"SSND" => {
@@ -401,14 +404,26 @@ fn aiff_to_pcm16(bytes: &[u8]) -> Option<symphonia_formats::SymphoniaDecodedToPc
     let (channels, frames, bits, rate, compression) = comm?;
     let samples = bytes.get(data_range?)?;
     if compression == *b"ima4" {
-        if bits != 16 {
+        if !matches!(bits, 0 | 16) {
             return None;
         }
         let channels_usize = usize::from(channels);
         let packet_group_bytes = 34usize.checked_mul(channels_usize)?;
         let packet_groups = samples.len() / packet_group_bytes;
         let available_frames = packet_groups.checked_mul(64)?;
-        let frame_count = usize::try_from(frames).ok()?.min(available_frames);
+        // Apple IMA4 AIFC often reports packet groups, not PCM frames.
+        // Infer that convention only for an exact whole-payload match.
+        // Other encoders use the decoded count, including a short tail.
+        let declared = usize::try_from(frames).ok()?;
+        let packet_count = declared == packet_groups && samples.len() % packet_group_bytes == 0;
+        if bits == 0 && (!packet_count || packet_groups == 0) {
+            return None;
+        }
+        let frame_count = if packet_count {
+            available_frames
+        } else {
+            declared.min(available_frames)
+        };
         let mut pcm = Vec::with_capacity(frame_count.checked_mul(channels_usize)?.checked_mul(2)?);
         let mut written_frames = 0usize;
         for packet_group in samples.chunks_exact(packet_group_bytes) {
@@ -878,6 +893,36 @@ mod tests {
         assert_eq!(pcm.sample_rate, 44100);
         assert_eq!(pcm.channels, 1);
         assert_eq!(pcm.bytes, [0x34, 0x12, 0xdc, 0xfe]);
+    }
+
+    #[test]
+    fn phase28_aifc_packet_count_matches_full_stereo_payload_and_rejects_bad_zero_width() {
+        let mut bytes = b"FORM\0\0\0\0AIFCCOMM\0\0\0\x16".to_vec();
+        bytes.extend_from_slice(&[
+            0,2, 0,0,0,2, 0,0,
+            0x40,0x0e,0xac,0x44,0,0,0,0,0,0,b'i',b'm',b'a',b'4',
+        ]);
+        bytes.extend_from_slice(b"SSND\0\0\0\x90\0\0\0\0\0\0\0\0");
+        for header in [0x10u8, 0xf0, 0x20, 0xe0] {
+            bytes.push(header);
+            bytes.extend_from_slice(&[0;33]);
+        }
+        let len = (bytes.len() as u32 - 8).to_be_bytes();
+        bytes[4..8].copy_from_slice(&len);
+        for bits in [0,16] {
+            bytes[27] = bits;
+            let pcm = aiff_to_pcm16(&bytes).unwrap();
+            assert_eq!((pcm.channels,pcm.sample_rate,pcm.bytes.len()),(2,44100,512));
+            assert_eq!(&pcm.bytes[..4], &[0,0x10,0,0xf0]);
+            assert_eq!(&pcm.bytes[256..260], &[0,0x20,0,0xe0]);
+        }
+        bytes[25] = 65;
+        assert_eq!(aiff_to_pcm16(&bytes).unwrap().bytes.len(),260);
+        bytes[27] = 0;
+        assert!(aiff_to_pcm16(&bytes).is_none());
+        bytes[25] = 2;
+        bytes[38..42].copy_from_slice(b"NONE");
+        assert!(aiff_to_pcm16(&bytes).is_none());
     }
 
     #[test]
