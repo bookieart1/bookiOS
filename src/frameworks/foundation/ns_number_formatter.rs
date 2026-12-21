@@ -32,6 +32,7 @@ struct NSNumberFormatterHostObject {
     allows_floats: bool,
     positive_format: id,
     negative_format: id,
+    decimal_separator: id,
     grouping_separator: id,
     currency_grouping_separator: id,
     currency_code: id,
@@ -67,6 +68,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         allows_floats: true,
         positive_format: nil,
         negative_format: nil,
+        decimal_separator: nil,
         grouping_separator: nil,
         currency_grouping_separator: nil,
         currency_code: nil,
@@ -83,7 +85,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dealloc {
-    let (positive_format, negative_format, grouping_separator,
+    let (positive_format, negative_format, decimal_separator, grouping_separator,
          currency_grouping_separator, currency_code, currency_symbol,
          positive_prefix, positive_suffix, negative_prefix, negative_suffix,
          multiplier, minus_sign, locale) = {
@@ -91,6 +93,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         (
             std::mem::replace(&mut state.positive_format, nil),
             std::mem::replace(&mut state.negative_format, nil),
+            std::mem::replace(&mut state.decimal_separator, nil),
             std::mem::replace(&mut state.grouping_separator, nil),
             std::mem::replace(&mut state.currency_grouping_separator, nil),
             std::mem::replace(&mut state.currency_code, nil),
@@ -106,6 +109,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     };
     release(env, positive_format);
     release(env, negative_format);
+    release(env, decimal_separator);
     release(env, grouping_separator);
     release(env, currency_grouping_separator);
     release(env, currency_code);
@@ -169,6 +173,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())setPaddingPosition:(NSUInteger)position {
     env.objc.borrow_mut::<NSNumberFormatterHostObject>(this).padding_position = position;
+}
+- (id)decimalSeparator {
+    let separator = env.objc.borrow::<NSNumberFormatterHostObject>(this).decimal_separator;
+    if separator == nil { ns_string::get_static_str(env, ".") } else { separator }
+}
+- (())setDecimalSeparator:(id)separator {
+    let copied: id = if separator == nil { nil } else { msg![env; separator copy] };
+    let state = env.objc.borrow_mut::<NSNumberFormatterHostObject>(this);
+    let old = std::mem::replace(&mut state.decimal_separator, copied);
+    release(env, old);
 }
 - (id)groupingSeparator {
     env.objc.borrow::<NSNumberFormatterHostObject>(this).grouping_separator
@@ -324,19 +338,26 @@ pub const CLASSES: ClassExports = objc_classes! {
         )
     };
 
+    let decimal = decimal_marker(env, this);
     if positive_format != nil {
         let positive = ns_string::to_rust_string(env, positive_format);
         let negative = (negative_format != nil)
             .then(|| ns_string::to_rust_string(env, negative_format));
         let value: f64 = msg![env; number doubleValue];
-        if let Some(output) = format_with_pattern(value, &positive, negative.as_deref()) {
+        if let Some(output) = format_with_pattern(value, &positive, negative.as_deref(), &decimal) {
             let string = ns_string::from_rust_string(env, output);
             return autorelease(env, string);
         }
     }
 
     if style == NSNumberFormatterNoStyle {
-        return msg![env; number stringValue];
+        let original: id = msg![env; number stringValue];
+        if decimal == "." {
+            return original;
+        }
+        let text = ns_string::to_rust_string(env, original).replacen('.', &decimal, 1);
+        let result = ns_string::from_rust_string(env, text);
+        return autorelease(env, result);
     }
 
     let mut value: f64 = msg![env; number doubleValue];
@@ -350,7 +371,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         value *= 100.0;
     }
     let mut output = if style == NSNumberFormatterScientificStyle {
-        format!("{value:.max_fraction$E}")
+        format!("{value:.max_fraction$E}").replacen('.', &decimal, 1)
     } else {
         let mut fixed = format!("{value:.max_fraction$}");
         trim_fraction(&mut fixed, min_fraction);
@@ -365,7 +386,9 @@ pub const CLASSES: ClassExports = objc_classes! {
             } else {
                 ",".into()
             };
-            fixed = add_grouping(&fixed, grouping_size.max(1), &separator);
+            fixed = add_grouping(&fixed, grouping_size.max(1), &separator, &decimal);
+        } else {
+            fixed = fixed.replacen('.', &decimal, 1);
         }
         fixed
     };
@@ -430,8 +453,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     } else {
         ",".to_owned()
     };
-    if !separator.is_empty() {
+    let decimal = decimal_marker(env, this);
+    if !separator.is_empty() && separator != decimal {
         value = value.replace(&separator, "");
+    }
+    if !decimal.is_empty() && decimal != "." {
+        value = value.replace(&decimal, ".");
     }
     if minus_sign != nil {
         let minus_sign = ns_string::to_rust_string(env, minus_sign);
@@ -537,7 +564,7 @@ fn set_owned_affix(env: &mut Environment, formatter: id, value: id, slot: u8) {
 /// A bounded subset of the historical NSNumberFormatter/ICU decimal pattern
 /// language. It preserves literal prefix/suffix text and implements the `0`,
 /// `#`, decimal, grouping and percent behavior used by older game UIs.
-fn format_with_pattern(value: f64, positive: &str, negative: Option<&str>) -> Option<String> {
+fn format_with_pattern(value: f64, positive: &str, negative: Option<&str>, decimal: &str) -> Option<String> {
     let (pattern, magnitude, add_minus) = if value.is_sign_negative() {
         if let Some(negative) = negative {
             (negative, value.abs(), false)
@@ -582,7 +609,9 @@ fn format_with_pattern(value: f64, positive: &str, negative: Option<&str>) -> Op
     trim_fraction(&mut number, minimum_fraction);
     pad_integer(&mut number, minimum_integer);
     if let Some(grouping_size) = grouping_size {
-        number = add_grouping(&number, grouping_size, ",");
+        number = add_grouping(&number, grouping_size, ",", decimal);
+    } else {
+        number = number.replacen('.', decimal, 1);
     }
 
     let mut output = String::new();
@@ -617,7 +646,12 @@ fn pad_integer(value: &mut String, minimum_digits: usize) {
     }
 }
 
-fn add_grouping(value: &str, grouping_size: usize, separator: &str) -> String {
+fn decimal_marker(env: &mut Environment, formatter: id) -> String {
+    let marker = env.objc.borrow::<NSNumberFormatterHostObject>(formatter).decimal_separator;
+    if marker == nil { ".".to_owned() } else { ns_string::to_rust_string(env, marker).into_owned() }
+}
+
+fn add_grouping(value: &str, grouping_size: usize, separator: &str, decimal: &str) -> String {
     let negative = value.starts_with('-');
     let start = usize::from(negative);
     let integer_end = value.find('.').unwrap_or(value.len());
@@ -632,7 +666,10 @@ fn add_grouping(value: &str, grouping_size: usize, separator: &str) -> String {
         }
         grouped.push(character);
     }
-    grouped.push_str(&value[integer_end..]);
+    if integer_end < value.len() {
+        grouped.push_str(decimal);
+        grouped.push_str(&value[integer_end + 1..]);
+    }
     grouped
 }
 
@@ -640,6 +677,32 @@ fn add_grouping(value: &str, grouping_size: usize, separator: &str) -> String {
 mod tests {
     use super::*;
     use crate::objc::release;
+
+    #[test]
+    fn phase28_decimal_separator_roundtrips_with_swapped_grouping() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let formatter: id = msg_class![env; NSNumberFormatter new];
+        let initial: id = msg![env; formatter decimalSeparator];
+        assert_eq!(ns_string::to_rust_string(env, initial), ".");
+        let marker = ns_string::from_rust_string(env, ",".to_owned());
+        () = msg![env; formatter setDecimalSeparator:marker];
+        release(env, marker);
+        () = msg![env; formatter setNumberStyle:NSNumberFormatterDecimalStyle];
+        () = msg![env; formatter setUsesGroupingSeparator:true];
+        () = msg![env; formatter setGroupingSeparator:initial];
+        () = msg![env; formatter setGroupingSize:3u32];
+        () = msg![env; formatter setMaximumFractionDigits:2u32];
+        let number: id = msg_class![env; NSNumber numberWithDouble:1234.5f64];
+        let output: id = msg![env; formatter stringFromNumber:number];
+        assert_eq!(ns_string::to_rust_string(env, output), "1.234,5");
+        let parsed: id = msg![env; formatter numberFromString:output];
+        let value: f64 = msg![env; parsed doubleValue];
+        assert_eq!(value, 1234.5);
+        () = msg![env; formatter setDecimalSeparator:nil];
+        let reset: id = msg![env; formatter decimalSeparator];
+        assert_eq!(ns_string::to_rust_string(env, reset), ".");
+        release(env, formatter);
+    }
 
     #[test]
     fn development_255_parapanic_currency_code_is_copied_and_round_trips() {
