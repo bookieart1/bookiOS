@@ -1974,6 +1974,33 @@ mod tests {
     }
 
     #[test]
+    fn phase28_teardown_button_releases_layer_and_preserves_external_child() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let before = env.framework_state.uikit.ui_view.views.len();
+        for _ in 0..16 {
+            let pool: id = msg_class![env; NSAutoreleasePool new];
+            let button: id = msg_class![env; UIButton new];
+            let layer: id = msg![env; button layer];
+            let label: id = msg![env; button titleLabel];
+            let image: id = msg![env; button imageView];
+            retain(env, label);
+            release(env,button);
+            release(env,pool);
+            assert!(env.objc.get_host_object(layer).is_none(), "button backing layer survived");
+            assert!(env.objc.get_host_object(image).is_none(), "unowned image view survived");
+            let parent: id = msg![env; label superview];
+            assert_eq!(parent, nil);
+            assert_eq!(env.objc.refcount_for_diagnostics(label),Some(1));
+            release(env,label);
+            assert_eq!(env.framework_state.uikit.ui_view.views.len(),before);
+        }
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
     fn phase7_find_nested_controls_and_forget_detached_subtrees() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let stack = env.mem.alloc(0x10000);
