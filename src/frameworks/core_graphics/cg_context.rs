@@ -1064,6 +1064,41 @@ mod dev_246_graphics_state_tests {
     }
 
     #[test]
+    fn phase28_glyph_runs_start_at_text_position_and_advance_without_drawing_invisible_text() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.calloc(64 * 64);
+        let ctx = CGBitmapContextCreate(env, data, 64, 64, 8, 64, Ptr::null(), kCGImageAlphaOnly);
+        let name = from_rust_string(env, "Helvetica".to_owned());
+        let font = CGFontCreateWithFontName(env, name);
+        let glyph = env.objc.borrow::<CGFontHostObject>(font).font.glyph_id_for_char(65);
+        let glyphs = env.mem.alloc_and_write(glyph.0);
+        CGContextSetFont(env, ctx, font);
+        CGFontRelease(env, font);
+        release(env, name);
+        CGContextSetFontSize(env, ctx, 14.);
+        CGContextSetTextPosition(env, ctx, 5., 30.);
+        CGContextSetTextDrawingMode(env, ctx, kCGTextInvisible);
+        CGContextShowGlyphs(env, ctx, ConstPtr::null(), 0);
+        assert_eq!({ CGContextGetTextPosition(env, ctx).x }, 5.);
+        CGContextShowGlyphs(env, ctx, glyphs.cast_const(), 1);
+        let pos = CGContextGetTextPosition(env, ctx);
+        assert!(pos.x > 5.);
+        assert_eq!({ pos.y }, 30.);
+        assert!(env.mem.bytes_at(data.cast(), 4096).iter().all(|a| *a == 0));
+        CGContextSetTextDrawingMode(env, ctx, kCGTextFill);
+        CGContextSetRGBFillColor(env, ctx, 1., 1., 1., 1.);
+        CGContextShowGlyphs(env, ctx, glyphs.cast_const(), 1);
+        let end = CGContextGetTextPosition(env, ctx);
+        assert!((end.x - pos.x - (pos.x - 5.)).abs() < 0.001);
+        let pixels = env.mem.bytes_at(data.cast(), 4096);
+        assert!(pixels.iter().any(|a| *a != 0));
+        assert!(pixels.chunks(64).all(|row| row[..10].iter().all(|a| *a == 0)));
+        CGContextRelease(env, ctx);
+        env.mem.free(glyphs.cast());
+        env.mem.free(data);
+    }
+
+    #[test]
     fn phase28_line_width_survives_nested_graphics_states() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let data = env.mem.alloc(16);
@@ -1218,6 +1253,19 @@ mod dev_246_graphics_state_tests {
         );
         CGContextRelease(&mut env, context);
     }
+}
+
+fn CGContextShowGlyphs(
+    env: &mut Environment,
+    context: CGContextRef,
+    glyphs: ConstPtr<CGGlyph>,
+    count: GuestUSize,
+) {
+    if count == 0 {
+        return;
+    }
+    let pos = CGContextGetTextPosition(env, context);
+    CGContextShowGlyphsAtPoint(env, context, pos.x, pos.y, glyphs, count);
 }
 
 fn CGContextShowGlyphsAtPoint(
@@ -1697,6 +1745,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGContextSetTextMatrix(_, _)),
     export_c_func!(CGContextSetTextPosition(_, _, _)),
     export_c_func!(CGContextGetTextPosition(_)),
+    export_c_func!(CGContextShowGlyphs(_, _, _)),
     export_c_func!(CGContextShowGlyphsAtPoint(_, _, _, _, _)),
     export_c_func!(CGContextShowGlyphsAtPositions(_, _, _, _)),
     export_c_func!(CGContextShowTextAtPoint(_, _, _, _, _)),
