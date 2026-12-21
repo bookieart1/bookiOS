@@ -615,8 +615,10 @@ mod tests {
 // Read the current archive's links without decoding additional guest objects.
 // The view may create its GL surface before the outlets have been connected.
 pub(crate) fn current_view_owner(env: &Environment, coder: id) -> Option<id> {
-    let host = env.objc.get_host_object(coder)?.as_any()
-        .downcast_ref::<NSKeyedUnarchiverHostObject>()?;
+    let Some(host) = env.objc.get_host_object(coder)?.as_any()
+        .downcast_ref::<NSKeyedUnarchiverHostObject>() else {
+        return super::_nib_archive_decoder::current_view_owner(env, coder);
+    };
     is_owner_view(&host.plist, host.current_key?).then_some(host.delegate)
 }
 

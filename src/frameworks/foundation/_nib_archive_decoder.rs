@@ -495,3 +495,104 @@ fn phase26c_font_decodes_double_size_and_keeps_identity() {
     release(env, decoder);
     release(env, pool);
 }
+
+
+// Binary NIBs keep connections in inline arrays. Read only the archive graph:
+// decoding an outlet here would initialize other guest views out of order.
+pub(crate) fn current_view_owner(env: &Environment, coder: id) -> Option<id> {
+    let host = env.objc.get_host_object(coder)?.as_any()
+        .downcast_ref::<NIBArchiveDecoderHostObject>()?;
+    binary_owner_view(&host.archive, host.current_object_idx?).then_some(host.delegate)
+}
+
+fn binary_owner_view(archive: &NIBArchive, view: u32) -> bool {
+    fn check(a: &NIBArchive, view: u32) -> Option<bool> {
+        let values = |idx: u32| Some(a.objects().get(idx as usize)?.values(a.values()));
+        let class = |idx: u32| Some(a.objects().get(idx as usize)?.class_name(a.class_names()).name());
+        let reference = |idx, key: &str| {
+            let mut fields = values(idx)?.iter().filter(|v| v.key(a.keys()) == key);
+            let &ValueVariant::ObjectRef(target) = fields.next()?.value() else { return None };
+            fields.next().is_none().then_some(target)
+        };
+        let string = |idx| {
+            if class(idx)? != "NSString" { return None; }
+            let [field] = values(idx)? else { return None };
+            if field.key(a.keys()) != "NS.bytes" { return None; }
+            let ValueVariant::Data(bytes) = field.value() else { return None };
+            std::str::from_utf8(bytes).ok()
+        };
+        let entries = |key: &str| {
+            let idx = reference(0, key)?;
+            if class(idx)? != "NSArray" { return None; }
+            let (marker, refs) = values(idx)?.split_first()?;
+            if marker.key(a.keys()) != "NSInlinedValue"
+                || !matches!(marker.value(), ValueVariant::Bool(true)) {
+                return None;
+            }
+            refs.iter().map(|field| match field.value() {
+                &ValueVariant::ObjectRef(id) if field.key(a.keys()) == "UINibEncoderEmptyKey" => Some(id),
+                _ => None,
+            }).collect::<Option<Vec<u32>>>()
+        };
+        if !entries("UINibTopLevelObjectsKey")?.contains(&view) { return Some(false); }
+        let mut found = false;
+        for link in entries("UINibConnectionsKey")? {
+            if class(link)? != "UIRuntimeOutletConnection" { continue; }
+            if string(reference(link, "UILabel")?)? != "view" { continue; }
+            let owner = reference(link, "UISource")?;
+            if class(owner)? != "UIProxyObject" ||
+                string(reference(owner, "UIProxiedObjectIdentifier")?)? != "IBFilesOwner" {
+                continue;
+            }
+            if found || reference(link, "UIDestination")? != view { return Some(false); }
+            found = true;
+        }
+        Some(found)
+    }
+    check(archive, view).unwrap_or(false)
+}
+
+#[test]
+fn phase28_binary_nib_only_accepts_unique_files_owner_root_view() {
+    use ValueVariant::{Bool, Data, ObjectRef as Ref};
+    let fixture = |root, destination, owner: &[u8], label: &[u8], duplicate: bool| {
+        let mut links = vec![(2, Bool(true)), (3, Ref(3))];
+        if duplicate { links.push((3, Ref(3))); }
+        let graph = [
+            (0, vec![(0, Ref(1)), (1, Ref(2))]),
+            (1, vec![(2, Bool(true)), (3, Ref(root))]),
+            (1, links),
+            (2, vec![(4, Ref(4)), (5, Ref(5)), (6, Ref(destination))]),
+            (3, vec![(7, Data(label.to_vec()))]),
+            (4, vec![(8, Ref(6))]),
+            (3, vec![(7, Data(owner.to_vec()))]),
+            (5, vec![]),
+            (5, vec![]),
+        ];
+        let mut objects = vec![];
+        let mut values = vec![];
+        for (class, fields) in graph {
+            objects.push(nibarchive::Object::new(class, values.len() as _, fields.len() as _));
+            values.extend(fields.into_iter().map(|(k, v)| Value::new(k,v)));
+        }
+        NIBArchive::new_unchecked(
+            objects,
+            ["UINibTopLevelObjectsKey", "UINibConnectionsKey", "NSInlinedValue",
+             "UINibEncoderEmptyKey", "UILabel", "UISource", "UIDestination",
+             "NS.bytes", "UIProxiedObjectIdentifier"].into_iter().map(String::from).collect(),
+            values,
+            ["NSObject", "NSArray", "UIRuntimeOutletConnection", "NSString",
+             "UIProxyObject", "UIClassSwapper"].into_iter()
+                .map(|n| nibarchive::ClassName::new(n.into(), vec![])).collect(),
+        )
+    };
+    let owner = b"IBFilesOwner";
+    let ok = fixture(7,7,owner,b"view",false);
+    assert!(binary_owner_view(&ok, 7));
+    assert!(!binary_owner_view(&ok, 8));
+    assert!(!binary_owner_view(&fixture(8,7,owner,b"view",false), 7));
+    assert!(!binary_owner_view(&fixture(7,8,owner,b"view",false), 7));
+    assert!(!binary_owner_view(&fixture(7,7,b"IBFirstResponder",b"view",false), 7));
+    assert!(!binary_owner_view(&fixture(7,7,owner,b"overlay",false), 7));
+    assert!(!binary_owner_view(&fixture(7,7,owner,b"view",true), 7));
+}
