@@ -642,6 +642,40 @@ fn phase26c_guest_cpp_constructor_failure_destroys_only_completed_bases() {
 }
 
 #[test]
+fn phase28_controller_cpp_members_are_local_ordered_and_optional() {
+    with_guest_test(|env| {
+        let root: id = msg_class![env; UIResponder class];
+        let child: id = msg_class![env; UIViewController class];
+        let witness = env.mem.alloc_and_write(0u32);
+        install_member_fixture(env, root, witness, 1, false);
+        install_member_fixture(env, child, witness, 2, false);
+        let off: id = msg![env; child alloc];
+        release(env, off);
+        assert_eq!(env.mem.read(witness), 0);
+        assert_eq!(env.options.parse_argument("--objc-cxx-members"), Ok(true));
+        let obj: id = msg![env; child alloc];
+        assert_eq!(env.mem.read(witness), 0x12);
+        release(env, obj);
+        assert_eq!(env.mem.read(witness), 0x1234);
+    });
+}
+
+#[test]
+fn phase28_controller_cpp_constructor_failure_destroys_only_completed_bases() {
+    with_guest_test(|env| {
+        let root: id = msg_class![env; UIResponder class];
+        let child: id = msg_class![env; UIViewController class];
+        let witness = env.mem.alloc_and_write(0u32);
+        install_member_fixture(env, root, witness, 1, false);
+        install_member_fixture(env, child, witness, 2, true);
+        env.options.objc_cxx_members = true;
+        let obj: id = msg![env; child alloc];
+        assert_eq!(obj, nil);
+        assert_eq!(env.mem.read(witness), 0x124);
+    });
+}
+
+#[test]
 fn phase26_kvc_numeric_string_uses_float_only_at_float_destination() {
     with_guest_test(|env| {
         for (method, encoding, property, scalar) in [

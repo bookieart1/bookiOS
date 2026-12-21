@@ -77,7 +77,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::<UIViewControllerHostObject>::default();
-    env.objc.alloc_object(this, host_object, &mut env.mem)
+    let obj = env.objc.alloc_object(this, host_object, &mut env.mem);
+    // This allocator bypasses NSObject's implementation. Run the same
+    // optional guest member hooks after registering the host storage.
+    if env.options.objc_cxx_members {
+        crate::objc::construct_object_members(env, obj, this)
+    } else {
+        obj
+    }
 }
 
 // TODO: this should be a designated initializer
@@ -170,6 +177,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, title);
     release(env, navigation_item);
 
+    if env.options.objc_cxx_members {
+        crate::objc::destroy_object_members(env, this);
+    }
     env.objc.dealloc_object(this, &mut env.mem);
 }
 
