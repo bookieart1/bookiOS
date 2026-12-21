@@ -1717,6 +1717,45 @@ pub const CLASSES: ClassExports = objc_classes! {
     ui_font::size_with_font(env, font, &text, Some((size, line_break_mode)))
 }
 
+- (CGSize)sizeWithFont:(id)font
+           minFontSize:(CGFloat)minimum
+        actualFontSize:(MutPtr<CGFloat>)actual
+              forWidth:(CGFloat)width
+         lineBreakMode:(UILineBreakMode)mode {
+    let text = to_rust_string(env, this);
+    let fitted = fitted_line_font(env, &text, font, minimum, actual, width);
+    let bounds = CGSize { width, height: CGFloat::MAX };
+    ui_font::size_with_font(env, fitted, &text, Some((bounds, mode)))
+}
+
+- (CGSize)drawAtPoint:(CGPoint)point
+             forWidth:(CGFloat)width
+             withFont:(id)font
+          minFontSize:(CGFloat)minimum
+       actualFontSize:(MutPtr<CGFloat>)actual
+        lineBreakMode:(UILineBreakMode)mode
+   baselineAdjustment:(NSInteger)adjustment {
+    let text = to_rust_string(env, this);
+    let fitted = fitted_line_font(env, &text, font, minimum, actual, width);
+    let mut origin = point;
+    if fitted != font {
+        match adjustment {
+            0 => {
+                let before: CGFloat = msg![env; font ascender];
+                let after: CGFloat = msg![env; fitted ascender];
+                origin.y += before - after;
+            }
+            1 => {
+                let before: CGFloat = msg![env; font lineHeight];
+                let after: CGFloat = msg![env; fitted lineHeight];
+                origin.y += (before - after) * 0.5;
+            }
+            _ => {}
+        }
+    }
+    ui_font::draw_at_point(env, fitted, &text, origin, Some((width, mode)))
+}
+
 - (CGSize)drawAtPoint:(CGPoint)point
              withFont:(id)font { // UIFont*
     // TODO: avoid copy
@@ -2986,6 +3025,23 @@ fn line_range_helper(
         end_pos.try_into().unwrap(),
         cend_pos.try_into().unwrap(),
     )
+}
+
+// Use the same one-point fitting steps as UILabel, stopping at the
+// requested minimum even if the drawing code must still clip the line.
+fn fitted_line_font(env: &mut Environment, text: &str, font: id, minimum: CGFloat,
+                    actual: MutPtr<CGFloat>, width: CGFloat) -> id {
+    let mut fitted = font;
+    let mut size: CGFloat = msg![env; font pointSize];
+    let floor = minimum.max(1.0);
+    while size > floor && ui_font::size_with_font(env, fitted, text, None).width > width {
+        let next = (size - 1.0).max(floor);
+        if next >= size { break; }
+        size = next;
+        fitted = msg![env; font fontWithSize:size];
+    }
+    if !actual.is_null() { env.mem.write(actual, size); }
+    fitted
 }
 
 #[cfg(test)]

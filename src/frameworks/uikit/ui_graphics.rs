@@ -346,3 +346,61 @@ fn phase26_view_rows_follow_view_scope_only() {
     CGImageRelease(env, cg);
     release(env, pool);
 }
+
+#[test]
+fn phase28_fit_width_measure_draw_and_clip() {
+    use crate::frameworks::core_graphics::{cg_image::borrow_image, CGPoint};
+    use crate::frameworks::foundation::ns_string::from_rust_string;
+    use crate::objc::{msg, release};
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let label = from_rust_string(env, "High Score".to_owned());
+    let font: id = msg_class![env; UIFont systemFontOfSize:22.0f32];
+    let actual = env.mem.alloc(4).cast::<CGFloat>();
+    let mode = 2i32;
+    let point = CGPoint { x: 4.0, y: 2.0 };
+    let normal: CGSize = msg![env; label sizeWithFont:font];
+    let absent: crate::mem::MutPtr<CGFloat> = Ptr::null();
+    let wide: CGSize = msg![env; label sizeWithFont:font minFontSize:9.0f32
+        actualFontSize:absent forWidth:300.0f32 lineBreakMode:mode];
+    assert!(wide.width == normal.width);
+    let width = 39.0f32;
+    let measured: CGSize = msg![env; label sizeWithFont:font minFontSize:12.0f32
+        actualFontSize:actual forWidth:width lineBreakMode:mode];
+    assert_eq!(env.mem.read(actual), 12.0);
+    let mut rows = Vec::new();
+    for adjustment in [0i32, 1, 2] {
+        env.mem.write(actual, -1.0);
+        UIGraphicsBeginImageContext(env, CGSize { width: 96.0, height: 48.0 });
+        let ctx = UIGraphicsGetCurrentContext(env);
+        crate::frameworks::core_graphics::cg_context::CGContextSetRGBFillColor(
+            env, ctx, 1.0, 1.0, 1.0, 1.0,
+        );
+        let drawn: CGSize = msg![env; label drawAtPoint:point forWidth:width withFont:font
+            minFontSize:12.0f32 actualFontSize:actual lineBreakMode:mode baselineAdjustment:adjustment];
+        assert_eq!(env.mem.read(actual), 12.0);
+        assert!(drawn.width == measured.width);
+        assert!(drawn.height == measured.height);
+        let image = UIGraphicsGetImageFromCurrentImageContext(env);
+        let cg: id = msg![env; image CGImage];
+        let data = borrow_image(&env.objc, cg).pixels();
+        let mut first = None;
+        for (i, pixel) in data.chunks_exact(4).enumerate() {
+            if pixel[3] > 0 {
+                assert!((4..43).contains(&(i % 96)));
+                first.get_or_insert(i / 96);
+            }
+        }
+        rows.push(first.expect("ink"));
+        UIGraphicsEndImageContext(env);
+    }
+    assert!(rows[0] != rows[2] && rows[1] != rows[2]);
+    let original: CGFloat = msg![env; font pointSize];
+    assert_eq!(original, 22.0);
+    env.mem.free(actual.cast());
+    release(env, label);
+    release(env, pool);
+    env.mem.free(stack);
+}
