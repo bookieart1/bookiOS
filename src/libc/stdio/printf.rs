@@ -31,6 +31,64 @@ const ALL_SPECIFIERS: [u8; 25] = [
 const INTEGER_SPECIFIERS: [u8; 6] = *b"diouxX";
 const FLOAT_SPECIFIERS: [u8; 3] = *b"feg";
 
+// Localized NSString formats can reorder or reuse arguments. Determine widths
+// before touching the guest va_list. Widths reflect the 32-bit guest ABI.
+fn position(read: &impl Fn(GuestUSize) -> u8, mut i: GuestUSize) -> Option<(usize, GuestUSize)> {
+    let mut n = 0;
+    while let c @ b'0'..=b'9' = read(i) {
+        n = 10 * n + (c - b'0') as usize;
+        if n > 128 {
+            return None;
+        }
+        i += 1;
+    }
+    if n == 0 || read(i) != b'$' { None } else { Some((n - 1, i + 1)) }
+}
+
+fn positional_widths(read: impl Fn(GuestUSize) -> u8) -> Option<Vec<usize>> {
+    let mut widths = Vec::new();
+    let mut i = 0;
+    while read(i) != 0 {
+        let c = read(i);
+        i += 1;
+        if c != b'%' { continue; }
+        if read(i) == b'%' {
+            i += 1;
+            continue;
+        }
+        // Unsupported forms (including mixed numbering and dynamic widths)
+        // must not cause speculative argument reads.
+        let (index, next) = position(&read, i)?;
+        i = next;
+        while matches!(read(i), b'+' | b'-' | b'#' | b'0'..=b'9') { i += 1; }
+        if read(i) == b'.' {
+            i += 1;
+            while read(i).is_ascii_digit() { i += 1; }
+        }
+        let mut wide = false;
+        let modifier = read(i);
+        if matches!(modifier, b'l' | b'h' | b'q') {
+            i += 1;
+            wide = modifier == b'q';
+            if modifier != b'q' && read(i) == modifier {
+                i += 1;
+                wide = modifier == b'l';
+            }
+        }
+        let words = match read(i) {
+            b'd' | b'i' | b'u' | b'x' | b'X' => if wide { 2 } else { 1 },
+            b'f' | b'e' | b'g' => 2,
+            b'@' | b'c' | b'C' | b's' | b'S' | b'p' if !wide => 1,
+            _ => return None,
+        };
+        if index >= widths.len() { widths.resize(index + 1, 0); }
+        if widths[index] != 0 && widths[index] != words { return None; }
+        widths[index] = words;
+        i += 1;
+    }
+    (!widths.contains(&0)).then_some(widths)
+}
+
 /// String formatting implementation for `printf` and `NSLog` function families.
 ///
 /// `NS_LOG` is [true] for the `NSLog` format string type, or [false] for the
@@ -46,6 +104,8 @@ pub fn printf_inner<const NS_LOG: bool, F: Fn(&Mem, GuestUSize) -> u8>(
     let mut res = Vec::<u8>::new();
 
     let mut format_char_idx = 0;
+    let mut positions: Option<Vec<VaList>> = None;
+    let mut first_argument = true;
 
     loop {
         let c = get_format_char(&env.mem, format_char_idx);
@@ -57,6 +117,30 @@ pub fn printf_inner<const NS_LOG: bool, F: Fn(&Mem, GuestUSize) -> u8>(
         if c != b'%' {
             res.push(c);
             continue;
+        }
+
+        if NS_LOG && get_format_char(&env.mem, format_char_idx) != b'%' {
+            if let Some((index, next)) = position(&|i| get_format_char(&env.mem, i), format_char_idx) {
+                if first_argument {
+                    if let Some(widths) = positional_widths(|i| get_format_char(&env.mem, i)) {
+                        let mut cursor = args;
+                        let mut starts = Vec::with_capacity(widths.len());
+                        let total = widths.len();
+                        for (slot, count) in widths.into_iter().enumerate() {
+                            starts.push(cursor);
+                            if slot + 1 < total {
+                                for _ in 0..count { cursor.next::<u32>(env); }
+                            }
+                        }
+                        positions = Some(starts);
+                    }
+                }
+                if let Some(cursor) = positions.as_ref().and_then(|v| v.get(index)) {
+                    args = *cursor;
+                    format_char_idx = next;
+                }
+            }
+            first_argument = false;
         }
 
         // Flags can come in any order.
@@ -610,6 +694,39 @@ mod tests {
     use crate::abi::VaList;
     use crate::mem::ConstVoidPtr;
     use crate::Environment;
+
+    #[test]
+    fn phase28_positioned_score_and_reordered_arguments() {
+        use crate::frameworks::foundation::ns_string::{from_rust_string, to_rust_string};
+        use crate::objc::{id, msg_class, msg_send_no_type_checking, release};
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let class = env.objc.get_known_class("NSString", &mut env.mem);
+        let sel = env.objc.lookup_selector("stringWithFormat:").unwrap();
+        let label = from_rust_string(env, "impact".to_owned());
+        for (fmt, expected) in [
+            ("You ran %1$dm before %2$@", "You ran 382m before impact"),
+            ("%% %2$@ %1$05d/%1$d", "% impact 00382/382"),
+        ] {
+            let format = from_rust_string(env, fmt.to_owned());
+            let result: id = msg_send_no_type_checking(env, (class, sel, format, 382i32, label));
+            assert_eq!(to_rust_string(env, result), expected);
+            release(env, format);
+        }
+        let fmt = from_rust_string(env, "%2$d %1$lld".to_owned());
+        let result: id = msg_send_no_type_checking(env, (class, sel, fmt, 4294967297i64, 7i32));
+        assert_eq!(to_rust_string(env, result), "7 4294967297");
+        for invalid in ["%2$d", "%1$d %d", "%1$lld %1$d", "%9999$d", "%0$d"] {
+            assert!(super::positional_widths(|i| invalid.as_bytes().get(i as usize).copied().unwrap_or(0)).is_none());
+        }
+        release(env, fmt);
+        release(env, label);
+        release(env, pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 
     #[test]
     fn phase20_nsstring_signed_integer_through_dispatch() {
