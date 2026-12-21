@@ -14,10 +14,12 @@ mod gk_leaderboard;
 mod gk_achievement;
 mod gk_local_player;
 mod gk_score;
+mod gk_matchmaker;
 
 #[derive(Default)]
 pub(super) struct State {
     local: Option<crate::objc::id>,
+    matchmaker: Option<crate::objc::id>,
     pending: Vec<crate::libc::dispatch::CopiedBlock>,
 }
 
@@ -31,6 +33,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         gk_leaderboard::CLASSES,
         gk_local_player::CLASSES,
         gk_score::CLASSES,
+        gk_matchmaker::CLASSES,
     ],
     constant_exports: &[gk_achievement::CONSTANTS, gk_local_player::CONSTANTS],
     function_exports: &[],
