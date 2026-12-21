@@ -229,6 +229,19 @@ pub const CLASSES: ClassExports = objc_classes! {
         set_view_controller(env, new_view, this);
     }
     retain(env, new_view);
+    // An empty presentation wrapper can remain in front of the game
+    // when the presenter unloads its view before trying to remove it.
+    // Never change normal attachment, replacement, or nonempty content.
+    if env.options.test_wrapper_detach && new_view == nil && old_view != nil {
+        let cls = |o| env.objc.try_get_class_name(crate::objc::ObjC::read_isa(o,&env.mem));
+        if cls(this) == Some("UIViewController") && cls(old_view) == Some("UIView") {
+            if let Some(parent) = super::ui_view::empty_wrapper_parent(env,old_view) {
+                if cls(parent) == Some("UIWindow") {
+                    () = msg![env; old_view removeFromSuperview];
+                }
+            }
+        }
+    }
     release(env, old_view);
 }
 - (id)view {
@@ -722,6 +735,48 @@ fn phase28_dismissing_lower_presenter_clears_only_its_presented_suffix() {
             assert!(env.objc.get_host_object(obj).is_none(),"leaked {obj:?}");
         }
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn phase28_unload_only_detaches_empty_window_wrapper_in_trial() {
+    for (enabled, has_child, window_parent, expect_remove) in [
+        (false,false,true,false), (true,true,true,false),
+        (true,false,false,false), (true,false,true,true),
+    ] {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        env.options.test_wrapper_detach = enabled;
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits()+0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let host: id = if window_parent {
+            msg_class![env; UIWindow new]
+        } else {
+            msg_class![env; UIView new]
+        };
+        let view: id = msg_class![env; UIView new];
+        let controller: id = msg_class![env; UIViewController new];
+        () = msg![env; controller setView:view];
+        if has_child {
+            let child: id = msg_class![env; UIView new];
+            () = msg![env; view addSubview:child];
+            release(env,child);
+        }
+        () = msg![env; host addSubview:view];
+        () = msg![env; controller setView:nil];
+        let parent: id = msg![env; view superview];
+        assert_eq!(parent, if expect_remove {nil} else {host});
+        let loaded: bool = msg![env; controller isViewLoaded];
+        assert!(!loaded);
+        () = msg![env; view removeFromSuperview];
+        release(env,controller);
+        release(env,view);
+        release(env,host);
+        release(env,pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP]=0;
         env.mem.free(stack);
     }
 }

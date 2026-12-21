@@ -182,6 +182,12 @@ struct UIViewAnimationDelegateHostObject {
 }
 impl HostObject for UIViewAnimationDelegateHostObject {}
 
+pub(super) fn empty_wrapper_parent(env: &Environment, view: id) -> Option<id> {
+    let host = env.objc.borrow::<UIViewHostObject>(view);
+    (host.superview != nil && host.subviews.is_empty() && host.gesture_recognizers.is_empty())
+        .then_some(host.superview)
+}
+
 pub fn set_view_controller(env: &mut Environment, view: id, controller: id) {
     let host_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
     if host_obj.view_controller != controller {
