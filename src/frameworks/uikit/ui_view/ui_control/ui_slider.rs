@@ -113,10 +113,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dealloc {
     let UISliderHostObject {
-        superclass: _, value: _, minimum_value: _, maximum_value: _, continuous: _,
+        superclass, value: _, minimum_value: _, maximum_value: _, continuous: _,
         minimum_value_image, maximum_value_image, minimum_track_view, maximum_track_view,
         thumb_view, thumb_images, minimum_track_images, maximum_track_images,
     } = std::mem::take(env.objc.borrow_mut(this));
+    // Preserve inherited ownership until the corresponding superclass dealloc.
+    env.objc.borrow_mut::<UISliderHostObject>(this).superclass = superclass;
     release(env, minimum_value_image);
     release(env, maximum_value_image);
     release(env, minimum_track_view);

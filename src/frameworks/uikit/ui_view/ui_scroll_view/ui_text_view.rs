@@ -141,7 +141,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dealloc {
     let UITextViewHostObject {
-        superclass: _,
+        superclass,
         editable: _,
         font,
         text,
@@ -152,6 +152,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         input_accessory,
         automatic_return: _,
     } = std::mem::take(env.objc.borrow_mut(this));
+    // Preserve inherited ownership until the corresponding superclass dealloc.
+    env.objc.borrow_mut::<UITextViewHostObject>(this).superclass = superclass;
 
     release(env, input_accessory);
     release(env, font);

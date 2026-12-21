@@ -139,8 +139,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         text_label,
         placeholder,
         input_accessory,
+        superclass,
         ..
     } = std::mem::take(env.objc.borrow_mut(this));
+    // Preserve inherited ownership until the corresponding superclass dealloc.
+    env.objc.borrow_mut::<UITextFieldHostObject>(this).superclass = superclass;
 
     release(env, input_accessory);
     release(env, text_label);

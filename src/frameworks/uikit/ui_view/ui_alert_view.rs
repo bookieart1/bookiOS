@@ -423,8 +423,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         title,
         message,
         button_titles,
+        superclass,
         ..
     } = std::mem::take(env.objc.borrow_mut(this));
+    // Preserve inherited ownership until the corresponding superclass dealloc.
+    env.objc.borrow_mut::<UIAlertViewHostObject>(this).superclass = superclass;
     release(env, title);
     release(env, message);
     for title in button_titles {

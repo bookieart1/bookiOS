@@ -352,11 +352,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dealloc {
     let UIToolbarHostObject {
-        superclass: _,
+        superclass,
         items,
         item_views,
         bar_style: _,
     } = std::mem::take(env.objc.borrow_mut(this));
+    // Preserve inherited ownership until the corresponding superclass dealloc.
+    env.objc.borrow_mut::<UIToolbarHostObject>(this).superclass = superclass;
 
     for item in items {
         release(env, item);

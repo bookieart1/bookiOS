@@ -129,7 +129,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dealloc {
     let UITableViewCellHostObject {
-        superclass: _,
+        superclass,
         style: _,
         reuse_identifier,
         content_view,
@@ -146,6 +146,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         editing: _,
         should_indent_while_editing: _,
     } = std::mem::take(env.objc.borrow_mut(this));
+    // Preserve inherited ownership until the corresponding superclass dealloc.
+    env.objc.borrow_mut::<UITableViewCellHostObject>(this).superclass = superclass;
     release(env, reuse_identifier);
     release(env, content_view);
     release(env, text_label);
