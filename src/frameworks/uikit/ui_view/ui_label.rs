@@ -22,6 +22,47 @@ mod development_255_tests {
     use crate::Environment;
 
     #[test]
+    fn phase28_keyed_label_preserves_omitted_unlimited_and_finite_rows() {
+        use plist::{Dictionary, Uid, Value};
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        for (requested, expected) in [(None, 1i32), (Some(0i32), 0), (Some(5), 5)] {
+            let mut label = Dictionary::new();
+            label.insert("$class".into(), Value::Uid(Uid::new(2)));
+            if let Some(lines) = requested {
+                label.insert("UINumberOfLines".into(), Value::from(lines));
+            }
+            let mut class = Dictionary::new();
+            class.insert("$classname".into(), Value::from("UILabel"));
+            let mut top = Dictionary::new();
+            top.insert("root".into(), Value::Uid(Uid::new(1)));
+            let mut archive = Dictionary::new();
+            archive.insert("$archiver".into(), Value::from("NSKeyedArchiver"));
+            archive.insert("$version".into(), Value::from(100000u32));
+            archive.insert("$top".into(), Value::Dictionary(top));
+            archive.insert("$objects".into(), Value::Array(vec![
+                Value::from("$null"), Value::Dictionary(label), Value::Dictionary(class)
+            ]));
+            let mut bytes = vec![];
+            Value::Dictionary(archive).to_writer_binary(&mut bytes).unwrap();
+            let count = bytes.len() as u32;
+            let buffer = env.mem.alloc(count);
+            env.mem.bytes_at_mut(buffer.cast(), count).copy_from_slice(&bytes);
+            let ptr = buffer.cast_const();
+            let data: id = msg_class![env; NSData dataWithBytes:ptr length:count];
+            env.mem.free(buffer);
+            let result: id = msg_class![env; NSKeyedUnarchiver unarchiveObjectWithData:data];
+            let rows: NSInteger = msg![env; result numberOfLines];
+            assert_eq!(rows, expected);
+        }
+        crate::objc::release(env, pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
     fn development_255_label_baseline_adjustment_defaults_and_round_trips() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let env = &mut env;
@@ -153,6 +194,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // TODO: Decode other property values from the coder
     () = msg![env; this setFont:nil];
+
+    // An omitted count means one line. An explicit zero means unlimited.
+    // Keep programmatic labels and the archive's single-line default intact.
+    let lines_key = get_static_str(env, "UINumberOfLines");
+    if msg![env; coder containsValueForKey:lines_key] {
+        let count: NSInteger = msg![env; coder decodeIntegerForKey:lines_key];
+        if count >= 0 {
+            () = msg![env; this setNumberOfLines:count];
+        }
+    }
 
     let key_ns_string = get_static_str(env, "UIText");
     let text: id = msg![env; coder decodeObjectForKey:key_ns_string];
