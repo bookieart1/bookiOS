@@ -747,6 +747,7 @@ final class PickerModel: ObservableObject {
             ?? 0
         gamesFolderContents = Self.contents(of: input.appsFolder)
         looseGames = Self.looseGames(beside: input.appsFolder)
+        PickerSessionSettings.shared.restoreExperiments(input.quickOptions)
         PickerSessionSettings.shared.trace("picker-open", input: input)
     }
 
@@ -2036,7 +2037,7 @@ struct ButtonRow: View {
     }
 }
 
-/// Game options last for this iDared process. Theme choices are saved separately.
+/// Ordinary game options last for one session. Experiments and theme choices are saved separately.
 struct SettingsView: View {
     @ObservedObject var model: PickerModel
     @ObservedObject private var settings = PickerSessionSettings.shared
@@ -2076,7 +2077,7 @@ struct SettingsView: View {
                     Button("Reset all game settings") { settings.reset() }
                         .disabled(settings.overrides.isEmpty)
                 } footer: {
-                    Text("Game settings stay in effect across games until you reset them or quit iDared. Reset also turns off all experiments. Your theme, game tags and saves stay unchanged.")
+                    Text("Regular game settings reset when you quit iDared. Experiments stay on when you reopen it. Reset turns off all experiments and restores regular settings. Your theme, game tags and saves stay unchanged.")
                 }
                 ForEach(model.input.quickOptions.indices, id: \.self) { i in
                     if model.input.quickOptions[i].tests.isEmpty {
@@ -2095,7 +2096,7 @@ struct SettingsView: View {
                         }
                     }
                 } footer: {
-                    Text("Experiments stay on until you turn them off or quit iDared. Each applies only to its listed games.")
+                    Text("Experiments stay on until you turn them off or reset game settings. Each applies only to its listed games.")
                 }
                 Section {
                     NavigationLink {
@@ -2291,7 +2292,7 @@ struct SettingsView: View {
                 }
                 .disabled(enabledCount == 0)
             } footer: {
-                Text("Only listed games use each switch. Your choices stay on between games and reset when you quit iDared. To compare results, change one switch and repeat the same action.")
+                Text("Only listed games use each switch. Your choices are saved when you quit iDared. To compare results, change one switch and repeat the same action.")
             }
             ForEach(model.input.quickOptions.indices, id: \.self) { i in
                 if !model.input.quickOptions[i].tests.isEmpty {

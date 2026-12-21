@@ -21,10 +21,34 @@ struct PickerSessionSettingsTests {
         ]
         """.utf8)
         let options = try JSONDecoder().decode([PickerQuickOption].self, from: data)
-        let session = PickerSessionSettings.shared
+        let suite = "PickerTests." + UUID().uuidString
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+        func reopened() -> PickerSessionSettings {
+            let result = PickerSessionSettings(defaults: store)
+            result.restoreExperiments(options)
+            return result
+        }
+        let first = reopened()
+        first.set(options[0], to: 1)
+        first.set(options[2], to: 2)
+        first.setExperiments(options, enabled: true)
+        let second = reopened()
+        precondition(second.launchValues(options, identifier: "a") == [0, 1, 0, 1])
+        precondition(second.launchValues(options, identifier: "other") == [0, 0, 0, 0])
+        second.set(options[1], to: 0)
+        precondition(reopened().launchValues(options, identifier: "a") == [0, 0, 0, 1])
+        second.setExperiments(options, enabled: false)
+        precondition(reopened().overrides.isEmpty)
+        second.setExperiments(options, enabled: true)
+        second.reset()
+        precondition(reopened().overrides.isEmpty)
+        store.set(["Network", "Scale", "retired", "Height"], forKey: "iDared.enabledExperiments.v1")
+        precondition(reopened().launchValues(options, identifier: "a") == [0, 1, 0, 0])
+        let session = PickerSessionSettings()
         precondition(session.overrides.isEmpty)
         func launch(_ game: String) -> [Int] {
-            PickerSessionSettings.shared.launchValues(options, identifier: game)
+            session.launchValues(options, identifier: game)
         }
         precondition(launch("a") == [0, 0, 0, 0])
         session.set(options[2], to: 2)
