@@ -137,6 +137,7 @@ pub struct UIViewHostObject {
     /// Whether `layoutSubviews` should be called before the next frame.
     needs_layout: bool,
     accessibility_element: bool,
+    accessibility_traits: u64,
     autoresizes_subviews: bool,
     autoresizing_mask: u32,
 }
@@ -161,6 +162,7 @@ impl Default for UIViewHostObject {
             gesture_recognizers: Vec::new(),
             needs_layout: true,
             accessibility_element: false,
+            accessibility_traits: 0,
             autoresizes_subviews: true,
             autoresizing_mask: 0,
         }
@@ -963,6 +965,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 // UIKit accessibility metadata is independent of hit testing. The
 // emulator exposes no host accessibility bridge or screen reader.
+- (u64)accessibilityTraits {
+    env.objc.borrow::<UIViewHostObject>(this).accessibility_traits
+}
+- (())setAccessibilityTraits:(u64)traits {
+    env.objc.borrow_mut::<UIViewHostObject>(this).accessibility_traits = traits;
+}
 - (bool)isAccessibilityElement {
     env.objc.borrow::<UIViewHostObject>(this).accessibility_element
 }
@@ -1288,6 +1296,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         gesture_recognizers,
         needs_layout: _,
         accessibility_element: _,
+        accessibility_traits: _,
         autoresizes_subviews: _,
         autoresizing_mask: _,
     } = std::mem::take(env.objc.borrow_mut(this));
@@ -2037,6 +2046,11 @@ fn phase28_accessibility_identity_does_not_disable_touches() {
     let a: id = msg_class![env; UIView new];
     let b: id = msg_class![env; UIView new];
     () = msg![env; a setUserInteractionEnabled:true];
+    let mask = 0x100002000u64;
+    () = msg![env; a setAccessibilityTraits:mask];
+    let traits: u64 = msg![env; a accessibilityTraits];
+    let untouched: u64 = msg![env; b accessibilityTraits];
+    assert_eq!((traits, untouched), (mask, 0));
     for value in [true, false] {
         () = msg![env; a setIsAccessibilityElement:value];
         let read: bool = msg![env; a isAccessibilityElement];
@@ -2049,3 +2063,10 @@ fn phase28_accessibility_identity_does_not_disable_touches() {
     release(env, pool);
     env.mem.free(stack);
 }
+
+
+pub const ACCESSIBILITY_CONSTANTS: crate::dyld::ConstantExports = &[
+    ("_UIAccessibilityTraitAllowsDirectInteraction", crate::dyld::HostConstant::Custom(
+        |env| env.mem.alloc_and_write(1u64 << 13).cast().cast_const()
+    )),
+];
