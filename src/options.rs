@@ -141,6 +141,7 @@ pub struct Options {
     pub navigation_back_control: bool,
     /// Diagnostic only. Treat a missing argument to plain compare: as unequal.
     pub compare_missing_string: bool,
+    pub test_mutable_split: bool,
     #[cfg(windows)]
     pub test_nil_scanner: bool,
     #[cfg(windows)]
@@ -205,6 +206,7 @@ impl Default for Options {
             stable_launch_art: false,
             navigation_back_control: false,
             compare_missing_string: false,
+            test_mutable_split: false,
             #[cfg(windows)]
             test_nil_scanner: false,
             #[cfg(windows)]
@@ -331,6 +333,10 @@ impl Options {
         #[cfg(windows)]
         if arg == "--test-nil-scanner" {
             self.test_nil_scanner = true;
+            return Ok(true);
+        }
+        if arg == "--test-mutable-split" {
+            self.test_mutable_split = true;
             return Ok(true);
         }
         if arg == "--compare-missing-string" {

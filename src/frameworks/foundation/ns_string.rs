@@ -1339,6 +1339,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         let host_object = Box::new(StringHostObject::Utf16(utf16));
         env.objc.alloc_object(class, host_object, &mut env.mem)
     }).collect();
+    if env.options.test_mutable_split {
+        let array = ns_array::mutable_from_vec(env, component_ns_strings);
+        return autorelease(env, array);
+    }
     let array = ns_array::from_vec(env, component_ns_strings);
     autorelease(env, array)
 }
@@ -3047,6 +3051,31 @@ fn fitted_line_font(env: &mut Environment, text: &str, font: id, minimum: CGFloa
 #[cfg(test)]
 mod ns_string_tests {
     use super::*;
+
+    #[test]
+    fn phase28_split_lists_opt_in_only_preserves_empty_fields() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let input = from_rust_string(env, "a,,b,".to_owned());
+        let comma = from_rust_string(env, ",".to_owned());
+        let mutable = env.objc.get_known_class("NSMutableArray", &mut env.mem);
+        for enabled in [false, true, false] {
+            env.options.test_mutable_split = enabled;
+            let pool: id = msg_class![env; NSAutoreleasePool new];
+            let parts: id = msg![env; input componentsSeparatedByString:comma];
+            let can_edit: bool = msg![env; parts isKindOfClass:mutable];
+            assert_eq!(can_edit, enabled);
+            let count: NSUInteger = msg![env; parts count];
+            assert_eq!(count, 4);
+            if enabled {
+                () = msg![env; parts removeLastObject];
+                let last: id = msg![env; parts lastObject];
+                assert_eq!(to_rust_string(env, last), "b");
+            }
+            () = msg![env; pool drain];
+        }
+        release(env, comma);
+        release(env, input);
+    }
 
     #[test]
     fn phase26_optional_missing_comparison_preserves_valid_order_and_nil_receiver() {

@@ -2908,6 +2908,17 @@ const QUICK_OPTIONS: &[QuickOption] = &[
         },
         desktop_only: false,
     },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Allow changes to level lists",
+        footer: "Lets these games edit lists built from text while loading. Watch for missing levels or unexpected changes when you reopen the list.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--test-mutable-split"),
+            off: None,
+        },
+        desktop_only: false,
+    },
     QuickOption {
         label: "Fullscreen (override)",
         footer: "",
@@ -2993,6 +3004,10 @@ fn comparison_games(option: &QuickOption) -> &'static [(&'static str, &'static s
         "--limited-npot" => &[
             ("com.robtop.magegame", "Forlorn", "Compare both torches, the map and the forest. Try moving past a landmark, then go back."),
         ],
+        "--test-mutable-split" => &[
+            ("com.andyqua.CubeRunner", "Cube Runner", "Open Select Level Pack and return with Done. Start Easy Game and tilt gently in both directions."),
+            ("com.andyqua.CubeRunner2", "Cube Runner II", "Check the level pack list, start a run, then confirm the list still works after a crash into a cube."),
+        ],
         "--stable-launch-art" => &[
             ("com.semisecretsoftware.Canabalt", "Canabalt", "Watch the headphones and first menu without turning the phone. The flip persisted on Windows."),
         ],
@@ -3036,6 +3051,7 @@ pub(crate) fn log_comparisons(app_id: &str, args: &[String], opts: &Options) {
     trace!("--navigation-back-control", navigation_back_control);
     trace!("--limited-npot", limited_npot);
     trace!("--stable-launch-art", stable_launch_art);
+    trace!("--test-mutable-split", test_mutable_split);
 }
 
 #[test]
@@ -3065,7 +3081,7 @@ fn phase26e_switches_reset_and_only_apply_to_listed_games() {
         values[i] = 2;
         assert!(quick_option_args(&values).next().is_none());
     }
-    assert_eq!(count, 12);
+    assert_eq!(count, 13);
 }
 
 #[test]
@@ -3082,10 +3098,12 @@ fn phase27_all_experiments_remain_scoped_to_each_game() {
         })
         .collect();
     let all: Vec<_> = quick_option_args(&values).collect();
-    assert_eq!(all.len(), 12);
+    assert_eq!(all.len(), 13);
     for (bundle, expected) in [
         ("COM.TEAMPHOBIC.GRAVBOT", &["--rotate-indexed-window", "--objc-cxx-members", "--resize-flexible-views"][..]),
         ("com.robtop.magegame", &["--limited-npot"][..]),
+        ("com.andyqua.CubeRunner", &["--test-mutable-split"][..]),
+        ("com.andyqua.CubeRunner2", &["--test-mutable-split"][..]),
         ("com.t04.app", &["--layout-swapped-drawable"][..]),
         ("com.foursakenmedia.bugheroes", &["--keep-launch-landscape"][..]),
         ("com.mumbojumbo.gf", &[][..]),
