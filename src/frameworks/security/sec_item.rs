@@ -193,6 +193,7 @@ struct Query {
     generic: Option<Vec<u8>>,
     value_data: Option<Vec<u8>>,
     return_data: bool,
+    return_attributes: bool,
 }
 
 fn k(env: &mut Environment, value: &'static str) -> id {
@@ -309,15 +310,16 @@ fn parse_query(env: &mut Environment, dictionary: id) -> Result<Query, OSStatus>
         }
     }
 
-    let return_data_object = get(env, dictionary, K_SEC_RETURN_DATA);
-    let return_data = if return_data_object == nil {
-        false
-    } else {
-        if !is_instance_of(env, return_data_object, "NSNumber") {
+    fn flag(env: &mut Environment, dictionary: id, key: &'static str) -> Result<bool, OSStatus> {
+        let object = get(env, dictionary, key);
+        if object == nil {
+            return Ok(false);
+        }
+        if !is_instance_of(env, object, "NSNumber") {
             return Err(ERR_SEC_PARAM);
         }
-        msg![env; return_data_object boolValue]
-    };
+        Ok(msg![env; object boolValue])
+    }
 
     Ok(Query {
         class,
@@ -329,7 +331,8 @@ fn parse_query(env: &mut Environment, dictionary: id) -> Result<Query, OSStatus>
         service: optional_string(env, dictionary, K_SEC_ATTR_SERVICE)?,
         generic: optional_data(env, dictionary, K_SEC_ATTR_GENERIC)?,
         value_data: optional_data(env, dictionary, K_SEC_VALUE_DATA)?,
-        return_data,
+        return_data: flag(env, dictionary, K_SEC_RETURN_DATA)?,
+        return_attributes: flag(env, dictionary, K_SEC_RETURN_ATTRIBUTES)?,
     })
 }
 
@@ -497,6 +500,95 @@ fn SecItemAdd(env: &mut Environment, attributes: id, result: MutPtr<id>) -> OSSt
     }
 }
 
+fn data_object(env: &mut Environment, value_data: &[u8]) -> id {
+    let length: NSUInteger = value_data.len().try_into().unwrap();
+    let bytes = if length == 0 {
+        ConstVoidPtr::null()
+    } else {
+        let guest_bytes = env.mem.alloc(length);
+        env.mem
+            .bytes_at_mut(guest_bytes.cast(), length)
+            .copy_from_slice(value_data);
+        guest_bytes.cast_const()
+    };
+    let data: id = msg_class![env; NSData dataWithBytes:bytes length:length];
+    if length != 0 {
+        env.mem.free(bytes.cast_mut());
+    }
+    data
+}
+
+// Single-result lookups return a dictionary when attributes were requested.
+// Include only fields actually stored by this guest, never query controls.
+// https://developer.apple.com/documentation/security/item-return-result-keys
+enum Match<'a> {
+    Internet(&'a InternetPasswordRecord),
+    Generic(&'a GenericPasswordRecord),
+}
+
+impl Match<'_> {
+    fn data(&self) -> &[u8] {
+        match self {
+            Self::Internet(r) => &r.value_data,
+            Self::Generic(r) => &r.value_data,
+        }
+    }
+
+    fn copy_attributes(&self, env: &mut Environment, with_data: bool) -> id {
+        use crate::objc::release;
+        fn put(env: &mut Environment, dict: id, name: &'static str, value: id) {
+            let key = k(env, name);
+            () = msg![env; dict setObject:value forKey:key];
+        }
+        fn string(env: &mut Environment, dict: id, name: &'static str, value: Option<&str>) {
+            if let Some(text) = value {
+                let field = ns_string::from_rust_string(env, text.to_owned());
+                put(env, dict, name, field);
+                crate::objc::release(env, field);
+            }
+        }
+        let dict: id = msg_class![env; NSMutableDictionary new];
+        let class = match self {
+            Self::Generic(r) => {
+                string(env, dict, K_SEC_ATTR_ACCOUNT, r.account.as_deref());
+                string(env, dict, K_SEC_ATTR_SERVICE, r.service.as_deref());
+                if let Some(bytes) = &r.generic {
+                    let field = data_object(env, bytes);
+                    put(env, dict, K_SEC_ATTR_GENERIC, field);
+                }
+                K_SEC_CLASS_GENERIC_PASSWORD
+            }
+            Self::Internet(r) => {
+                string(env, dict, K_SEC_ATTR_ACCOUNT, r.account.as_deref());
+                string(env, dict, K_SEC_ATTR_SERVER, r.server.as_deref());
+                string(env, dict, K_SEC_ATTR_SECURITY_DOMAIN, r.security_domain.as_deref());
+                string(env, dict, K_SEC_ATTR_AUTHENTICATION_TYPE, r.authentication_type.as_deref());
+                match &r.item_type {
+                    Some(InternetPasswordItemType::String(t)) => {
+                        string(env, dict, K_SEC_ATTR_TYPE, Some(t));
+                    }
+                    Some(InternetPasswordItemType::UnsignedInt(n)) => {
+                        let n = *n;
+                        let number: id = msg_class![env; NSNumber numberWithUnsignedInt:n];
+                        put(env, dict, K_SEC_ATTR_TYPE, number);
+                    }
+                    None => {}
+                }
+                K_SEC_CLASS_INTERNET_PASSWORD
+            }
+        };
+        let class = k(env, class);
+        put(env, dict, K_SEC_CLASS, class);
+        if with_data {
+            let data = data_object(env, self.data());
+            put(env, dict, K_SEC_VALUE_DATA, data);
+        }
+        let result: id = msg![env; dict copy];
+        release(env, dict);
+        result
+    }
+}
+
 fn SecItemCopyMatching(
     env: &mut Environment,
     query_dictionary: id,
@@ -509,37 +601,29 @@ fn SecItemCopyMatching(
         Ok(query) => query,
         Err(status) => return status,
     };
-    if !query.return_data || result.is_null() || query.value_data.is_some() {
+    if !(query.return_data || query.return_attributes) || result.is_null() || query.value_data.is_some() {
         return ERR_SEC_PARAM;
     }
     let store = load_store(env);
-    let value_data = match query.class {
+    let found = match query.class {
         PasswordClass::Internet => store.records.iter()
             .find(|record| record_matches(record, &query))
-            .map(|record| record.value_data.clone()),
+            .map(Match::Internet),
         PasswordClass::Generic => store.generic_password_records.iter()
             .find(|record| generic_record_matches(record, &query))
-            .map(|record| record.value_data.clone()),
+            .map(Match::Generic),
     };
-    let Some(value_data) = value_data else {
+    let Some(found) = found else {
         return ERR_SEC_ITEM_NOT_FOUND;
     };
-    let length: NSUInteger = value_data.len().try_into().unwrap();
-    let bytes = if length == 0 {
-        ConstVoidPtr::null()
+    let object = if query.return_attributes {
+        found.copy_attributes(env, query.return_data)
     } else {
-        let guest_bytes = env.mem.alloc(length);
-        env.mem
-            .bytes_at_mut(guest_bytes.cast(), length)
-            .copy_from_slice(&value_data);
-        guest_bytes.cast_const()
+        let data = data_object(env, found.data());
+        retain(env, data);
+        data
     };
-    let data: id = msg_class![env; NSData dataWithBytes:bytes length:length];
-    if length != 0 {
-        env.mem.free(bytes.cast_mut());
-    }
-    retain(env, data);
-    env.mem.write(result, data);
+    env.mem.write(result, object);
     ERR_SEC_SUCCESS
 }
 
@@ -751,6 +835,54 @@ mod tests {
             set_object(env, dictionary, data, value_key);
         }
         dictionary
+    }
+
+    #[test]
+    fn phase28_item_result_shape_follows_both_flags_and_survives_drain() {
+        let root = test_root("mixed-results");
+        let env = &mut env_for(&root);
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let add = generic_password_query(env, "unit", "test", Some(b"a\0b"));
+        assert_eq!(SecItemAdd(env, add, MutPtr::null()), ERR_SEC_SUCCESS);
+        let find = generic_password_query(env, "unit", "test", None);
+        let key = k(env, K_SEC_RETURN_ATTRIBUTES);
+        let wrong = k(env, "invalid");
+        set_object(env, find, wrong, key);
+        let result = env.mem.alloc_and_write(wrong);
+        assert_eq!(SecItemCopyMatching(env, find, result), ERR_SEC_PARAM);
+        assert_eq!(env.mem.read(result), nil);
+        let yes: id = msg_class![env; NSNumber numberWithBool:true];
+        set_object(env, find, yes, key);
+        assert_eq!(SecItemCopyMatching(env, find, result), ERR_SEC_SUCCESS);
+        let attrs = env.mem.read(result);
+        assert_eq!(get(env, attrs, K_SEC_VALUE_DATA), nil);
+        assert_eq!(get(env, attrs, K_SEC_RETURN_ATTRIBUTES), nil);
+        assert_eq!(optional_string(env, attrs, K_SEC_ATTR_SERVICE).unwrap().as_deref(), Some("test"));
+        release(env, attrs);
+        request_data(env, find);
+        assert_eq!(SecItemCopyMatching(env, find, result), ERR_SEC_SUCCESS);
+        let combined = env.mem.read(result);
+        let add_web = query(env, "internet", "test.invalid", Some(b"web"));
+        assert_eq!(SecItemAdd(env, add_web, MutPtr::null()), ERR_SEC_SUCCESS);
+        let web = query(env, "internet", "test.invalid", None);
+        request_data(env, web);
+        set_object(env, web, yes, key);
+        assert_eq!(SecItemCopyMatching(env, web, result), ERR_SEC_SUCCESS);
+        let web_result = env.mem.read(result);
+        for value in [find, add, add_web, web, pool] {
+            release(env, value);
+        }
+        let key = k(env, K_SEC_VALUE_DATA);
+        let bytes: id = msg![env; combined valueForKey:key];
+        assert_eq!(copied_bytes(env, bytes), b"a\0b");
+        assert_eq!(optional_string(env, web_result, K_SEC_ATTR_SERVER).unwrap().as_deref(), Some("test.invalid"));
+        let payload = get(env, web_result, K_SEC_VALUE_DATA);
+        assert_ne!(payload, nil);
+        assert_eq!(copied_bytes(env, payload), b"web");
+        release(env, combined);
+        release(env, web_result);
+        env.mem.free(result.cast());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
