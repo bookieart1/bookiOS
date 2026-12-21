@@ -455,6 +455,44 @@ fn CFStringGetBytes(
     max_buf_len: CFIndex,
     used_buf_len: MutPtr<CFIndex>,
 ) -> CFIndex {
+    if !is_external && matches!(encoding,
+        kCFStringEncodingUTF32 | kCFStringEncodingUTF32LE | kCFStringEncodingUTF32BE)
+    {
+        // CFRange and the return value count UTF-16 code units. Capacity
+        // and used length are bytes. Never emit a partial scalar.
+        let start = usize::try_from(range.location).unwrap();
+        let count = usize::try_from(range.length).unwrap();
+        let text = ns_string::to_rust_string(env, string);
+        let units: Vec<u16> = text.encode_utf16().skip(start).take(count).collect();
+        assert_eq!(units.len(), count);
+        let mut consumed = 0;
+        let mut bytes = 0;
+        for scalar in char::decode_utf16(units) {
+            if !buffer.is_null() && max_buf_len.saturating_sub(bytes) < 4 {
+                break;
+            }
+            let ch = match scalar {
+                Ok(ch) => ch,
+                Err(_) if loss_byte == 0 => break,
+                Err(_) => char::from(loss_byte),
+            };
+            if !buffer.is_null() {
+                let value = ch as u32;
+                let encoded = if encoding == kCFStringEncodingUTF32BE {
+                    value.to_be_bytes()
+                } else {
+                    value.to_le_bytes()
+                };
+                env.mem.bytes_at_mut(buffer + bytes as u32, 4).copy_from_slice(&encoded);
+            }
+            bytes += 4;
+            consumed += ch.len_utf16() as CFIndex;
+        }
+        if !used_buf_len.is_null() {
+            env.mem.write(used_buf_len, bytes);
+        }
+        return consumed;
+    }
     assert_eq!(loss_byte, 0);
     assert!(!is_external); // TODO
 
@@ -684,6 +722,33 @@ mod tests {
     use crate::frameworks::foundation::ns_string::{from_rust_string, to_rust_string};
     use crate::mem::Ptr;
     use crate::objc::{id, release};
+
+    #[test]
+    fn phase28_utf32_range_counts_units_and_emits_complete_scalars() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let text = from_rust_string(env, "xA\u{1f43b}Z".to_owned());
+        let out = env.mem.alloc(16).cast::<u8>();
+        let used = env.mem.alloc(4).cast::<CFIndex>();
+        for (limit, expected, nbytes) in [(0, 0, 0), (3, 0, 0), (7, 1, 4), (8, 3, 8), (15, 4, 12)] {
+            env.mem.bytes_at_mut(out, 16).fill(0xcd);
+            let n = CFStringGetBytes(env, text, CFRange { location: 1, length: 4 },
+                kCFStringEncodingUTF32, b'?', false, out, limit, used);
+            assert_eq!(n, expected);
+            assert_eq!(env.mem.read(used), nbytes);
+            let bytes = env.mem.bytes_at(out, 16);
+            if n >= 3 { assert_eq!(&bytes[..8], &[65,0,0,0,59,244,1,0]); }
+            assert!(bytes[nbytes as usize..].iter().all(|&b| b == 0xcd));
+        }
+        let n = CFStringGetBytes(env, text, CFRange { location: 2, length: 2 },
+            kCFStringEncodingUTF32BE, 0, false, Ptr::null(), 0, used);
+        assert_eq!(n, 2);
+        assert_eq!(env.mem.read(used), 4);
+        let n = CFStringGetBytes(env, text, CFRange { location: 2, length: 2 },
+            kCFStringEncodingUTF32BE, 0, false, out, 4, Ptr::null());
+        assert_eq!(n, 2);
+        assert_eq!(env.mem.bytes_at(out, 4), &[0,1,244,59]);
+        release(env, text);
+    }
 
     #[test]
     fn maximum_size_for_encoding_is_exported() {
