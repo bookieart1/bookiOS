@@ -311,6 +311,7 @@ type ContextState = (
     CGTextEncoding,                       // legacy byte-to-glyph encoding
     bool,                                 // should antialias
     Option<Shadow>,
+    CGFloat,                              // line width
 );
 
 pub(super) struct CGContextHostObject {
@@ -816,6 +817,7 @@ pub fn CGContextSaveGState(env: &mut Environment, context: CGContextRef) {
         host_obj.text_encoding,
         host_obj.should_antialias,
         host_obj.shadow,
+        host_obj.line_width,
     ));
     CGFontRetain(env, env.objc.borrow::<CGContextHostObject>(context).font);
 }
@@ -844,6 +846,7 @@ pub fn CGContextRestoreGState(env: &mut Environment, context: CGContextRef) {
     host_obj.text_encoding = state.12;
     host_obj.should_antialias = state.13;
     host_obj.shadow = state.14;
+    host_obj.line_width = state.15;
 }
 
 fn CGContextSetInterpolationQuality(
@@ -1006,6 +1009,24 @@ mod dev_246_graphics_state_tests {
     use crate::frameworks::core_graphics::cg_bitmap_context::CGBitmapContextCreate;
     use crate::frameworks::core_graphics::cg_image::kCGImageAlphaOnly;
     use crate::mem::Ptr;
+
+    #[test]
+    fn phase28_line_width_survives_nested_graphics_states() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.alloc(16);
+        let ctx = CGBitmapContextCreate(env, data, 4, 4, 8, 4, Ptr::null(), kCGImageAlphaOnly);
+        assert_eq!(env.objc.borrow::<CGContextHostObject>(ctx).line_width, 1.0);
+        CGContextSaveGState(env, ctx);
+        CGContextSetLineWidth(env, ctx, 0.375);
+        CGContextSaveGState(env, ctx);
+        CGContextSetLineWidth(env, ctx, 2.0);
+        CGContextRestoreGState(env, ctx);
+        assert_eq!(env.objc.borrow::<CGContextHostObject>(ctx).line_width, 0.375);
+        CGContextRestoreGState(env, ctx);
+        assert_eq!(env.objc.borrow::<CGContextHostObject>(ctx).line_width, 1.0);
+        CFRelease(env, ctx);
+        env.mem.free(data);
+    }
 
     #[test]
     fn phase26_mask_alpha_intersects_restores_and_owns_coverage() {
@@ -1348,7 +1369,7 @@ fn CGContextSetRenderingIntent(
 }
 
 fn CGContextSetLineWidth(env: &mut Environment, context: CGContextRef, width: CGFloat) {
-    log_dbg!("CGContextSetLineCap({:?}, {})", context, width,);
+    log_dbg!("CGContextSetLineWidth({:?}, {})", context, width);
 
     assert!(width > 0.0);
     env.objc
