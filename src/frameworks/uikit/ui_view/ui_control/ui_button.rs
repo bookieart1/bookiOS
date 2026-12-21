@@ -281,7 +281,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dealloc {
     let UIButtonHostObject {
-        superclass: _,
+        superclass,
         type_: _,
         content_edge_insets: _,
         title_label,
@@ -294,6 +294,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         images_for_states,
         background_images_for_states
     } = std::mem::take(env.objc.borrow_mut(this));
+
+    // UIView must still see its owned layer, subviews and gesture recognizers.
+    env.objc.borrow_mut::<UIButtonHostObject>(this).superclass = superclass;
 
     release(env, title_label);
     release(env, image_view);

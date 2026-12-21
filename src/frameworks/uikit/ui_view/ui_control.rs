@@ -126,7 +126,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dealloc {
     let UIControlHostObject {
-        superclass: _,
+        superclass,
         enabled: _,
         selected: _,
         highlighted: _,
@@ -136,6 +136,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         action_targets: _, // targets are weak references, nothing to do
         tracked_touch,
     } = std::mem::take(env.objc.borrow_mut(this));
+
+    // UIView must still see its owned layer, subviews and gesture recognizers.
+    env.objc.borrow_mut::<UIControlHostObject>(this).superclass = superclass;
 
     release(env, tracked_touch);
 
