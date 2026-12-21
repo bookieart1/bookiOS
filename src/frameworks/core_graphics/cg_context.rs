@@ -140,7 +140,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     if bitmap_data.data_is_owned {
         env.mem.free(bitmap_data.data);
     }
-    CGFontRelease(env, host_obj.font);
+    let font = host_obj.font;
+    let path = host_obj.path;
+    super::cg_path::CGPathRelease(env, path);
+    CGFontRelease(env, font);
 
     env.objc.dealloc_object(this, &mut env.mem)
 }
@@ -711,10 +714,8 @@ fn CGContextClip(env: &mut Environment, context: CGContextRef) {
     let Some(clip) = clip_path_from_elements(&elements, transform) else {
         return;
     };
-    let new_path = CGPathCreateMutable(env);
-    let host = env.objc.borrow_mut::<CGContextHostObject>(context);
-    host.clip_paths.push(clip);
-    host.path = new_path;
+    env.objc.borrow_mut::<CGContextHostObject>(context).clip_paths.push(clip);
+    CGContextBeginPath(env, context);
 }
 
 pub fn CGContextConcatCTM(
@@ -1009,6 +1010,31 @@ mod dev_246_graphics_state_tests {
     use crate::frameworks::core_graphics::cg_bitmap_context::CGBitmapContextCreate;
     use crate::frameworks::core_graphics::cg_image::kCGImageAlphaOnly;
     use crate::mem::Ptr;
+
+    #[test]
+    fn phase28_context_releases_consumed_and_final_paths() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.calloc(64);
+        let ctx = CGBitmapContextCreate(env, data, 8, 8, 8, 8, Ptr::null(), kCGImageAlphaOnly);
+        CGContextMoveToPoint(env, ctx, 0., 0.);
+        CGContextAddLineToPoint(env, ctx, 7., 0.);
+        CGContextAddLineToPoint(env, ctx, 7., 7.);
+        CGContextClosePath(env, ctx);
+        let clipped = env.objc.borrow::<CGContextHostObject>(ctx).path;
+        CGContextClip(env, ctx);
+        assert!(env.objc.get_host_object(clipped).is_none());
+        CGContextMoveToPoint(env, ctx, 2., 1.);
+        CGContextAddLineToPoint(env, ctx, 6., 4.);
+        CGContextSetLineCap(env, ctx, kCGLineCapRound);
+        let stroked = env.objc.borrow::<CGContextHostObject>(ctx).path;
+        CGContextStrokePath(env, ctx);
+        assert!(env.objc.get_host_object(stroked).is_none());
+        let last = env.objc.borrow::<CGContextHostObject>(ctx).path;
+        assert!(env.objc.get_host_object(last).is_some());
+        CGContextRelease(env, ctx);
+        assert!(env.objc.get_host_object(last).is_none());
+        env.mem.free(data);
+    }
 
     #[test]
     fn phase28_line_width_survives_nested_graphics_states() {
@@ -1551,7 +1577,7 @@ fn CGContextStrokePath(env: &mut Environment, context: CGContextRef) {
         }
     }
 
-    env.objc.borrow_mut::<CGContextHostObject>(context).path = CGPathCreateMutable(env);
+    CGContextBeginPath(env, context);
 }
 
 #[cfg(test)]
