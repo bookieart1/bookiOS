@@ -514,7 +514,7 @@ mod tests {
             env.mem.write(out,9);
             complete_animations(env);
             assert_eq!(env.mem.read(out),9);
-            assert_eq!(env.framework_state.uikit.ui_view.animation_block_count,0);
+            assert!(crate::frameworks::core_animation::ca_transaction::ThreadLocalState::get_current_transaction(env).is_none());
             release(env,view);
             release(env,pool);
             for ptr in [body.cast_void(),code.cast_void(),invoke.cast_void(),completion.cast_void(),descriptor.cast_void(),out.cast_void()] {
