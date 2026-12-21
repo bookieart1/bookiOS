@@ -417,3 +417,42 @@ mod tests {
         assert!(Regex::new(&pattern).is_ok());
     }
 }
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+
+    fn input(env: &mut Environment, s: &str) -> (MutPtr<UChar>, i32) {
+        let len = s.encode_utf16().count() as u32;
+        let out: MutPtr<UChar> = env.mem.alloc((len + 1) * 2).cast();
+        for (i, ch) in s.encode_utf16().chain([0]).enumerate() {
+            env.mem.write(out + i as u32, ch);
+        }
+        (out, len as i32)
+    }
+
+    #[test]
+    fn phase28_icu_open_owns_pattern_across_caller_storage_reuse() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let (text, n) = input(env, "{0, -2000, 0}");
+        let status = env.mem.alloc_and_write(0i32);
+        for terminated in [false, true] {
+            let (buf, len) = input(env, r"^\{\s*(-?\d+),\s*(-?\d+),\s*(-?\d+)\}$");
+            let handle = uregex_open(env, buf.cast_const(), if terminated { -1 } else { len },
+                0, MutVoidPtr::null(), status);
+            assert!(!handle.is_null());
+            // Reuse the temporary conversion buffer, as callers using stack space do.
+            env.mem.write(buf + 6, b'!' as u16);
+            assert_eq!(uregex_groupCount(env, handle, status), 3);
+            env.mem.free(buf.cast());
+            uregex_setText(env, handle, text.cast_const(), n, status);
+            assert!(uregex_find(env, handle, 0, status));
+            assert_eq!(uregex_start(env, handle, 2, status), 4);
+            assert_eq!(uregex_end(env, handle, 2, status), 9);
+            assert_eq!(env.mem.read(status), 0);
+            uregex_close(env, handle);
+        }
+        env.mem.free(status.cast());
+        env.mem.free(text.cast());
+    }
+}
