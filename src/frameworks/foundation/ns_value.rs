@@ -769,6 +769,26 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<NSNumberHostObject>(this).as_char()
 }
 
+// Match the actual stored type returned by -objCType. NSNumber is a
+// subclass of NSValue but uses its own backing object. No native alignment
+// may be assumed for the caller's byte buffer.
+- (())getValue:(MutVoidPtr)buffer {
+    use NSNumberHostObject::*;
+    let bytes = match env.objc.borrow::<NSNumberHostObject>(this) {
+        Bool(b) => vec![u8::from(*b)],
+        Char(v) => v.to_le_bytes().to_vec(),
+        Short(v) => v.to_le_bytes().to_vec(),
+        UnsignedShort(v) => v.to_le_bytes().to_vec(),
+        Int(v) => v.to_le_bytes().to_vec(),
+        UnsignedInt(v) => v.to_le_bytes().to_vec(),
+        LongLong(v) => v.to_le_bytes().to_vec(),
+        UnsignedLongLong(v) => v.to_le_bytes().to_vec(),
+        Float(v) => v.to_le_bytes().to_vec(),
+        Double(v) => v.to_le_bytes().to_vec(),
+    };
+    env.mem.bytes_at_mut(buffer.cast(),bytes.len().try_into().unwrap()).copy_from_slice(&bytes);
+}
+
 - (ConstPtr<u8>)objCType {
     objc_type(env, this)
 }
@@ -938,6 +958,35 @@ pub fn is_conversion_lossless(env: &mut Environment, this: id, type_: CFNumberTy
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_number_get_value_follows_encoding_even_for_cached_integers() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let bytes: crate::mem::MutPtr<u8> = env.mem.alloc(10).cast();
+        let out: MutVoidPtr = (bytes+1).cast();
+        let one: id = msg_class![env; NSNumber numberWithInt:1i32];
+        let large: id = msg_class![env; NSNumber numberWithLongLong:(-12345678901i64)];
+        let real: id = msg_class![env; NSNumber numberWithDouble:(-2.5f64)];
+        let truth: id = msg_class![env; NSNumber numberWithBool:true];
+        for (number,encoding,expected) in [
+            (one,b'i',1i32.to_le_bytes().to_vec()),
+            (large,b'q',(-12345678901i64).to_le_bytes().to_vec()),
+            (real,b'd',(-2.5f64).to_le_bytes().to_vec()),
+            (truth,b'c',vec![1u8])
+        ] {
+            env.mem.bytes_at_mut(bytes,10).fill(0xac);
+            let ty: ConstPtr<u8> = msg![env; number objCType];
+            assert_eq!(env.mem.cstr_at(ty), &[encoding]);
+            () = msg![env; number getValue:out];
+            let actual = env.mem.bytes_at(bytes.cast_const(),10);
+            assert_eq!(actual[0],0xac);
+            assert_eq!(&actual[1..1+expected.len()],expected.as_slice());
+            assert!(actual[1+expected.len()..].iter().all(|&b| b==0xac));
+        }
+        env.mem.free(bytes.cast());
+        release(env,pool);
+    }
 
     #[test]
     fn unsigned_long_uses_the_full_32_bit_guest_range() {
