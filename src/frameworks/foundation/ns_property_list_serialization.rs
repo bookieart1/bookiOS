@@ -57,7 +57,6 @@ pub const CLASSES: ClassExports = objc_classes! {
                     format!("Unsupported property-list format {format}"),
                 );
                 env.mem.write(error_string, error_message);
-                autorelease(env, error_message);
             }
             return nil;
         }
@@ -69,7 +68,6 @@ pub const CLASSES: ClassExports = objc_classes! {
                 format!("Failed to serialize property list: {error}"),
             );
             env.mem.write(error_string, error_message);
-            autorelease(env, error_message);
         }
         return nil;
     }
@@ -108,7 +106,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     if !error_string.is_null() {
         let error_message = ns_string::from_rust_string(env, String::from("Failed to parse plist"));
         env.mem.write(error_string, error_message);
-        autorelease(env, error_message);
     }
 
     nil
@@ -118,6 +115,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 };
 
+// The legacy property-list methods are unusual. Their NSString error
+// output is caller-owned, including on write failures. This does not
+// apply to NSError or to the returned data or parsed collection.
 fn clear_error_description(env: &mut Environment, error_string: MutPtr<id>) {
     if !error_string.is_null() {
         env.mem.write(error_string, nil);
@@ -458,6 +458,40 @@ fn serialize_plist(env: &mut Environment, plist: id) -> Value {
 mod tests {
     use super::*;
     use crate::mem::guest_size_of;
+
+    #[test]
+    fn phase28_plist_errors_are_owned_until_caller_release() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let err = env.mem.alloc_and_write(nil);
+        let format = env.mem.alloc_and_write(0xffff_ffff_u32);
+        for write in [false,true] {
+            let pool: id = msg_class![env; NSAutoreleasePool new];
+            let result: id = if write {
+                let a: id = msg_class![env; NSArray array];
+                msg_class![env; NSPropertyListSerialization dataFromPropertyList:a
+                    format:999u32 errorDescription:err]
+            } else {
+                let bytes: id = msg_class![env; NSData data];
+                msg_class![env; NSPropertyListSerialization propertyListFromData:bytes
+                    mutabilityOption:NSPropertyListImmutable format:format errorDescription:err]
+            };
+            assert_eq!(result, nil);
+            let message = env.mem.read(err);
+            assert_ne!(message, nil);
+            () = msg![env; pool drain];
+            assert_eq!(env.objc.get_refcount(message).get(), 1);
+            assert!(!ns_string::to_rust_string(env, message).is_empty());
+            release(env, message);
+            assert!(env.objc.get_host_object(message).is_none());
+            assert_eq!(env.mem.read(format), 0xffff_ffff);
+        }
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(err.cast());
+        env.mem.free(format.cast());
+        env.mem.free(stack);
+    }
 
     #[test]
     fn successful_property_list_calls_clear_nonnull_error_output() {
