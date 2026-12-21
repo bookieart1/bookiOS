@@ -34,6 +34,19 @@ use crate::objc::{
 };
 use crate::Environment;
 
+// Three unsigned bytes occupy one ARM argument register. Require the
+// exact named structure from the method, not merely another three-byte box.
+fn three_byte_struct(types: &str, encoding: &[u8], bytes: &[u8]) -> Option<u32> {
+    let start = types.find('{')?;
+    let spec = types[start..].trim_end_matches(|c: char| c.is_ascii_digit());
+    let name = spec.strip_prefix('{')?.strip_suffix("=CCC}")?;
+    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        || spec.as_bytes() != encoding || bytes.len() != 3 {
+        return None;
+    }
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]))
+}
+
 // The generic tokenizer intentionally collapses every aggregate to
 // a single brace. Require exact legacy iPhone CGPoint float layout.
 fn point_setter(types: &str) -> bool {
@@ -771,6 +784,16 @@ pub const CLASSES: ClassExports = objc_classes! {
                     let size = unbox_size(env, value).expect("CGSize setter requires a matching size value");
                     () = msg_send(env, (this, sel, size));
                 }
+                '{' if types.trim_end_matches(|c:char| c.is_ascii_digit()).ends_with("=CCC}") => {
+                    use super::ns_value::NSValueHostObject;
+                    let word = match env.objc.get_host_object(value)
+                        .and_then(|obj|obj.as_any().downcast_ref::<NSValueHostObject>()) {
+                        Some(NSValueHostObject::Raw {bytes,obj_c_type}) =>
+                            three_byte_struct(&types,env.mem.cstr_at(*obj_c_type),bytes),
+                        _ => None,
+                    }.expect("expected a matching three-byte value");
+                    () = msg_send(env,(this,sel,word));
+                }
                 argument_type => unimplemented!("TODO: [(NSObject*){:?} setValue:{:?} forKey:{:?}]: Received an NSValue which must be unwrapped to type {}", this, value, key, argument_type)
             };
         } else {
@@ -1054,6 +1077,18 @@ mod tests {
         release(env,pool);
         env.cpu.regs_mut()[Cpu::SP]=0;
         env.mem.free(stack);
+    }
+
+    #[test]
+    fn phase28_three_bytes_are_one_word_with_no_padding_read() {
+        let t = "v11@0:4{_ccColor3B=CCC}8";
+        let source = b"{_ccColor3B=CCC}";
+        assert_eq!(three_byte_struct(t, source, &[0x12,0xff,0x45]),Some(0x0045ff12));
+        assert_eq!(three_byte_struct(t, source, &[1,2,3,4]),None);
+        assert_eq!(three_byte_struct(t, source, &[1,2]),None);
+        assert_eq!(three_byte_struct(t, b"{Other=CCC}", &[1,2,3]),None);
+        assert_eq!(three_byte_struct("v11@0:4{A=ccc}8", b"{A=ccc}", &[1,2,3]),None);
+        assert_eq!(three_byte_struct("v11@0:4{X={A=CCC}}8", b"{X={A=CCC}}", &[1,2,3]),None);
     }
 
     #[test]
