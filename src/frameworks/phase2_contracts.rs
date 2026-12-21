@@ -817,7 +817,7 @@ fn phase28_signed_byte_vertex_triangle() {
         g.BindBuffer(ARRAY_BUFFER, 0);
         let ids = env.mem.alloc(3);
         env.mem.bytes_at_mut(ids.cast(), 3).copy_from_slice(&[2,0,1]);
-        for indices in [None, Some((UNSIGNED_BYTE, env.mem.ptr_at(ids, 3) as usize))] {
+        for indices in [None, Some((UNSIGNED_BYTE, env.mem.ptr_at(ids.cast::<u8>(), 3) as usize))] {
             g.Clear(COLOR_BUFFER_BIT);
             assert!(g.byte_vertex_draw(&env.mem, TRIANGLES, 0, 3, indices));
             let mut pixels = vec![0u8; 32 * 32 * 4];
