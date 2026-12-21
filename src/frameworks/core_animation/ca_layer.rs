@@ -665,6 +665,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 }
 - (())setBackgroundColor:(CGColorRef)new_color_ref {
+    let new_color_ref = if env.options.test_layer_color && new_color_ref != nil {
+        crate::frameworks::uikit::ui_color::solid_cg_color(env, new_color_ref).unwrap_or(new_color_ref)
+    } else {
+        new_color_ref
+    };
     let old_color_ref = msg![env; this backgroundColor];
     let new_color = if new_color_ref == nil {
         None

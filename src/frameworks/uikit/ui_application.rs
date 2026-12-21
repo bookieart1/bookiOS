@@ -428,7 +428,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 // finite snapshot before delivering any callbacks and release as we go.
 // New views join regular layout, never this already-started pass.
 fn visit_launch_views(env: &mut Environment, mut visit: impl FnMut(&mut Environment, id)) {
-    let views = env.framework_state.uikit.ui_view.views.clone();
+    let registry = &env.framework_state.uikit.ui_view;
+    // layoutIfNeeded walks the children itself. Unattached staging views
+    // have no hierarchy to render until the application installs them.
+    let views = if env.options.test_launch_views {
+        registry.ui_window.windows.clone()
+    } else {
+        registry.views.clone()
+    };
     for &view in &views {
         retain(env, view);
     }
@@ -823,6 +830,34 @@ pub const FUNCTIONS: FunctionExports = &[export_c_func!(UIApplicationMain(_, _, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_launch_snapshot_can_restrict_forced_layout_to_windows() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let window: id = msg_class![env; UIWindow new];
+        let child: id = msg_class![env; UIView new];
+        let staged: id = msg_class![env; UIView new];
+        () = msg![env; window addSubview:child];
+        env.options.test_launch_views = true;
+        let mut seen = Vec::new();
+        visit_launch_views(env, |env, view| {
+            seen.push(view);
+            () = msg![env; view layoutIfNeeded];
+        });
+        assert_eq!(seen, [window]);
+        assert_eq!(env.objc.refcount_for_diagnostics(staged), Some(1));
+        () = msg![env; child removeFromSuperview];
+        release(env, staged);
+        release(env, child);
+        release(env, window);
+        release(env, pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 
     #[test]
     fn phase28_launch_snapshot_pins_later_view_until_visited_once() {

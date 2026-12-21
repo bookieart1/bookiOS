@@ -2974,6 +2974,28 @@ const QUICK_OPTIONS: &[QuickOption] = &[
         },
         desktop_only: false,
     },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Start game screens when they appear",
+        footer: "Waits until screens join the window to lay them out and tells the game when they move. Watch for missing menus, repeated loading or a frozen level.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--test-launch-views"),
+            off: None,
+        },
+        desktop_only: false,
+    },
+    #[cfg(any(target_os = "ios", test))]
+    QuickOption {
+        label: "Read solid menu colors",
+        footer: "Accepts a solid button color sent in an older format. Check for incorrect colors, disappearing labels or a crash on opening the menu.",
+        kind: QuickOptionKind::Switch {
+            default: false,
+            on: Some("--test-layer-color"),
+            off: None,
+        },
+        desktop_only: false,
+    },
     QuickOption {
         label: "Fullscreen (override)",
         footer: "",
@@ -3074,6 +3096,13 @@ fn comparison_games(option: &QuickOption) -> &'static [(&'static str, &'static s
         "--test-atlas-rows" => &[
             ("de.codinsoft.ohChambers", "100 Chambers", "Wait for Play and Help. Start Chamber 1 and check that the instructions, door and bottom icons are complete."),
         ],
+        "--test-launch-views" => &[
+            ("com.ngmoco.Topple", "Topple", "Watch for the logo, then try Play Topple, Training and a block drag. Go back and try Levels."),
+            ("com.ngmoco.Topple2", "Topple 2", "Keep Read solid menu colors on. Compare the logo, the music tip and the first island map."),
+        ],
+        "--test-layer-color" => &[
+            ("com.ngmoco.Topple2", "Topple 2", "Keep Start game screens when they appear on. Dismiss the music tip, tap Play and try the red marker."),
+        ],
         "--test-array-file" => &[
             ("com.xmgstudio.cannoncadets", "Cannon Cadets", "With an existing save, look for Crash Landing. Enter a level and return. Reopen the game and compare your progress."),
         ],
@@ -3128,6 +3157,8 @@ pub(crate) fn log_comparisons(app_id: &str, args: &[String], opts: &Options) {
     trace!("--test-button-pan", test_button_pan);
     trace!("--test-wrapper-detach", test_wrapper_detach);
     trace!("--test-atlas-rows", test_atlas_rows);
+    trace!("--test-launch-views", test_launch_views);
+    trace!("--test-layer-color", test_layer_color);
     trace!("--test-array-file", test_array_file);
     trace!("--test-nil-scanner", test_nil_scanner);
 }
@@ -3159,7 +3190,7 @@ fn phase26e_switches_reset_and_only_apply_to_listed_games() {
         values[i] = 2;
         assert!(quick_option_args(&values).next().is_none());
     }
-    assert_eq!(count, 18);
+    assert_eq!(count, 20);
 }
 
 #[test]
@@ -3176,7 +3207,7 @@ fn phase27_all_experiments_remain_scoped_to_each_game() {
         })
         .collect();
     let all: Vec<_> = quick_option_args(&values).collect();
-    assert_eq!(all.len(), 18);
+    assert_eq!(all.len(), 20);
     for (bundle, expected) in [
         ("com.backflipstudios.ninjump", &["--objc-cxx-members"][..]),
         ("com.backflipstudios.ragdollblaster3", &["--objc-cxx-members"][..]),
@@ -3186,6 +3217,10 @@ fn phase27_all_experiments_remain_scoped_to_each_game() {
         ("com.crescentmoongames.gears.other", &[][..]),
         ("de.codinsoft.ohChambers", &["--test-atlas-rows"][..]),
         ("de.codinsoft.ohChambers.other", &[][..]),
+        ("com.ngmoco.Topple", &["--test-launch-views"][..]),
+        ("com.ngmoco.Topple.other", &[][..]),
+        ("com.ngmoco.Topple2", &["--test-launch-views", "--test-layer-color"][..]),
+        ("com.ngmoco.Topple2.other", &[][..]),
         ("com.backflipstudios.other", &[][..]),
         ("COM.TEAMPHOBIC.GRAVBOT", &["--rotate-indexed-window", "--objc-cxx-members", "--resize-flexible-views"][..]),
         ("com.robtop.magegame", &["--limited-npot"][..]),

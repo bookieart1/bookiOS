@@ -94,6 +94,8 @@ pub struct State {
     /// intentionally stores no strong object references.
     recent_view_transitions: VecDeque<ViewTransitionDiagnostic>,
     implode_hit_test_events: u8,
+    /// The intermediary detach in insertSubview is not a second move.
+    moving_view: Option<id>,
 }
 
 #[derive(Clone, Debug)]
@@ -569,6 +571,28 @@ pub(crate) fn interrupt_animation_group(env: &mut Environment, group: id) {
     if env.objc.get_host_object(group).is_some_and(|h| h.as_any().is::<AnimationGroup>()) {
         finish_group(env, group, false);
     }
+}
+
+// Preserve removeFromSuperview overrides while reparenting. The previous
+// marker is restored across nested moves of unrelated views.
+fn prepare_insert(env: &mut Environment, view: id, parent: id) -> bool {
+    retain(env, view);
+    if !env.options.test_launch_views {
+        () = msg![env; view removeFromSuperview];
+        return false;
+    }
+    let changed = env.objc.borrow::<UIViewHostObject>(view).superview != parent;
+    let old = env.framework_state.uikit.ui_view.moving_view.replace(view);
+    () = msg![env; view removeFromSuperview];
+    env.framework_state.uikit.ui_view.moving_view = old;
+    changed
+}
+
+fn notify_move(env: &mut Environment, view: id) {
+    // A guest callback may synchronously remove the last owning reference.
+    retain(env, view);
+    () = msg![env; view didMoveToSuperview];
+    release(env, view);
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -1122,6 +1146,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, subs)
 }
 
+- (())didMoveToSuperview {
+}
+
 - (())addSubview:(id)view {
     log_dbg!("[(UIView*){:?} addSubview:{:?}] => ()", this, view);
 
@@ -1132,11 +1159,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     record_view_transition(env, "add-subview", view, format!("destination={this:?}"));
 
+    let mut changed = false;
     if env.objc.borrow::<UIViewHostObject>(view).superview == this {
         () = msg![env; this bringSubviewToFront:view];
     } else {
-        retain(env, view);
-        () = msg![env; view removeFromSuperview];
+        changed = prepare_insert(env, view, this);
         let subview_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
         subview_obj.superview = this;
         let subview_layer = subview_obj.layer;
@@ -1147,12 +1174,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     () = msg![env; this setNeedsLayout];
     () = msg![env; view setNeedsLayout];
+    if changed {
+        notify_move(env, view);
+    }
 }
 
 - (())insertSubview:(id)view atIndex:(NSInteger)index {
     assert!(view != nil);
-    retain(env, view);
-    () = msg![env; view removeFromSuperview];
+    let changed = prepare_insert(env, view, this);
 
     let subview_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
     subview_obj.superview = this;
@@ -1170,11 +1199,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     () = msg![env; this_layer insertSublayer:subview_layer atIndex:(index as u32)];
     () = msg![env; this setNeedsLayout];
     () = msg![env; view setNeedsLayout];
+    if changed {
+        notify_move(env, view);
+    }
 }
 
 - (())insertSubview:(id)view belowSubview:(id)sibling {
-    retain(env, view);
-    () = msg![env; view removeFromSuperview];
+    let changed = prepare_insert(env, view, this);
 
     let subview_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
     subview_obj.superview = this;
@@ -1194,14 +1225,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     () = msg![env; this_layer insertSublayer:subview_layer below:sibling_layer];
     () = msg![env; this setNeedsLayout];
     () = msg![env; view setNeedsLayout];
+    if changed {
+        notify_move(env, view);
+    }
 }
 
 - (())insertSubview:(id)view aboveSubview:(id)sibling {
     assert!(view != nil);
     assert!(sibling != nil);
 
-    retain(env, view);
-    () = msg![env; view removeFromSuperview];
+    let changed = prepare_insert(env, view, this);
 
     let subview_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
     subview_obj.superview = this;
@@ -1224,6 +1257,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     () = msg![env; this_layer insertSublayer:subview_layer atIndex:(insertion_idx as u32)];
     () = msg![env; this setNeedsLayout];
     () = msg![env; view setNeedsLayout];
+    if changed {
+        notify_move(env, view);
+    }
 }
 
 - (())bringSubviewToFront:(id)subview {
@@ -1296,6 +1332,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     let idx = subviews.iter().position(|&subview| subview == this).unwrap();
     let subview = subviews.remove(idx);
     assert!(subview == this);
+    if env.options.test_launch_views && env.framework_state.uikit.ui_view.moving_view != Some(this) {
+        notify_move(env, this);
+    }
     release(env, this);
 }
 
@@ -2211,3 +2250,61 @@ pub const ACCESSIBILITY_CONSTANTS: crate::dyld::ConstantExports = &[
         |env| env.mem.alloc_and_write(1u64 << 13).cast().cast_const()
     )),
 ];
+
+#[cfg(test)]
+thread_local! {
+    static MOVES: std::cell::RefCell<Vec<id>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub const MOVE_TEST_CLASSES: ClassExports = objc_classes! {
+(env, this, _cmd);
+@implementation Phase28MoveView: UIView
+- (())didMoveToSuperview {
+    use crate::objc::msg_super;
+    () = msg_super![env; this didMoveToSuperview];
+    let parent:id = msg![env; this superview];
+    MOVES.with(|calls| calls.borrow_mut().push(parent));
+    let tag:NSInteger = msg![env; this tag];
+    if parent != nil && tag == 77 {
+        () = msg![env; this removeFromSuperview];
+    }
+}
+@end
+};
+
+#[test]
+fn phase28_view_move_notifies_once_after_each_change_and_handles_removal() {
+    let env=&mut Environment::new_fake_for_test_with_thread();
+    let stack=env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP]=stack.to_bits()+0x10000;
+    let pool:id=msg_class![env;NSAutoreleasePool new];
+    let a:id=msg_class![env;UIView new];
+    let b:id=msg_class![env;UIView new];
+    let other:id=msg_class![env;UIView new];
+    let view:id=msg_class![env;Phase28MoveView new];
+    MOVES.with(|calls|calls.borrow_mut().clear());
+    ()=msg![env;a addSubview:view];
+    ()=msg![env;view removeFromSuperview];
+    MOVES.with(|calls|assert!(calls.borrow().is_empty()));
+    env.options.test_launch_views=true;
+    ()=msg![env;a addSubview:other];
+    ()=msg![env;a addSubview:view];
+    ()=msg![env;a addSubview:view];
+    ()=msg![env;a insertSubview:view belowSubview:other];
+    ()=msg![env;b insertSubview:view atIndex:0i32];
+    ()=msg![env;a insertSubview:view aboveSubview:other];
+    ()=msg![env;view removeFromSuperview];
+    ()=msg![env;view removeFromSuperview];
+    ()=msg![env;view setTag:77i32];
+    ()=msg![env;b addSubview:view];
+    MOVES.with(|calls|assert_eq!(*calls.borrow(),[a,b,a,nil,b,nil]));
+    release(env,view);
+    assert!(env.objc.get_host_object(view).is_none());
+    release(env,other);
+    release(env,a);
+    release(env,b);
+    release(env,pool);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP]=0;
+    env.mem.free(stack);
+}

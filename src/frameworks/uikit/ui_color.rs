@@ -53,6 +53,11 @@ pub(super) fn pattern_image(env: &Environment, color: id) -> id {
         .map(|obj| obj.pattern).unwrap_or(nil)
 }
 
+pub(crate) fn solid_cg_color(env: &Environment, color: id) -> Option<CGColorRef> {
+    let color = env.objc.get_host_object(color)?.as_any().downcast_ref::<UIColorHostObject>()?;
+    (color.pattern == nil && color.cg_color != nil).then_some(color.cg_color)
+}
+
 struct UIColorHostObject {
     pattern: id,
     cg_color: CGColorRef,
