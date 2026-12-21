@@ -796,13 +796,62 @@ fn phase28_guest_array_release_only_and_retained_roundtrip() {
         let table = make(env);
         let a:id = create.call_from_host(env,(kCFAllocatorDefault,owned_slots,1i32,table));
         assert_eq!(env.objc.get_refcount(value).get(),2);
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let range = crate::frameworks::foundation::NSRange { location:0, length:1 };
+        let slice: id = msg![env; a subarrayWithRange:range];
+        assert_eq!(env.objc.get_refcount(value).get(),3);
         release(env,a);
+        assert_eq!(env.objc.get_refcount(value).get(),2);
+        let found: u32 = msg![env; slice indexOfObject:value];
+        assert_eq!(found,0);
+        release(env,pool);
         assert_eq!(env.objc.get_refcount(value).get(),1);
         release(env,value);
         env.mem.free(owned_slots.cast());
 
         env.mem.free(slots.cast());
         env.mem.free(counter.cast());
+        env.mem.free(code.cast());
+    });
+}
+
+#[test]
+fn phase28_nonobject_cf_slice_pins_release_only_storage() {
+    use crate::frameworks::core_foundation::cf_allocator::kCFAllocatorDefault;
+    use crate::frameworks::foundation::{NSRange, ns_dictionary::CFDictionaryValueCallBacks};
+    with_guest_test(|env| {
+        let create = api(env, "_CFArrayCreate");
+        let words = [0xe5912000u32,0xe2822001,0xe5812000,0xe12fff1e,
+                     0xe5900000,0xe5911000,0xe1500001,0x03a00001,0x13a00000,0xe12fff1e];
+        let code=env.mem.alloc(40).cast::<u32>();
+        for (i,word) in words.into_iter().enumerate() { env.mem.write(code + i as u32,word); }
+        let counter=env.mem.alloc_and_write(0u32);
+        let other=env.mem.alloc_and_write(0u32);
+        let slots=env.mem.alloc_and_write(counter);
+        let cb=env.mem.alloc_and_write(CFDictionaryValueCallBacks {
+            version:0, retain:GuestFunction::null_ptr(),
+            release:GuestFunction::from_addr_with_thumb_bit(code.to_bits()),
+            copy_desc:GuestFunction::null_ptr(),
+            equal:GuestFunction::from_addr_with_thumb_bit(code.to_bits()+16)
+        });
+        let a:id=create.call_from_host(env,(kCFAllocatorDefault,slots,1i32,cb));
+        env.mem.free(cb.cast());
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let range = NSRange { location:0,length:1 };
+        let sub: id = msg![env; a subarrayWithRange:range];
+        release(env,a);
+        assert_eq!(env.mem.read(counter),0);
+        let ptr: id = other.cast();
+        let idx: u32 = msg![env; sub indexOfObject:ptr];
+        assert_eq!(idx,0);
+        env.mem.write(other,1);
+        let found: bool = msg![env; sub containsObject:ptr];
+        assert!(!found);
+        release(env,pool);
+        assert_eq!(env.mem.read(counter),1);
+        env.mem.free(other.cast());
+        env.mem.free(counter.cast());
+        env.mem.free(slots.cast());
         env.mem.free(code.cast());
     });
 }

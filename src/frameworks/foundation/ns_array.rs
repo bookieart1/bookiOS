@@ -84,6 +84,9 @@ pub(super) struct ArrayHostObject {
     /// hint, so ordinary NSMutableArray instances leave this unset.
     fixed_capacity: Option<usize>,
     cf_cleanup: Option<(CFAllocatorRef, GuestFunction)>,
+    cf_retain: Option<(CFAllocatorRef, GuestFunction)>,
+    cf_equal: Option<GuestFunction>,
+    cf_source: Option<id>,
 }
 impl HostObject for ArrayHostObject {}
 
@@ -713,6 +716,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         array: Vec::new(),
         fixed_capacity: None,
         cf_cleanup: None,
+        cf_retain: None,
+        cf_equal: None,
+        cf_source: None,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -817,16 +823,50 @@ pub const CLASSES: ClassExports = objc_classes! {
 @implementation _touchHLE_NSArray_non_retaining: _touchHLE_NSArray
 
 - (id)subarrayWithRange:(NSRange)range {
-    // No object messages to opaque pointers from a NULL-callback CFArray.
-    array_slice(env, this, range, false)
+    let host = env.objc.borrow::<ArrayHostObject>(this);
+    let (copy,cleanup,equal) = (host.cf_retain,host.cf_cleanup,host.cf_equal);
+    let range = checked_slice(host.array.len().try_into().unwrap(),range);
+    let mut items = host.array[range.start as usize..range.end as usize].to_vec();
+    // A release-only table cannot independently own a second copy. Keep
+    // the source alive for a nonempty slice rather than releasing twice.
+    let borrow = copy.is_none() && (cleanup.is_some() || host.cf_source.is_some());
+    let owner = (borrow && !items.is_empty()).then(|| retain(env,this));
+    if let Some((allocator,callback)) = copy {
+        for item in &mut items {
+            *item = callback.call_from_host(env,(allocator,*item));
+        }
+    }
+    let result = from_cf_values(env,items,copy,if borrow { None } else { cleanup },equal);
+    env.objc.borrow_mut::<ArrayHostObject>(result).cf_source = owner;
+    autorelease(env,result)
+}
+
+- (NSUInteger)indexOfObject:(id)object {
+    let count: NSUInteger = msg![env; this count];
+    let callback = env.objc.borrow::<ArrayHostObject>(this).cf_equal;
+    for i in 0..count {
+        let item: id = msg![env; this objectAtIndex:i];
+        if item == object {
+            return i;
+        }
+        if let Some(equal) = callback {
+            let same: bool = equal.call_from_host(env,(item,object));
+            if same { return i; }
+        }
+    }
+    NSNotFound as NSUInteger
 }
 
 - (())dealloc {
     let state = env.objc.borrow_mut::<ArrayHostObject>(this);
+    let owner = state.cf_source.take();
     if let Some((allocator, release)) = state.cf_cleanup.take() {
         for item in std::mem::take(&mut state.array) {
             () = release.call_from_host(env, (allocator, item));
         }
+    }
+    if let Some(source) = owner {
+        release(env,source);
     }
     env.objc.dealloc_object(this, &mut env.mem)
 }
@@ -857,6 +897,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         array: Vec::new(),
         fixed_capacity: None,
         cf_cleanup: None,
+        cf_retain: None,
+        cf_equal: None,
+        cf_source: None,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -1266,11 +1309,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 // Callback arrays can contain raw non-object pointers. In particular a
 // release-only table transfers ownership without an implicit retain.
 pub(crate) fn from_cf_values(env: &mut Environment, items: Vec<id>,
-    cleanup: Option<(CFAllocatorRef, GuestFunction)>) -> id {
+    copy: Option<(CFAllocatorRef, GuestFunction)>,
+    cleanup: Option<(CFAllocatorRef, GuestFunction)>, equal: Option<GuestFunction>) -> id {
     let result: id = msg_class![env; _touchHLE_NSArray_non_retaining alloc];
     let host = env.objc.borrow_mut::<ArrayHostObject>(result);
     host.array = items;
     host.cf_cleanup = cleanup;
+    host.cf_retain = copy;
+    host.cf_equal = equal;
     result
 }
 

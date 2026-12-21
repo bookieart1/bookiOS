@@ -60,9 +60,16 @@ fn CFArrayCreate(
     };
     let mut items: Vec<id> = (0..count).map(|i| env.mem.read(values + i).cast_mut().cast()).collect();
     let mut cleanup = None;
+    let mut copy = None;
+    let mut equal = None;
     if let Some(table) = callbacks {
+        let eq = table.equal;
+        if !eq.to_ptr().is_null() {
+            equal = Some(eq);
+        }
         let retain = table.retain;
         if !retain.to_ptr().is_null() {
+            copy = Some((allocator, retain));
             for item in &mut items {
                 *item = retain.call_from_host(env, (allocator, *item));
             }
@@ -72,7 +79,7 @@ fn CFArrayCreate(
             cleanup = Some((allocator,release));
         }
     }
-    ns_array::from_cf_values(env,items,cleanup)
+    ns_array::from_cf_values(env,items,copy,cleanup,equal)
 }
 
 fn CFArrayCreateMutable(
