@@ -11,7 +11,7 @@ use super::cg_color_space::{
     CGColorSpaceHostObject, CGColorSpaceRef,
 };
 use super::cg_context::{
-    blend_mode_name, kCGBlendModeClear, kCGBlendModeCopy, kCGBlendModeDarken, kCGBlendModeLighten,
+    blend_mode_name, kCGBlendModeClear, kCGBlendModeColor, kCGBlendModeCopy, kCGBlendModeDarken, kCGBlendModeLighten,
     kCGBlendModeMultiply, kCGBlendModeNormal, kCGBlendModeScreen, kCGBlendModeSourceAtop,
     kCGBlendModeSourceIn, kCGBlendModeSourceOut, CGBlendMode, CGContextHostObject, CGContextRef,
     CGContextSubclass,
@@ -341,6 +341,26 @@ fn get_pixels<'a>(data: &CGBitmapContextData, mem: &'a mut Mem) -> &'a mut [u8] 
     mem.bytes_at_mut(data.data.cast(), pixel_data_size)
 }
 
+// W3C Compositing and Blending 1, sections 10.2 and 10.2.3.
+// The source supplies hue and saturation. Shift all three channels by the
+// same amount to preserve backdrop luminance, then clip towards that gray.
+fn color_blend_rgb(background: [f32; 3], source: [f32; 3]) -> [f32; 3] {
+    let lum = |[r, g, b]: [f32; 3]| 0.30 * r + 0.59 * g + 0.11 * b;
+    let light = lum(background).clamp(0.0, 1.0);
+    let delta = light - lum(source);
+    let rgb = source.map(|c| c + delta);
+    let low = rgb[0].min(rgb[1]).min(rgb[2]);
+    let high = rgb[0].max(rgb[1]).max(rgb[2]);
+    let scale = if low < 0.0 {
+        light / (light - low)
+    } else if high > 1.0 {
+        (1.0 - light) / (high - light)
+    } else {
+        1.0
+    };
+    rgb.map(|c| (light + (c - light) * scale).clamp(0.0, 1.0))
+}
+
 /// Blends two RGBA non gamma-encoded values, with straight alpha,
 /// using a blend mode.
 fn blend_straight(
@@ -351,6 +371,14 @@ fn blend_straight(
     if blend_mode == kCGBlendModeClear {
         let remaining = 1.0 - fg.3;
         return (bg.0, bg.1, bg.2, bg.3 * remaining);
+    }
+    if blend_mode == kCGBlendModeColor {
+        if fg.3 == 0.0 { return bg; }
+        if bg.3 == 0.0 { return fg; }
+        let rgb = color_blend_rgb([bg.0, bg.1, bg.2], [fg.0, fg.1, fg.2]);
+        let mix = |c, b| c * (1.0 - bg.3) + b * bg.3;
+        let src = (mix(fg.0, rgb[0]), mix(fg.1, rgb[1]), mix(fg.2, rgb[2]), fg.3);
+        return blend_straight(bg, src, kCGBlendModeNormal);
     }
     assert_eq!(blend_mode, kCGBlendModeNormal); // TODO
     if fg.3 == 0.0 {
@@ -401,6 +429,16 @@ fn blend_premultiplied(
             true,
             standard_alpha,
         ),
+        kCGBlendModeColor => {
+            if fg.3 == 0.0 { return bg; }
+            if bg.3 == 0.0 { return fg; }
+            let [r, g, b] = color_blend_rgb(
+                [bg.0 / bg.3, bg.1 / bg.3, bg.2 / bg.3],
+                [fg.0 / fg.3, fg.1 / fg.3, fg.2 / fg.3],
+            );
+            let overlap = bg.3 * fg.3;
+            ((r * overlap, g * overlap, b * overlap), true, true, standard_alpha)
+        }
         kCGBlendModeMultiply => (
             (bg.0 * fg.0, bg.1 * fg.1, bg.2 * fg.2),
             true,
@@ -571,6 +609,10 @@ fn put_pixel(
                     + (pixels[first_component_idx] as f32 / 255.0) * (1.0 - alpha);
                 pixels[first_component_idx] = (gray.clamp(0.0, 1.0) * 255.0).round() as u8;
                 return;
+            }
+            kCGImageAlphaNone | kCGImageAlphaNoneSkipFirst | kCGImageAlphaNoneSkipLast
+                if blend_mode == kCGBlendModeColor && data.color_space == kCGColorSpaceGenericRGB => {
+                blend_straight(bg_pixel, pixel, blend_mode)
             }
             kCGImageAlphaLast | kCGImageAlphaFirst => blend_straight(bg_pixel, pixel, blend_mode),
             kCGImageAlphaPremultipliedLast | kCGImageAlphaPremultipliedFirst => {
@@ -1081,6 +1123,52 @@ mod blend_mode_tests {
         {
             assert!((actual - expected).abs() < 0.000_001);
         }
+    }
+
+    #[test]
+    fn phase28_color_bitmap_keeps_row_padding_and_opaque_luminance() {
+        for info in [kCGImageAlphaLast, kCGImageAlphaPremultipliedLast, kCGImageAlphaNoneSkipLast] {
+            let mut env = Environment::new_fake_for_test_with_thread();
+            let data = env.mem.alloc(8);
+            env.mem.bytes_at_mut(data.cast(), 8).copy_from_slice(&[0,255,0,255,11,22,33,44]);
+            let rgb = get_static_color_space(&mut env, kCGColorSpaceGenericRGB);
+            let context = CGBitmapContextCreate(&mut env, data, 1, 1, 8, 8, rgb,
+                info | kCGImageByteOrder32Big);
+            let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
+            drawer.blend_mode = kCGBlendModeColor;
+            drawer.put_pixel((0, 0), (0.0, 0.0, 0.0, 1.0), true);
+            drop(drawer);
+            let samples = env.mem.bytes_at(data.cast(), 8);
+            let y = (gamma_encode(0.59)*255.0) as u8;
+            assert_eq!(samples, &[y,y,y,255,11,22,33,44]);
+            crate::frameworks::core_foundation::CFRelease(&mut env, context);
+            env.mem.free(data);
+        }
+    }
+
+    #[test]
+    fn phase28_color_mode_preserves_luminosity_and_coverage() {
+        let red = (1.0, 0.0, 0.0, 1.0);
+        let none = (0.0, 0.0, 0.0, 0.0);
+        for l in [0.0f32, 0.15, 0.3, 0.65, 1.0] {
+            let base = (l, l, l, 1.0);
+            let expected = if l <= 0.3 {
+                (l / 0.3, 0.0, 0.0, 1.0)
+            } else {
+                let c = (l - 0.3) / 0.7;
+                (1.0, c, c, 1.0)
+            };
+            assert_pixel_near(blend_premultiplied(base, red, kCGBlendModeColor), expected);
+            assert_pixel_near(blend_straight(base, red, kCGBlendModeColor), expected);
+        }
+        assert_pixel_near(blend_premultiplied(none, red, kCGBlendModeColor), red);
+        assert_pixel_near(blend_premultiplied(red, none, kCGBlendModeColor), red);
+        let bg = (0.15, 0.15, 0.15, 0.5);
+        let fg = (0.5, 0.0, 0.0, 0.5);
+        assert_pixel_near(blend_premultiplied(bg, fg, kCGBlendModeColor),
+            (0.575, 0.075, 0.075, 0.75));
+        assert_pixel_near(blend_straight((0.3,0.3,0.3,0.5), (1.0,0.0,0.0,0.5), kCGBlendModeColor),
+            (0.575 / 0.75, 0.1, 0.1, 0.75));
     }
 
     #[test]
