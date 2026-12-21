@@ -655,6 +655,25 @@ pub const CLASSES: ClassExports = objc_classes! {
     res
 }
 
+- (())setArray:(id)other {
+    if other == this {
+        return;
+    }
+    // Snapshot the source before removing anything. The receiver may own
+    // the source, and either side may be a guest subclass.
+    let count: NSUInteger = msg![env; other count];
+    let mut objects = Vec::new();
+    for index in 0..count {
+        let item: id = msg![env; other objectAtIndex:index];
+        objects.push(retain(env, item));
+    }
+    () = msg![env; this removeAllObjects];
+    for item in objects {
+        () = msg![env; this addObject:item];
+        release(env, item);
+    }
+}
+
 - (())addObjectsFromArray:(id)other { // NSArray*
     let enumerator: id = msg![env; other objectEnumerator];
     loop {
@@ -1435,6 +1454,37 @@ fn collect_nil_terminated_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_set_array_snapshots_owned_source_and_preserves_order() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let a: id = msg_class![env; NSObject new];
+        let b: id = msg_class![env; NSObject new];
+        let items = vec![retain(env, b), retain(env, a), retain(env, b)];
+        let source = from_vec(env, items);
+        let items = vec![source, retain(env, a)];
+        let dest = mutable_from_vec(env, items);
+        () = msg![env; dest setArray:source];
+        () = msg![env; dest setArray:dest];
+        let count: NSUInteger = msg![env; dest count];
+        assert_eq!(count, 3);
+        for (index, expected) in [b, a, b].into_iter().enumerate() {
+            let index = index as u32;
+            let item: id = msg![env; dest objectAtIndex:index];
+            assert_eq!(item, expected);
+        }
+        assert_eq!(env.objc.get_refcount(b).get(), 3);
+        assert_eq!(env.objc.get_refcount(a).get(), 2);
+        let empty = from_vec(env, vec![]);
+        () = msg![env; dest setArray:empty];
+        let count: NSUInteger = msg![env; dest count];
+        assert_eq!(count, 0);
+        assert_eq!(env.objc.get_refcount(b).get(), 1);
+        assert_eq!(env.objc.get_refcount(a).get(), 1);
+        for item in [dest, empty, a, b] {
+            release(env, item);
+        }
+    }
 
     #[test]
     fn phase28_paths_matching_extensions_preserves_input_order_and_ownership() {
