@@ -779,6 +779,19 @@ impl GLES1OnGL2<'_> {
     }
 }
 
+// Shade models and pixel formats are not switchable capabilities.
+fn invalid_enable_token(cap: GLenum) -> bool {
+    matches!(cap, gl21::FLAT | gl21::ALPHA)
+}
+
+#[test]
+fn phase28_pixel_format_is_not_an_alpha_test() {
+    assert!(invalid_enable_token(gl21::ALPHA));
+    assert!(invalid_enable_token(gl21::FLAT));
+    assert!(!invalid_enable_token(gl21::ALPHA_TEST));
+    assert!(!invalid_enable_token(gl21::BLEND));
+}
+
 impl GLES for GLES1OnGL2<'_> {
     #[cfg(windows)]
     fn palette_entry_points_available(&self) -> bool {
@@ -807,9 +820,7 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::GetError()
     }
     unsafe fn Enable(&mut self, cap: GLenum) {
-        // GL_FLAT is a valid ShadeModel argument, never an enable bit.
-        // Preserve the guest-visible error without changing host shading state.
-        if cap == gl21::FLAT {
+        if invalid_enable_token(cap) {
             self.state.pending_error.get_or_insert(gl21::INVALID_ENUM);
             return;
         }
@@ -840,9 +851,7 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::IsEnabled(cap)
     }
     unsafe fn Disable(&mut self, cap: GLenum) {
-        // GL_FLAT is a valid ShadeModel argument, never an enable bit.
-        // Preserve the guest-visible error without changing host shading state.
-        if cap == gl21::FLAT {
+        if invalid_enable_token(cap) {
             self.state.pending_error.get_or_insert(gl21::INVALID_ENUM);
             return;
         }
