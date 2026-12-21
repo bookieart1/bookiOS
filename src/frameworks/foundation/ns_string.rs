@@ -3053,6 +3053,36 @@ mod ns_string_tests {
     use super::*;
 
     #[test]
+    fn phase28_replace_anchored_paths_respects_range_direction_and_overlaps() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        for (source, target, replace, flags, location, length, expected) in [
+            ("a///b/c/", "/", "", NSAnchoredSearch, 1, 7, "ab/c/"),
+            ("a///b/c/", "/", "", NSAnchoredSearch, 0, 8, "a///b/c/"),
+            ("a///b/c/", "/", "", NSAnchoredSearch | NSBackwardsSearch, 0, 8, "a///b/c"),
+            ("aaa", "aa", "b", NSBackwardsSearch, 0, 3, "ab"),
+            ("aaa", "aa", "b", NSLiteralSearch, 0, 3, "ba"),
+            ("Axaxz", "ax", "Y", NSAnchoredSearch | NSCaseInsensitiveSearch, 0, 5, "YYz"),
+            ("x\u{1f680}ppx", "p", "pq", NSAnchoredSearch, 3, 2, "x\u{1f680}pqpqx"),
+            ("aa", "", "xx", NSBackwardsSearch, 0, 2, "aa"),
+        ] {
+            let a = from_rust_string(env, source.to_owned());
+            let b = from_rust_string(env, target.to_owned());
+            let c = from_rust_string(env, replace.to_owned());
+            let result: id = msg![env; a stringByReplacingOccurrencesOfString:b
+                withString:c options:flags range:(NSRange { location, length })];
+            assert_eq!(to_rust_string(env, result), expected);
+            assert_eq!(to_rust_string(env, a), source);
+            for value in [a,b,c] { release(env, value); }
+        }
+        () = msg![env; pool drain];
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
     fn phase28_split_lists_opt_in_only_preserves_empty_fields() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let input = from_rust_string(env, "a,,b,".to_owned());
@@ -3896,11 +3926,40 @@ fn string_by_replacing_occurrences_inner(
         return autorelease(env, res);
     }
 
-    let case_insensitive = match options {
-        0 => false, // No options mean literal match
-        NSCaseInsensitiveSearch => true,
-        _ => unimplemented!(),
-    };
+    let supported = NSLiteralSearch | NSCaseInsensitiveSearch | NSBackwardsSearch | NSAnchoredSearch;
+    assert_eq!(options & !supported, 0, "unsupported replacement options {options:#x}");
+    let case_insensitive = options & NSCaseInsensitiveSearch != 0;
+    let anchored = options & NSAnchoredSearch != 0;
+    if options & NSBackwardsSearch != 0 {
+        // Gather suffix-first matches before editing. Overlapping matches must
+        // be selected from the right, even when the replacement is longer.
+        let replacement_units: Utf16String = replacement_iter.collect();
+        let mut result: Utf16String = main_iter.collect();
+        let mut end: NSUInteger = result.len().try_into().unwrap();
+        let mut matches = Vec::new();
+        while end != 0 {
+            let found = range_of_string(env, source, target, options,
+                NSRange { location: 0, length: end });
+            if found.length == 0 { break; }
+            end = found.location;
+            matches.push(found);
+        }
+        if !matches.is_empty() {
+            let mut output = Vec::with_capacity(result.len());
+            let mut cursor = 0;
+            for found in matches.into_iter().rev() {
+                let pos = found.location as usize;
+                output.extend_from_slice(&result[cursor..pos]);
+                output.extend_from_slice(&replacement_units);
+                cursor = pos + found.length as usize;
+            }
+            output.extend_from_slice(&result[cursor..]);
+            result = output;
+        }
+        let string: id = msg_class![env; _touchHLE_NSString alloc];
+        *env.objc.borrow_mut(string) = StringHostObject::Utf16(result);
+        return autorelease(env, string);
+    }
 
     let mut result: Utf16String = Vec::new();
     loop {
@@ -3909,6 +3968,12 @@ fn string_by_replacing_occurrences_inner(
             result.extend(replacement_iter.clone());
             main_iter = new_main_iter;
         } else {
+            // Anchored searches continue only over adjacent matches at
+            // the edge of the requested range. An interior token is literal.
+            if anchored {
+                result.extend(main_iter);
+                break;
+            }
             // no match, copy as normal
             match main_iter.next() {
                 Some(cur) => result.push(cur),

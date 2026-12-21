@@ -329,6 +329,47 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 }
 
+- (id)standardizedURL {
+    let (value, file_info) = match *env.objc.borrow(this) {
+        NSURLHostObject::OtherURL { ns_string, .. } => (ns_string, None),
+        NSURLHostObject::FileURL { ns_string, directory, ref working_directory, .. } => {
+            (ns_string, Some((working_directory.clone(), directory)))
+        }
+    };
+    let file_info = file_info.map(|(base, directory)| {
+        (base, directory, to_rust_string(env, value).starts_with('/'))
+    });
+    let value = if file_info.is_some() { url_string(env, this) } else { value };
+    let Some(text) = standardized_url(&to_rust_string(env, value)) else {
+        return nil;
+    };
+    if let Some((base, directory, absolute)) = file_info {
+        let path = if absolute {
+            file_url_to_path(&text)
+        } else {
+            percent_decode_utf8(&text)
+        };
+        let Some(path) = path else { return nil; };
+        if absolute != path.starts_with('/') || path.as_bytes().contains(&0) {
+            return nil;
+        }
+        let value = from_rust_string(env, path);
+        let file: id = msg_class![env; NSURL fileURLWithPath:value isDirectory:directory];
+        release(env, value);
+        let original = from_rust_string(env, text);
+        let NSURLHostObject::FileURL { working_directory, spelling, .. } =
+            env.objc.borrow_mut(file) else { unreachable!() };
+        *working_directory = base;
+        *spelling = original;
+        file
+    } else {
+        let string = from_rust_string(env, text);
+        let url: id = msg_class![env; NSURL URLWithString:string];
+        release(env, string);
+        url
+    }
+}
+
 - (id)absoluteURL {
     // FIXME: don't assume URL is already absolute
     let &NSURLHostObject::OtherURL { .. } = env.objc.borrow(this) else {
@@ -560,6 +601,56 @@ fn is_valid_url_scheme(scheme: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
 }
 
+// NSURL.standardizedURL works on the escaped path only. Never interpret a
+// percent-escaped dot, a query value or a fragment as a parent component.
+fn standardized_url(input: &str) -> Option<String> {
+    if input.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return None;
+    }
+    for (i, b) in input.bytes().enumerate() {
+        if b == b'%' && !input.as_bytes().get(i+1..i+3)
+            .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)) {
+            return None;
+        }
+    }
+    let (scheme, authority, path, _, _) = split_url(input);
+    if scheme.is_some() && authority.is_none() && !path.starts_with('/') {
+        return None;
+    }
+    if scheme.is_none() && authority.is_none()
+        && path.split('/').next().is_some_and(|part| part.contains(':')) {
+        return None;
+    }
+    let end = input.find(['?', '#']).unwrap_or(input.len());
+    let start = end - path.len();
+    let clean = if path.starts_with('/') {
+        remove_dot_segments(path)
+    } else {
+        // A relative URL has no root at which to discard leading parents.
+        let mut parts = Vec::new();
+        for part in path.split('/') {
+            match part {
+                "." => (),
+                ".." if parts.last().is_some_and(|p| *p != "..") => { parts.pop(); }
+                _ => parts.push(part),
+            }
+        }
+        if path.ends_with("/.") || (path.ends_with("/..") && parts.last() != Some(&"..")) {
+            parts.push("");
+        }
+        parts.join("/")
+    };
+    // Removing dot segments must never turn a relative path into a
+    // scheme, an absolute path, or a new authority on reparse.
+    let guard = if authority.is_none() && clean.starts_with("//") && path.starts_with('/') {
+        "/."
+    } else if !path.starts_with('/') && (clean.starts_with('/')
+        || clean.split('/').next().is_some_and(|part| part.contains(':'))) {
+        "./"
+    } else { "" };
+    Some(format!("{}{}{}{}", &input[..start], guard, clean, &input[end..]))
+}
+
 /// Removes `.` and `..` segments from a path (RFC 3986 section 5.2.4).
 fn remove_dot_segments(path: &str) -> String {
     let segments: Vec<&str> = path.split('/').collect();
@@ -663,6 +754,66 @@ mod tests {
     use crate::frameworks::foundation::ns_string::{from_rust_string, to_rust_string};
     use crate::objc::{id, msg, msg_class};
     use crate::Environment;
+
+    #[test]
+    fn phase28_standardize_only_literal_url_path_segments() {
+        for (input, output) in [
+            ("https://h/a/../b/./c?src=../../#./", "https://h/b/c?src=../../#./"),
+            ("http://h", "http://h"),
+            ("file:///../a/./x/..", "file:///a/"),
+            ("https://h/a//b/%2E%2E/", "https://h/a//b/%2E%2E/"),
+            ("../dir/../x", "../x"),
+            ("a/../new:part", "./new:part"),
+            ("a/..//file", ".//file"),
+            ("/.//other/path", "/.//other/path"),
+            ("//host/./a#f", "//host/a#f"),
+        ] {
+            assert_eq!(super::standardized_url(input).as_deref(), Some(output));
+        }
+        for invalid in ["1bad:path", "mailto:test@example.org", "https://h/space here", "http://h/%3x"] {
+            assert!(super::standardized_url(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn phase28_standardized_url_copies_and_preserves_file_identity() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        for (input, output, file) in [
+            ("https://h/dir/../a?q=../", "https://h/a?q=../", false),
+            ("file:///tmp/./some%20file", "file:///tmp/some%20file", true),
+        ] {
+            let source = from_rust_string(env, input.to_owned());
+            let url: id = msg_class![env; NSURL URLWithString:source];
+            super::release(env, source);
+            let result: id = msg![env; url standardizedURL];
+            assert_ne!(result, url);
+            let is_file: bool = msg![env; result isFileURL];
+            assert_eq!(is_file, file);
+            let result_text = super::url_string(env, result);
+            assert_eq!(to_rust_string(env, result_text), output);
+            let original = super::url_string(env, url);
+            assert_eq!(to_rust_string(env, original), input);
+        }
+        let relative = from_rust_string(env, "a/../x y".to_owned());
+        let directory: id = msg_class![env; NSURL fileURLWithPath:relative isDirectory:true];
+        super::release(env, relative);
+        let super::NSURLHostObject::FileURL { working_directory, .. } =
+            env.objc.borrow_mut(directory) else { panic!() };
+        *working_directory = crate::fs::GuestPathBuf::from("/saved".to_string());
+        let normalized: id = msg![env; directory standardizedURL];
+        let spelling = super::url_string(env, normalized);
+        assert_eq!(to_rust_string(env, spelling), "x%20y/");
+        let super::NSURLHostObject::FileURL { working_directory, directory, .. } =
+            env.objc.borrow(normalized) else { panic!() };
+        assert!(*directory);
+        assert_eq!(working_directory.as_str(), "/saved");
+        () = msg![env; pool drain];
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 
     #[test]
     fn development_255_scheme_host_path_initializer_constructs_absolute_url() {
