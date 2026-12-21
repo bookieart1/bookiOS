@@ -142,6 +142,7 @@ pub struct Options {
     /// Diagnostic only. Treat a missing argument to plain compare: as unequal.
     pub compare_missing_string: bool,
     pub test_mutable_split: bool,
+    pub test_array_file: bool,
     #[cfg(windows)]
     pub test_nil_scanner: bool,
     #[cfg(windows)]
@@ -207,6 +208,7 @@ impl Default for Options {
             navigation_back_control: false,
             compare_missing_string: false,
             test_mutable_split: false,
+            test_array_file: false,
             #[cfg(windows)]
             test_nil_scanner: false,
             #[cfg(windows)]
@@ -333,6 +335,10 @@ impl Options {
         #[cfg(windows)]
         if arg == "--test-nil-scanner" {
             self.test_nil_scanner = true;
+            return Ok(true);
+        }
+        if arg == "--test-array-file" {
+            self.test_array_file = true;
             return Ok(true);
         }
         if arg == "--test-mutable-split" {

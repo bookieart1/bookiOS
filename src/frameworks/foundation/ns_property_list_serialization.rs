@@ -568,6 +568,49 @@ mod tests {
     }
 
     #[test]
+    fn phase28_saved_array_nested_mutation_is_opt_in_and_local_to_load() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let host_root = std::env::temp_dir().join(format!(
+            "phase28-array-{}-{:?}-{}", std::process::id(), std::thread::current().id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&host_root).unwrap();
+        *env.fs = crate::fs::Fs::new_fake_fs_with_writable_host_root(&host_root);
+        let env = &mut env;
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let name = "/fixture.plist";
+        let path = ns_string::get_static_str(env, name);
+        let key = ns_string::get_static_str(env, "value");
+        let marked = ns_string::get_static_str(env, "changed");
+        let bytes = b"<plist version=\"1.0\"><array><dict><key>value</key><string>old</string></dict></array></plist>";
+        env.fs.write(GuestPath::new(name), bytes).unwrap();
+        let dictionary: id = msg_class![env; NSMutableDictionary class];
+        for enabled in [false, true, false] {
+            env.options.test_array_file = enabled;
+            let list: id = msg_class![env; NSMutableArray arrayWithContentsOfFile:path];
+            let child: id = msg![env; list objectAtIndex:0u32];
+            let mutable: bool = msg![env; child isKindOfClass:dictionary];
+            assert_eq!(mutable, enabled);
+            let value: id = msg![env; child objectForKey:key];
+            assert_eq!(ns_string::to_rust_string(env, value), "old");
+            if enabled {
+                () = msg![env; child setObject:marked forKey:key];
+                let read: id = msg![env; child objectForKey:key];
+                assert_eq!(read, marked);
+            }
+            let frozen: id = msg_class![env; NSArray arrayWithContentsOfFile:path];
+            let child: id = msg![env; frozen objectAtIndex:0u32];
+            let mutable: bool = msg![env; child isKindOfClass:dictionary];
+            assert!(!mutable);
+        }
+        release(env, pool);
+        env.mem.free(stack);
+        std::fs::remove_dir_all(&host_root).unwrap();
+    }
+
+    #[test]
     fn rfq_file_route_reconstructs_mutable_containers_without_leaking_to_generic_route() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let host_root = std::env::temp_dir().join(format!(

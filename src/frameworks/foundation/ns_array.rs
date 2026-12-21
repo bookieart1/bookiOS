@@ -624,6 +624,14 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
     let path = ns_string::to_rust_string(env, path);
+    // Opt-in only. A game that edits a reopened graph can require
+    // mutable children. This must not affect immutable loads or copies.
+    if env.options.test_array_file {
+        use super::ns_property_list_serialization as plist;
+        return plist::deserialize_plist_from_file_with_mutability(
+            env, GuestPath::new(&path), true, plist::NSPropertyListMutableContainers,
+        );
+    }
     let tmp = deserialize_plist_from_file(
         env,
         GuestPath::new(&path),
