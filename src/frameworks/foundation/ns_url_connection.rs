@@ -145,6 +145,12 @@ expectedContentLength:(NSInteger)expected_content_length
 @end
 
 
+// Class identity for callers distinguishing HTTP from a local response.
+// The offline transport never fabricates a successful response, headers,
+// or a status code. Requests for unsupported response methods remain strict.
+@implementation NSHTTPURLResponse: NSURLResponse
+@end
+
 @implementation NSURLConnection: NSObject
 
 + (bool)canHandleRequest:(id)request { // NSURLRequest *
@@ -554,6 +560,43 @@ fn url_string_from_request(env: &mut Environment, request: id) -> Cow<'static, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_http_type_check_preserves_local_identity_and_offline_failure() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let http: id = msg_class![env; NSHTTPURLResponse class];
+        let base: id = msg_class![env; NSURLResponse class];
+        let parent: id = msg![env; http superclass];
+        assert_eq!(parent, base);
+        assert_ne!(http, base);
+        let path = ns_string::get_static_str(env, "/tmp/item.txt");
+        let file: id = msg_class![env; NSURL fileURLWithPath:path];
+        let response = make_file_response(env, file, 123);
+        let local: bool = msg![env; response isKindOfClass:base];
+        let remote: bool = msg![env; response isKindOfClass:http];
+        assert!(local && !remote);
+        let url = ns_string::get_static_str(env, "https://example.invalid/");
+        let url: id = msg_class![env; NSURL URLWithString:url];
+        let req: id = msg_class![env; NSURLRequest requestWithURL:url];
+        let out = env.mem.alloc_and_write(response);
+        let error = env.mem.alloc_and_write(nil);
+        let data: id = msg_class![env; NSURLConnection sendSynchronousRequest:req returningResponse:out error:error];
+        assert_eq!(data,nil);
+        assert_eq!(env.mem.read(out),nil);
+        let err = env.mem.read(error);
+        assert_ne!(err,nil);
+        let code: NSInteger = msg![env; err code];
+        assert_eq!(code, NSURLErrorNotConnectedToInternet);
+        env.mem.free(error.cast());
+        env.mem.free(out.cast());
+        release(env,response);
+        release(env,pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 
     #[test]
     fn capability_query_matches_available_local_file_transport() {
