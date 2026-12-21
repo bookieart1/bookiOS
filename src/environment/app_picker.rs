@@ -2951,6 +2951,7 @@ fn comparison_games(option: &QuickOption) -> &'static [(&'static str, &'static s
     let QuickOptionKind::Switch { on: Some(arg), .. } = option.kind else { return &[] };
     match arg {
         "--fit-legacy-gl-root" => &[
+            ("Eden", "Eden", "With the title upright, check the right edge for a white strip. Compare both arrows and tap the center of the gear button."),
             ("com.natenai.glowhockey", "Glow Hockey", "Read the copyright line below Continue. Start One Player on Easy. Check both lower rails and drag the red paddle."),
             ("com.sega.chuchu", "ChuChu Rocket!", "Check that the SEGA and Sonic Team logos still fit after rotation."),
             ("com.raptisoft.solomonsboneyard", "Solomon’s Boneyard", "The menu should be unchanged. Check the Play button and both corners."),
@@ -3104,6 +3105,7 @@ fn phase27_all_experiments_remain_scoped_to_each_game() {
         ("com.robtop.magegame", &["--limited-npot"][..]),
         ("com.andyqua.CubeRunner", &["--test-mutable-split"][..]),
         ("com.andyqua.CubeRunner2", &["--test-mutable-split"][..]),
+        ("Eden", &["--fit-legacy-gl-root", "--keep-launch-landscape"][..]),
         ("com.t04.app", &["--layout-swapped-drawable"][..]),
         ("com.foursakenmedia.bugheroes", &["--keep-launch-landscape"][..]),
         ("com.mumbojumbo.gf", &[][..]),
