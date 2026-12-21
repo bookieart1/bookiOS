@@ -204,10 +204,15 @@ pub(crate) struct DiagnosticState {
 }
 
 pub(crate) fn diagnostic_state(objc: &ObjC, view: id) -> Option<DiagnosticState> {
-    let host = objc
-        .get_host_object(view)?
-        .as_any()
-        .downcast_ref::<UIViewHostObject>()?;
+    // UIKit controls store the view data in a superclass, often several
+    // levels down. Never dispatch messages or assume the object is live.
+    let mut object = objc.get_host_object(view)?;
+    let host = loop {
+        if let Some(view) = object.as_any().downcast_ref::<UIViewHostObject>() {
+            break view;
+        }
+        object = object.as_superclass()?;
+    };
     Some(DiagnosticState {
         superview: host.superview,
         layer: host.layer,
@@ -2037,6 +2042,31 @@ mod tests {
             assert!(retained.is_empty(), "retained view trees: {retained:?}");
             assert_eq!(env.framework_state.uikit.ui_view.views.len(),before);
         }
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
+    fn phase28_recorder_sees_inherited_button_state_without_retaining_it() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let root: id = msg_class![env; UIView new];
+        let button: id = msg_class![env; UIButton new];
+        () = msg![env; root addSubview:button];
+        let layer: id = msg![env; button layer];
+        let rc = env.objc.refcount_for_diagnostics(button);
+        let state = diagnostic_state(&env.objc,button).unwrap();
+        assert_eq!(state.layer,layer);
+        assert_eq!(state.superview,root);
+        assert!(state.interactive);
+        assert_eq!(env.objc.refcount_for_diagnostics(button),rc);
+        assert!(diagnostic_state(&env.objc,layer).is_none());
+        release(env,button);
+        release(env,root);
+        release(env,pool);
+        assert!(diagnostic_state(&env.objc,button).is_none());
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);
     }
