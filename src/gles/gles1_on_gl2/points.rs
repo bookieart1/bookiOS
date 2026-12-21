@@ -39,7 +39,7 @@ impl Sizes {
 
 // Reading only the bounded span also avoids keeping the GL buffer mapped
 // while the driver consumes the guest's other vertex attributes.
-unsafe fn bytes(
+pub(super) unsafe fn bytes(
     mem: Option<&crate::mem::Mem>,
     target: GLenum,
     buffer: GLuint,
@@ -206,6 +206,12 @@ impl GLES1OnGL2<'_> {
     pub(super) unsafe fn switch_point_array(&mut self, old: GLuint) {
         let next = active_array();
         if next != old {
+            if self.state.byte_vertex {
+                self.state.inactive_byte.insert(old);
+            } else {
+                self.state.inactive_byte.remove(&old);
+            }
+            self.state.byte_vertex = self.state.inactive_byte.remove(&next);
             self.state
                 .inactive_sizes
                 .insert(old, self.state.point_sizes);

@@ -233,6 +233,10 @@ pub trait GLES {
         pointer: *const GLvoid,
     );
 
+    // GLES1 signed bytes need conversion before desktop GL consumes them.
+    unsafe fn byte_vertex_draw(&mut self, _mem: &crate::mem::Mem, _mode: GLenum,
+        _first: GLint, _count: GLsizei, _indices: Option<(GLenum, usize)>) -> bool { false }
+
     // Desktop point arrays need checked guest-memory access at draw time.
     unsafe fn point_array_draw(&mut self, _mem:&crate::mem::Mem, _first:GLint,
         _count:GLsizei, _indices:Option<(GLenum,usize)>) -> bool { false }

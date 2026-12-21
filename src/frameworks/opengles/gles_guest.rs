@@ -1025,7 +1025,8 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
             log_input_draw_state(gles, sample, "glDrawArrays", mode, count, first as u32);
         }
         let fog_state_backup = clamp_fog_state_values(gles);
-        if mode != gles11::POINTS || !gles.point_array_draw(mem, first, count, None) {
+        if !gles.byte_vertex_draw(mem, mode, first, count, None)
+            && (mode != gles11::POINTS || !gles.point_array_draw(mem, first, count, None)) {
             gles.DrawArrays(mode, first, count);
         }
         restore_fog_state_values(gles, fog_state_backup);
@@ -1070,7 +1071,8 @@ fn glDrawElements(
             indices,
             gles11::ELEMENT_ARRAY_BUFFER_BINDING,
         );
-        if mode != gles11::POINTS || !gles.point_array_draw(mem, 0, count, Some((type_, indices as usize))) {
+        if !gles.byte_vertex_draw(mem, mode, 0, count, Some((type_, indices as usize)))
+            && (mode != gles11::POINTS || !gles.point_array_draw(mem, 0, count, Some((type_, indices as usize)))) {
             gles.DrawElements(mode, count, type_, indices);
         }
         restore_fog_state_values(gles, fog_state_backup);

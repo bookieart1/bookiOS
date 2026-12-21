@@ -447,7 +447,10 @@ const UNSUPPORTED_TEX_PARAMS: ParamTable =
     ParamTable(&[(gl21::TEXTURE_MAX_LEVEL, ParamType::Float, 1)]);
 
 mod points;
+mod byte_vertices;
 pub struct GLES1OnGL2State {
+    byte_vertex: bool,
+    inactive_byte: HashSet<GLuint>,
     point_sizes: points::Sizes,
     inactive_sizes: std::collections::HashMap<GLuint, points::Sizes>,
     /// An error this layer raised itself, which glGetError() returns before
@@ -502,6 +505,8 @@ impl GLESContext for GLES1OnGL2Context {
         Ok(Self {
             gl_ctx: window.create_gl_context(GLVersion::GL21Compat)?,
             state: GLES1OnGL2State {
+                byte_vertex: false,
+                inactive_byte: Default::default(),
                 point_sizes: Default::default(),
                 inactive_sizes: Default::default(),
                 pending_error: None,
@@ -950,6 +955,10 @@ impl GLES for GLES1OnGL2<'_> {
         }
     }
     unsafe fn GetIntegerv(&mut self, pname: GLenum, params: *mut GLint) {
+        if pname == gl21::VERTEX_ARRAY_TYPE && self.state.byte_vertex {
+            *params = gl21::BYTE as _;
+            return;
+        }
         if let Some(v) = self.state.point_sizes.param(pname) { *params=v; return; }
         if self.reject_es2_only_get_param("glGetIntegerv", pname) {
             return;
@@ -1527,12 +1536,21 @@ impl GLES for GLES1OnGL2<'_> {
         pointer: *const GLvoid,
     ) {
         assert!(size == 2 || size == 3 || size == 4);
-        if type_ == gles11::FIXED {
+        if stride < 0 {
+            self.state.pending_error.get_or_insert(gl21::INVALID_VALUE);
+            return;
+        }
+        self.state.byte_vertex = type_ == gl21::BYTE;
+        if self.state.byte_vertex {
+            // Desktop GL lacks GL_BYTE for glVertexPointer. Keep only a
+            // placeholder here. The guest draw prepares the real data.
+            self.state.pointer_is_fixed_point[3] = false;
+            gl21::VertexPointer(size, gl21::FLOAT, stride, pointer);
+        } else if type_ == gles11::FIXED {
             // Translation deferred until draw call
             self.state.pointer_is_fixed_point[3] = true;
             gl21::VertexPointer(size, gl21::FLOAT, stride, pointer)
         } else {
-            // TODO: byte
             assert!(type_ == gl21::SHORT || type_ == gl21::FLOAT);
             self.state.pointer_is_fixed_point[3] = false;
             gl21::VertexPointer(size, type_, stride, pointer)
@@ -1579,6 +1597,17 @@ impl GLES for GLES1OnGL2<'_> {
         #[cfg(windows)]
         assert!(gl21::WeightPointerARB::is_loaded(), "Windows GL entry unavailable: glWeightPointerARB");
         gl21::WeightPointerARB(size, type_, stride, pointer)
+    }
+
+    unsafe fn byte_vertex_draw(&mut self, mem: &crate::mem::Mem, mode: GLenum,
+        first: GLint, count: GLsizei, indices: Option<(GLenum, usize)>) -> bool {
+        if !self.state.byte_vertex || gl21::IsEnabled(gl21::VERTEX_ARRAY) == gl21::FALSE {
+            return false;
+        }
+        if self.draw_byte_vertices(mem, mode, first, count, indices).is_none() {
+            self.state.pending_error.get_or_insert(gl21::INVALID_OPERATION);
+        }
+        true
     }
 
     unsafe fn point_array_draw(&mut self, mem:&crate::mem::Mem, first:GLint, count:GLsizei,
@@ -2360,6 +2389,7 @@ impl GLES for GLES1OnGL2<'_> {
         for i in 0..n {
             let name = *arrays.add(i as usize);
             if name != 0 {
+                self.state.inactive_byte.remove(&name);
                 self.state.inactive_sizes.remove(&name);
             }
         }

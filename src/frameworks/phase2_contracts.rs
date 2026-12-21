@@ -791,3 +791,48 @@ fn phase8_coders_report_keyed_support_and_round_trip_a_named_value() {
     }
     release(env, pool);
 }
+
+#[test]
+fn phase28_signed_byte_vertex_triangle() {
+    use crate::gles::gles11_raw::*;
+    let mut env = guest();
+    env.window = Some(Box::new(crate::window::Window::new(
+        "Signed byte vertices",
+        None,
+        None,
+        &env.options,
+    )));
+    let mut g = env.window.as_mut().unwrap().make_internal_gl_ctx_current();
+    unsafe {
+        let mut vbo = 0;
+        let data: [i8; 9] = [-1, -1, 127, 1, -1, 127, 0, 1, 127];
+        g.Viewport(0, 0, 32, 32);
+        g.ClearColor(0., 0., 0., 1.);
+        g.Color4f(1., 1., 1., 1.);
+        g.GenBuffers(1, &mut vbo);
+        g.BindBuffer(ARRAY_BUFFER, vbo);
+        g.BufferData(ARRAY_BUFFER, 9, data.as_ptr().cast(), STATIC_DRAW);
+        g.EnableClientState(VERTEX_ARRAY);
+        g.VertexPointer(2, BYTE, 3, std::ptr::null());
+        g.BindBuffer(ARRAY_BUFFER, 0);
+        let ids = env.mem.alloc(3);
+        env.mem.bytes_at_mut(ids.cast(), 3).copy_from_slice(&[2,0,1]);
+        for indices in [None, Some((UNSIGNED_BYTE, env.mem.ptr_at(ids, 3) as usize))] {
+            g.Clear(COLOR_BUFFER_BIT);
+            assert!(g.byte_vertex_draw(&env.mem, TRIANGLES, 0, 3, indices));
+            let mut pixels = vec![0u8; 32 * 32 * 4];
+            g.ReadPixels(0, 0, 32, 32, RGBA, UNSIGNED_BYTE, pixels.as_mut_ptr().cast());
+            assert!(pixels[4 * (32 * 13 + 11)] > 240);
+            assert!(pixels[4 * (32 * 28 + 3)] < 10);
+            let mut val = 0;
+            for (key, expected) in [(VERTEX_ARRAY_TYPE, BYTE), (VERTEX_ARRAY_STRIDE, 3),
+                (VERTEX_ARRAY_BUFFER_BINDING, vbo), (ARRAY_BUFFER_BINDING, 0)] {
+                g.GetIntegerv(key, &mut val);
+                assert_eq!(val as u32, expected);
+            }
+            assert_eq!(g.GetError(), NO_ERROR);
+        }
+        env.mem.free(ids);
+        g.DeleteBuffers(1, &vbo);
+    }
+}
