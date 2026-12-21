@@ -835,33 +835,49 @@ fn inspect_app_package(
 }
 
 /// Diagnostic ordering only. Keep alternate copies in the normal group.
-const DEVELOPMENT_259_VALIDATION_BUNDLE_IDENTIFIERS: &[(&str, u64)] = &[
+const DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS: &[(&str, u64)] = &[
+    ("DECODINSOFTOHCHAMBERS", 85_616_726),
+    ("COMDOGBYTE8BITNINJA", 9_860_873),
     ("COMGETSETGAMESADDICUS", 6_436_914),
+    ("COMSYNOPTICALAEROX", 25_854_352),
     ("COMTURNERSURGEON2", 113_298_942),
     ("COMBABYNINJABABYNINJA", 14_054_326),
     ("COMMAJESTICSOFTWAREBLOT", 18_874_484),
     ("COMMAXNICKBOXBATTLEFULL", 23_815_530),
+    ("COMFOURSAKENMEDIABUGHEROES", 56_673_301),
+    ("COMDIGITALPRUNESBUNGEEBALL2PRO", 17_417_984),
     ("COMSEMISECRETSOFTWARECANABALT", 14_144_945),
     ("COMXMGSTUDIOCANNONCADETS", 118_444_938),
+    ("COM2KPLAYCARNIVAL", 92_510_224),
     ("COMTAYASUICATAGUGL", 9_254_685),
     ("COMSEGACHUCHU", 24_394_582),
     ("COMCHILLINGOVISHINDO", 16_181_870),
     ("COMCHILLINGOCONTREJOURHD", 28_519_231),
+    ("COMANDYQUACUBERUNNER", 3_773_568),
+    ("COMANDYQUACUBERUNNER2", 5_479_016),
     ("EUUKANDODECOLOROIPHONE", 6_319_960),
+    ("COMT04APP", 7_561_700),
     ("COMCHADTOWNSSTICKARMY", 15_611_471),
     ("COMCHILLINGODREAMTRACKNATION", 17_491_079),
     ("COMBOOYAHBIRDSWITHFRIENDS", 19_051_120),
+    ("COMBOOYAHBIRDSWITHFRIENDSHD", 15_748_932),
     ("EDEN", 30_384_508),
+    ("COMSAVYSODAEENIES", 19_714_928),
+    ("ENVIROBEAR", 2_482_169),
     ("KLIKGAMESFASTBALLV2", 19_235_679),
     ("COMARMORGAMESFLIGHT", 54_620_798),
     ("COMROBTOPMAGEGAME", 56_979_731),
     ("COMIUGOPINBALL", 31_143_913),
+    ("COMCRESCENTMOONGAMESGEARS", 112_255_699),
     ("COMKONAMIGESUND", 167_977_466),
+    ("COMIDEVUAGLASSTOWER3", 24_515_881),
     ("COMNATENAIGLOWHOCKEY", 29_897_739),
     ("COMMUMBOJUMBOGF", 66_827_476),
     ("COMTEAMPHOBICGRAVBOT", 18_215_627),
     ("COMHANDYGAMESGUNSNGLORYADFREE", 22_929_495),
+    ("COMTECHNICATHYPERBOWL", 24_077_687),
     ("COMYOYOGAMESKAROSHI", 39_224_031),
+    ("COMLIVGAMESLEGENDARYWARS", 154_653_767),
     ("COMHYPERDEVBOXLOVECATCH", 9_500_938),
     ("COMFOUNDTHEFUTURELUMI", 167_882_459),
     ("COMLAUNCHINGPADGAMESMIGHTYFIN", 94_047_664),
@@ -869,21 +885,27 @@ const DEVELOPMENT_259_VALIDATION_BUNDLE_IDENTIFIERS: &[(&str, u64)] = &[
     ("JPCOCAPCOMMONHUNIPUS", 75_692_197),
     ("COMBIGDADDYSCREATIONSNEUROSHIMAHEX", 111_292_033),
     ("COMSULAKENIKO", 19_595_796),
+    ("COMBACKFLIPSTUDIOSNINJUMP", 11_826_173),
     ("COMGAMEVILNOM4", 18_216_544),
     ("COMCHILLINGONXYQUESTIPHONECOM", 143_648_982),
     ("COMDARKREALMSTUDIOSPANDEMIC2P5", 11_771_385),
     ("COMPOPCAPPEGGLE", 117_035_879),
     ("COMYOYOGAMESPOLLUSHOT", 26_237_897),
+    ("COMBACKFLIPSTUDIOSRAGDOLLBLASTER3", 176_742_788),
     ("COMLEMONDOORAGEWARS", 16_849_845),
     ("COMWANDAKEROBOKILLIPHONE", 41_126_742),
     ("COMRAPTISOFTRWK", 3_208_087),
     ("COMJOYSTICKGENERALSSTACTIONPIG", 5_728_523),
+    ("COMEEENMACHINESKYBURGER", 4_668_285),
     ("COMRAPTISOFTSOLOMONSBONEYARD", 14_348_840),
     ("COMEASPYMOUSEBV", 127_852_340),
     ("COMMENTALSTAPTHEFROG", 12_901_630),
+    ("COMNGMOCOTOPPLE", 19_453_695),
+    ("COMNGMOCOTOPPLE2", 18_473_479),
     ("NETMOBIGAMETRUCKERS", 12_183_821),
     ("COMUSTWOWHALETRAIL", 18_967_059),
     ("9X8UEF6RBGCOMGRUMPYFACEWISPIN", 19_509_088),
+    ("COMIUGOZOMBIES2", 19_059_264),
 ];
 
 fn sort_picker_apps(apps: &mut [AppInfo], timing: &mut LibraryTiming) {
@@ -899,7 +921,7 @@ fn sort_picker_apps(apps: &mut [AppInfo], timing: &mut LibraryTiming) {
     // Use file size only to break ties between known variants, so renaming
     // a tested IPA does not demote it. Do no extra I/O for single copies.
     let preferred = |id: &str, path: &Path| {
-        let Some(&(_, size)) = DEVELOPMENT_259_VALIDATION_BUNDLE_IDENTIFIERS
+        let Some(&(_, size)) = DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS
             .iter().find(|&&(key, _)| key == id) else { return false };
         if size == 0 { return false; }
         path.metadata().is_ok_and(|m| m.is_file() && m.len() == size)
@@ -912,7 +934,7 @@ fn sort_picker_apps(apps: &mut [AppInfo], timing: &mut LibraryTiming) {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
             .collect();
-        if !DEVELOPMENT_259_VALIDATION_BUNDLE_IDENTIFIERS.iter().any(|&(key, _)| key == id) {
+        if !DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS.iter().any(|&(key, _)| key == id) {
             continue;
         }
         if let Some(previous) = selected.get_mut(&id) {
@@ -3488,34 +3510,50 @@ mod tests {
     }
 
     #[test]
-    fn development_259_validation_manifest_is_first_in_exact_alphabetical_order() {
+    fn development_validation_manifest_is_first_in_exact_alphabetical_order() {
         let campaign = [
+            ("de.codinsoft.ohChambers", "100 Chambers"),
+            ("com.dogbyte.8bitninja", "8bit Ninja"),
             ("com.getsetgames.addicus", "Addicus"),
+            ("com.synoptical.aerox", "AEROX"),
             ("com.turner.Surgeon2", "Amateur Surgeon 2"),
             ("com.baby-ninja.baby-ninja", "Baby Ninja"),
             ("com.majesticsoftware.blot", "Blot"),
             ("com.maxnick.boxbattlefull", "Box Battle Pro"),
+            ("com.foursakenmedia.bugheroes", "Bug Heroes"),
+            ("com.digitalprunes.BungeeBall2Pro", "Bungee Ball"),
             ("com.semisecretsoftware.Canabalt", "Canabalt"),
             ("com.xmgstudio.cannoncadets", "Cannon Cadets"),
+            ("com.2kplay.carnival", "Carnival"),
             ("com.tayasui.catagugl", "CataGugl"),
             ("com.sega.chuchu", "ChuChu Rocket!"),
             ("com.chillingo.vishindo", "Collision Effect"),
             ("com.chillingo.contrejourhd", "Contre Jour"),
+            ("com.andyqua.CubeRunner", "Cube Runner"),
+            ("com.andyqua.CubeRunner2", "Cube Runner II"),
             ("eu.ukando.decoloroiphone", "Decoloro"),
+            ("com.t04.app", "Demolish"),
             ("com.chadtowns.stickarmy", "Doodle Army"),
             ("com.chillingo.dreamtracknation", "Dream Track"),
             ("com.booyah.birdswithfriends", "Early Bird"),
+            ("com.booyah.birdswithfriendsHD", "Early Bird HD"),
             ("Eden", "Eden"),
+            ("com.savysoda.eenies", "Eenies"),
+            ("EnviroBear", "Enviro-Bear"),
             ("klikgames.fastball.v2", "FastBall 2"),
             ("com.armorgames.flight", "Flight!"),
             ("com.robtop.magegame", "Forlorn"),
             ("com.iugo.Pinball", "Freeballin'"),
+            ("com.crescentmoongames.gears", "Gears"),
             ("com.konami.gesund", "Gesundheit!"),
+            ("com.idevua.glasstower3", "Glass Tower 3"),
             ("com.natenai.glowhockey", "Glow Hockey"),
             ("com.mumbojumbo.gf", "Glowfish"),
             ("com.teamphobic.gravbot", "GravBot"),
             ("com.handy-games.gunsnglory.adfree", "Guns'n'Glory"),
+            ("com.technicat.HyperBowl", "HyperBowl"),
             ("com.yoyogames.karoshi", "Karoshi"),
+            ("com.liv-games.legendarywars", "Legendary Wars"),
             ("com.hyperdevbox.LoveCatch", "LoveCatch"),
             ("com.foundthefuture.lumi", "Lumi"),
             ("com.launchingpadgames.MightyFin", "Mighty Fin"),
@@ -3523,27 +3561,39 @@ mod tests {
             ("jp.co.capcom.monhunipus", "Monster Hunter"),
             ("com.bigdaddyscreations.NeuroshimaHex", "Neuroshima Hex"),
             ("com.sulake.niko", "Niko"),
+            ("com.backflipstudios.ninjump", "NinJump"),
             ("com.gamevil.NOM4", "NOM"),
             ("com.chillingo.nxyquestiphone.com", "NyxQuest"),
             ("com.darkrealmstudios.pandemic2p5", "Pandemic 2.5"),
             ("com.popcap.Peggle", "Peggle"),
             ("com.yoyogames.pollushot", "Pollushot"),
+            ("com.backflipstudios.ragdollblaster3", "Ragdoll Blaster 3"),
             ("com.lemondoo.RageWars", "Rage Wars"),
             ("com.wandake.robokilliphone", "RoboKill"),
             ("com.raptisoft.rwk", "Robot Wants Kitty"),
             ("com.joystickgenerals.STActionPig", "S.T. Action Pig"),
+            ("com.eeenmachine.SkyBurger", "Sky Burger"),
             ("com.raptisoft.solomonsboneyard", "Solomon’s Boneyard"),
             ("com.ea.spymouse.bv", "Spy Mouse"),
             ("com.mentals.tapthefrog", "Tap the Frog"),
+            ("com.ngmoco.Topple", "Topple"),
+            ("com.ngmoco.Topple2", "Topple 2"),
             ("net.mobigame.Truckers", "Truckers Delight"),
             ("com.ustwo.whaletrail", "Whale Trail"),
             ("9X8UEF6RBG.com.GrumpyFace.Wispin", "Wispin"),
+            ("com.iugo.zombies2", "ZA! 2nd Wave"),
         ];
-        assert_eq!(campaign.len(), 48);
+        assert_eq!(campaign.len(), 70);
         assert_eq!(
-            DEVELOPMENT_259_VALIDATION_BUNDLE_IDENTIFIERS.len(),
+            DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS.len(),
             campaign.len()
         );
+        // Every comparison listed in Settings must be easy to find.
+        for option in quick_options() {
+            for &(bundle, _, _) in comparison_games(option) {
+                assert!(campaign.iter().any(|(id, _)| bundle.eq_ignore_ascii_case(id)), "{bundle}");
+            }
+        }
         let mut apps: Vec<AppInfo> = campaign
             .iter()
             .rev()
@@ -3563,7 +3613,7 @@ mod tests {
     }
 
     #[test]
-    fn development_259_sort_keeps_alternate_copies_in_the_library() {
+    fn development_sort_keeps_alternate_copies_in_the_library() {
         let directory = snapshot_test_directory();
         for (id, len) in [
             ("com.getsetgames.addicus", 6_436_914),
