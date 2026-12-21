@@ -15,6 +15,7 @@ struct UILocalNotificationHostObject {
     time_zone: id,
     alert_body: id,
     alert_action: id,
+    has_action: bool,
     alert_launch_image: id,
     sound_name: id,
     user_info: id,
@@ -41,7 +42,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 @implementation UILocalNotification: NSObject
 
 + (id)allocWithZone:(NSZonePtr)_zone {
-    env.objc.alloc_object(this, Box::<UILocalNotificationHostObject>::default(), &mut env.mem)
+    env.objc.alloc_object(this, Box::new(UILocalNotificationHostObject {
+        has_action: true,
+        ..Default::default()
+    }), &mut env.mem)
 }
 
 - (())dealloc {
@@ -66,6 +70,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     set_copied(env, this, |host| &mut host.alert_body, body);
 }
 - (id)alertBody { env.objc.borrow::<UILocalNotificationHostObject>(this).alert_body }
+- (bool)hasAction {
+    env.objc.borrow::<UILocalNotificationHostObject>(this).has_action
+}
+- (())setHasAction:(bool)value {
+    env.objc.borrow_mut::<UILocalNotificationHostObject>(this).has_action = value;
+}
 - (())setAlertAction:(id)action { // NSString *
     set_copied(env, this, |host| &mut host.alert_action, action);
 }
@@ -103,3 +113,28 @@ pub const CONSTANTS: ConstantExports = &[(
     "_UILocalNotificationDefaultSoundName",
     HostConstant::Custom(|env| get_static_str(env, "default").cast().cast_const()),
 )];
+
+#[cfg(test)]
+#[test]
+fn phase28_has_action_is_independent_of_the_action_caption() {
+    use crate::objc::msg_class;
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let a: id = msg_class![env; UILocalNotification new];
+    let b: id = msg_class![env; UILocalNotification new];
+    let caption = get_static_str(env, "Open");
+    let initial: bool = msg![env; a hasAction];
+    assert!(initial);
+    () = msg![env; a setAlertAction:caption];
+    for value in [false, true] {
+        () = msg![env; a setHasAction:value];
+        let actual: bool = msg![env; a hasAction];
+        let untouched: bool = msg![env; b hasAction];
+        let text: id = msg![env; a alertAction];
+        let equal: bool = msg![env; text isEqualToString:caption];
+        assert_eq!((actual, untouched, equal), (value, true, true));
+    }
+    release(env, b);
+    release(env, a);
+    release(env, pool);
+}
