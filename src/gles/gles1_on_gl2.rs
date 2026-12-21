@@ -230,8 +230,6 @@ const GET_PARAMS: ParamTable = ParamTable(&[
     (gl21::FOG_END, ParamType::Float, 1),
     (gl21::FRONT_FACE, ParamType::Int, 1),
     (gl21::GREEN_BITS, ParamType::Int, 1),
-    // TODO: IMPLEMENTATION_COLOR_READ_FORMAT_OES? (not shared)
-    // TODO: IMPLEMENTATION_COLOR_READ_TYPE_OES? (not shared)
     // TODO: LIGHT_MODEL_AMBIENT (has special type conversion behavior)
     (gl21::LIGHT_MODEL_TWO_SIDE, ParamType::Boolean, 1),
     // TODO: arbitrary number of lights?
@@ -955,6 +953,14 @@ impl GLES for GLES1OnGL2<'_> {
         }
     }
     unsafe fn GetIntegerv(&mut self, pname: GLenum, params: *mut GLint) {
+        // OES_read_format describes the preferred pair at the GLES
+        // boundary. Use the same lossless byte path as our RGBA readback.
+        // The desktop 2.1 driver need not expose the GLES query tokens.
+        match pname {
+            0x8b9b => { *params = gl21::RGBA as GLint; return; }
+            0x8b9a => { *params = gl21::UNSIGNED_BYTE as GLint; return; }
+            _ => {}
+        }
         if pname == gl21::VERTEX_ARRAY_TYPE && self.state.byte_vertex {
             *params = gl21::BYTE as _;
             return;

@@ -836,3 +836,32 @@ fn phase28_signed_byte_vertex_triangle() {
         g.DeleteBuffers(1, &vbo);
     }
 }
+
+#[test]
+fn phase28_oes_read_format_matches_actual_readback() {
+    use crate::gles::gles11_raw::*;
+    let mut env = guest();
+    env.window = Some(Box::new(crate::window::Window::new(
+        "Preferred read format",
+        None,
+        None,
+        &env.options,
+    )));
+    let mut g = env.window.as_mut().unwrap().make_internal_gl_ctx_current();
+    unsafe {
+        let mut format = 0;
+        let mut kind = 0;
+        g.ClearColor(1., 0.5, 0., 1.);
+        g.Clear(COLOR_BUFFER_BIT);
+        g.GetIntegerv(0x8b9b, &mut format);
+        g.GetIntegerv(0x8b9a, &mut kind);
+        assert_eq!((format as u32, kind as u32), (RGBA, UNSIGNED_BYTE));
+        let mut pixels = [0u8; 8];
+        g.ReadPixels(0, 0, 2, 1, format as _, kind as _, pixels.as_mut_ptr().cast());
+        assert_eq!(g.GetError(), NO_ERROR);
+        for pixel in pixels.chunks_exact(4) {
+            assert_eq!((pixel[0], pixel[2], pixel[3]), (255, 0, 255));
+            assert!((126..=130).contains(&pixel[1]));
+        }
+    }
+}
