@@ -53,6 +53,7 @@ pub struct UITableViewHostObject {
     superclass: super::UIScrollViewHostObject,
     /// UITableViewDataSource, weak reference
     data_source: id,
+    background_view: id,
     style: UITableViewStyle,
     row_height: CGFloat,
     section_row_counts: Vec<NSInteger>,
@@ -77,6 +78,7 @@ impl Default for UITableViewHostObject {
         UITableViewHostObject {
             superclass: Default::default(),
             data_source: nil,
+            background_view: nil,
             style: UITableViewStylePlain,
             row_height: 44.0,
             section_row_counts: Vec::new(),
@@ -89,6 +91,19 @@ impl Default for UITableViewHostObject {
             pending_selection_scroll: None,
             diagnostic_reload_logs: 0,
             diagnostic_selection_logs: 0,
+        }
+    }
+}
+
+// Unlike cells the table background stays fixed to the viewport. In
+// content coordinates that means following the bounds origin as it scrolls.
+fn align_background(env: &mut crate::Environment, table: id) {
+    let background = env.objc.borrow::<UITableViewHostObject>(table).background_view;
+    if background != nil {
+        let bounds: CGRect = msg![env; table bounds];
+        let current: CGRect = msg![env; background frame];
+        if current != bounds {
+            () = msg![env; background setFrame:bounds];
         }
     }
 }
@@ -119,6 +134,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())layoutSubviews {
     () = msg_super![env; this layoutSubviews];
+    align_background(env, this);
     let host = env.objc.borrow::<UITableViewHostObject>(this);
     if host.needs_initial_reload && !host.is_reloading {
         () = msg![env; this reloadData];
@@ -166,8 +182,28 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setTableFooterView:(id)view {
     todo_objc_setter!(this, view);
 }
+- (id)backgroundView {
+    env.objc.borrow::<UITableViewHostObject>(this).background_view
+}
 - (())setBackgroundView:(id)view {
-    todo_objc_setter!(this, view);
+    let old = env.objc.borrow::<UITableViewHostObject>(this).background_view;
+    if old == view {
+        return;
+    }
+    retain(env, view);
+    env.objc.borrow_mut::<UITableViewHostObject>(this).background_view = view;
+    if old != nil {
+        () = msg![env; old removeFromSuperview];
+        release(env, old);
+    }
+    if view != nil {
+        () = msg![env; this insertSubview:view atIndex:0i32];
+        align_background(env, this);
+    }
+}
+- (())setBounds:(CGRect)bounds {
+    () = msg_super![env; this setBounds:bounds];
+    align_background(env, this);
 }
 - (())reloadData {
     env.diagnostic_selector_event("table-reload-begin", this, nil, "reloadData", nil, None);
@@ -399,6 +435,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dealloc {
+    let background = std::mem::replace(
+        &mut env.objc.borrow_mut::<UITableViewHostObject>(this).background_view, nil,
+    );
+    release(env, background);
     let (reusable_cells, selected_index_path) = {
         let host = env.objc.borrow_mut::<UITableViewHostObject>(this);
         (
@@ -648,6 +688,44 @@ pub(crate) const TABLE_SOURCE: ClassExports = objc_classes! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phase28_table_background_tracks_scroll_and_detaches() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let table: id = msg_class![env; UITableView new];
+        let bg: id = msg_class![env; UIImageView new];
+        let row: id = msg_class![env; UIView new];
+        let frame = CGRect {
+            origin: CGPoint { x: 0.0, y: 44.0 },
+            size: CGSize { width: 320.0, height: 416.0 },
+        };
+        () = msg![env; table setFrame:frame];
+        () = msg![env; table addSubview:row];
+        () = msg![env; table setBackgroundView:bg];
+        () = msg![env; table setBackgroundView:bg];
+        let children: id = msg![env; table subviews];
+        let first: id = msg![env; children objectAtIndex:0u32];
+        assert_eq!(first, bg);
+        for y in [0.0, 145.0, 0.0] {
+            let origin = CGPoint { x: 0.0, y };
+            () = msg![env; table setContentOffset:origin];
+            let got: CGRect = msg![env; bg frame];
+            assert_eq!(got, CGRect { origin, size: frame.size });
+        }
+        () = msg![env; table setBackgroundView:nil];
+        let parent: id = msg![env; bg superview];
+        assert_eq!(parent, nil);
+        () = msg![env; table setBackgroundView:bg];
+        release(env, table);
+        () = msg![env; pool drain];
+        assert_eq!(env.objc.get_refcount(bg).get(), 1);
+        release(env, row);
+        release(env, bg);
+        env.mem.free(stack);
+    }
+
     #[test]
     fn phase28_scrolled_table_tap_uses_content_space_once() {
         let env = &mut Environment::new_fake_for_test_with_thread();
