@@ -514,6 +514,15 @@ mod tests {
             env.mem.write(out,9);
             complete_animations(env);
             assert_eq!(env.mem.read(out),9);
+            env.mem.write(args + 7, 0.25f32.to_bits());
+            () = msg_class![env; UIView animateWithDuration:1.0f64 animations:body completion:completion];
+            crate::frameworks::core_animation::finish_test_animation(env, layer);
+            assert_eq!(env.mem.read(out),9);
+            complete_animations(env);
+            assert_eq!(env.mem.read(out),1);
+            env.mem.write(out,9);
+            complete_animations(env);
+            assert_eq!(env.mem.read(out),9);
             assert!(crate::frameworks::core_animation::ca_transaction::ThreadLocalState::get_current_transaction(env).is_none());
             release(env,view);
             release(env,pool);

@@ -80,3 +80,22 @@ pub fn CACurrentMediaTime(env: &mut Environment) -> CFTimeInterval {
 }
 
 pub const FUNCTIONS: FunctionExports = &[export_c_func!(CACurrentMediaTime())];
+
+#[cfg(test)]
+pub(crate) fn finish_test_animation(env: &mut crate::Environment, layer: crate::objc::id) {
+    use crate::frameworks::core_animation::ca_layer::CALayerHostObject;
+    let ids: Vec<_> = env.objc.borrow::<CALayerHostObject>(layer)
+        .anonymous_animations.iter().copied().collect();
+    assert!(!ids.is_empty());
+    let mut first = animation::State::default();
+    let _ = first.create_presentation_layer(env, layer);
+    first.update_started_and_finished_animations(env);
+    for id in ids {
+        let start = ca_animation::get_animation_start_time(env, id).as_mut().unwrap();
+        *start -= 2.0;
+    }
+    let mut next = animation::State::default();
+    let _ = next.create_presentation_layer(env, layer);
+    next.update_started_and_finished_animations(env);
+    assert!(env.objc.borrow::<CALayerHostObject>(layer).anonymous_animations.is_empty());
+}
