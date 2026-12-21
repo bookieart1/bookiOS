@@ -268,6 +268,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     NSNotFound as NSUInteger
 }
+- (id)pathsMatchingExtensions:(id)extensions {
+    let mut paths = Vec::new();
+    enumerate_objects_using(env, this, |env, path, _| {
+        let suffix: id = msg![env; path pathExtension];
+        let include: bool = msg![env; extensions containsObject:suffix];
+        if include {
+            paths.push(retain(env, path));
+        }
+        false
+    });
+    let result = from_vec(env, paths);
+    autorelease(env, result)
+}
+
 - (bool)containsObject:(id)object {
     let idx: NSUInteger = msg![env; this indexOfObject:object];
     idx != NSNotFound as NSUInteger
@@ -1421,6 +1435,39 @@ fn collect_nil_terminated_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_paths_matching_extensions_preserves_input_order_and_ownership() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let paths: Vec<_> = ["folder.ext/a.lvl", "test.lvl.bak", "stage.2.lvl", "noextension", "a.dat"]
+            .into_iter().map(|s| ns_string::from_rust_string(env, s.into())).collect();
+        let expected = [paths[0], paths[2], paths[4], paths[0]];
+        let mut files = paths;
+        files.push(retain(env, expected[0]));
+        let source = mutable_from_vec(env, files);
+        let extensions = ["dat","lvl","lvl"].into_iter()
+            .map(|s| ns_string::from_rust_string(env, s.into())).collect();
+        let types = from_vec(env, extensions);
+        let result: id = msg![env; source pathsMatchingExtensions:types];
+        let empty: id = msg_class![env; NSArray array];
+        let none: id = msg![env; source pathsMatchingExtensions:empty];
+        let count: NSUInteger = msg![env; none count];
+        assert_eq!(count, 0);
+        retain(env, result);
+        release(env, source);
+        release(env, types);
+        () = msg![env; pool drain];
+        let count: NSUInteger = msg![env; result count];
+        assert_eq!(count, 4);
+        for (index, item) in expected.into_iter().enumerate() {
+            let index = index as u32;
+            let path: id = msg![env; result objectAtIndex:index];
+            assert_eq!(path, item);
+        }
+        assert_eq!(env.objc.get_refcount(expected[0]).get(), 2);
+        release(env, result);
+    }
 
     #[test]
     fn phase18_mutable_slice_snapshot_and_ownership() {
