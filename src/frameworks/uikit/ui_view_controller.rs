@@ -148,6 +148,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         modal_view_controller,
         ..
     } = env.objc.borrow(this);
+    if modal_view_controller != nil {
+        let child = env.objc.borrow_mut::<UIViewControllerHostObject>(modal_view_controller);
+        if child.parent_view_controller == this {
+            child.parent_view_controller = nil;
+        }
+    }
     release(env, modal_view_controller);
 
     if view != nil {
@@ -598,4 +604,23 @@ fn phase26_legacy_unload_notification_preserves_controller_state() {
     assert!(!loaded);
     release(env, controller);
     release(env, pool);
+}
+
+
+#[test]
+fn phase28_parent_dies_before_retained_modal() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let parent: id = msg_class![env; UIViewController alloc];
+    let child: id = msg_class![env; UIViewController alloc];
+    retain(env,child);
+    env.objc.borrow_mut::<UIViewControllerHostObject>(parent).modal_view_controller = child;
+    env.objc.borrow_mut::<UIViewControllerHostObject>(child).parent_view_controller = parent;
+    release(env,parent);
+    let link: id = msg![env; child parentViewController];
+    assert_eq!(link,nil);
+    release(env,child);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+    env.mem.free(stack);
 }
