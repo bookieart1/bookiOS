@@ -2945,6 +2945,7 @@ fn comparison_games(option: &QuickOption) -> &'static [(&'static str, &'static s
             ("com.raptisoft.solomonsboneyard", "Solomon’s Boneyard", "The menu should be unchanged. Check the Play button and both corners."),
         ],
         "--layout-swapped-drawable" => &[
+            ("com.t04.app", "Demolish", "Check the whole title and the outline around all four menu items. Open Options, then use the orange arrow to return."),
             ("com.foundthefuture.lumi", "Lumi", "Check the entire device instruction and the Play button. No need to replay the tutorial."),
             ("9X8UEF6RBG.com.GrumpyFace.Wispin", "Wispin", "Check the edges of the loading picture. Move the joystick and try scoring."),
         ],
@@ -2953,6 +2954,7 @@ fn comparison_games(option: &QuickOption) -> &'static [(&'static str, &'static s
             ("com.yoyogames.pollushot", "Pollushot", "Compare the studio logo and white margin. The earlier Windows test showed no change."),
         ],
         "--keep-launch-landscape" => &[
+            ("com.foursakenmedia.bugheroes", "Bug Heroes", "Check that the profile list is upright and wide. Tap Guest and check the warning stays readable."),
             ("net.mobigame.Truckers", "Truckers Delight", "Read the menu, start a race and try steering."),
             ("com.ea.spymouse.bv", "Spy Mouse", "Check the mission path and return to the map. Both should still work."),
             ("com.booyah.birdswithfriends", "Early Bird", "Keep object creation unchanged and compare the level selector."),
@@ -3084,6 +3086,8 @@ fn phase27_all_experiments_remain_scoped_to_each_game() {
     for (bundle, expected) in [
         ("COM.TEAMPHOBIC.GRAVBOT", &["--rotate-indexed-window", "--objc-cxx-members", "--resize-flexible-views"][..]),
         ("com.robtop.magegame", &["--limited-npot"][..]),
+        ("com.t04.app", &["--layout-swapped-drawable"][..]),
+        ("com.foursakenmedia.bugheroes", &["--keep-launch-landscape"][..]),
         ("com.mumbojumbo.gf", &[][..]),
         ("com.getsetgames.addicus", &[][..]),
         ("com.teamphobic.gravbot.extra", &[][..]),
