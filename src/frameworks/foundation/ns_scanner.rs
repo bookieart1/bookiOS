@@ -61,7 +61,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithString:(id)string { // NSString *
     // A nil initializer result leaves the caller's scan output untouched.
     // Comparison only until a historical device establishes return semantics.
-    #[cfg(windows)]
     if string == nil && env.options.test_nil_scanner {
         release(env, this);
         return nil;
@@ -525,7 +524,6 @@ mod tests {
     }
 }
 
-#[cfg(windows)]
 #[test]
 fn phase26_missing_scanner_is_opt_in_and_does_not_write_zero() {
     let env = &mut Environment::new_fake_for_test_with_thread();

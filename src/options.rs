@@ -143,7 +143,6 @@ pub struct Options {
     pub compare_missing_string: bool,
     pub test_mutable_split: bool,
     pub test_array_file: bool,
-    #[cfg(windows)]
     pub test_nil_scanner: bool,
     #[cfg(windows)]
     pub test_unpaired_view_commit: bool,
@@ -209,7 +208,6 @@ impl Default for Options {
             compare_missing_string: false,
             test_mutable_split: false,
             test_array_file: false,
-            #[cfg(windows)]
             test_nil_scanner: false,
             #[cfg(windows)]
             test_unpaired_view_commit: false,
@@ -332,7 +330,6 @@ impl Options {
             self.test_unpaired_view_commit = true;
             return Ok(true);
         }
-        #[cfg(windows)]
         if arg == "--test-nil-scanner" {
             self.test_nil_scanner = true;
             return Ok(true);
