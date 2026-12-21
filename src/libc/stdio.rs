@@ -44,6 +44,11 @@ unsafe impl SafeRead for FILE {}
 
 #[derive(Default)]
 pub struct State {
+    // Guest apps have no terminal. Keep a real per-environment stream so
+    // scanf and ___stdinp agree, including after a guest freopen.
+    input: Option<MutPtr<FILE>>,
+    input_eof: bool,
+    input_closed: bool,
     file_streams: HashMap<MutPtr<FILE>, FILEHostObject>,
 }
 impl State {
@@ -153,6 +158,18 @@ fn fopen_flags(env: &Environment, mode: ConstPtr<u8>) -> i32 {
     }
 }
 
+fn standard_input(env: &mut Environment) -> MutPtr<FILE> {
+    if env.libc_state.stdio.input_closed {
+        return Ptr::null();
+    }
+    if let Some(stream) = env.libc_state.stdio.input {
+        return stream;
+    }
+    let stream = env.mem.alloc_and_write(FILE { fd: STDIN_FILENO });
+    env.libc_state.stdio.input = Some(stream);
+    stream
+}
+
 fn fopen(env: &mut Environment, filename: ConstPtr<u8>, mode: ConstPtr<u8>) -> MutPtr<FILE> {
     let flags = fopen_flags(env, mode);
 
@@ -247,7 +264,7 @@ fn fread(
         pushbacks.truncate(offset);
 
         if total_size == to_copy {
-            return total_size;
+            return total_size / item_size;
         }
         total_size -= to_copy;
         let ptr: MutPtr<u8> = buffer.cast();
@@ -257,6 +274,12 @@ fn fread(
         0
     };
     let FILE { fd } = env.mem.read(file_ptr);
+    if fd == STDIN_FILENO {
+        if total_size != 0 {
+            env.libc_state.stdio.input_eof = true;
+        }
+        return already_read / item_size;
+    }
     match posix_io::read(env, fd, buffer, total_size) {
         // TODO: ferror() support.
         -1 => already_read / item_size,
@@ -279,6 +302,13 @@ fn fgetc(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
         .libc_state
         .stdio
         .get_file_host_obj_mut(&mut env.mem, file_ptr);
+    if fd == STDIN_FILENO {
+        if let Some(c) = pushbacks.pop() {
+            return i32::from(c);
+        }
+        env.libc_state.stdio.input_eof = true;
+        return EOF;
+    }
     if let Some(pushback) = pushbacks.pop() {
         let new_offset = posix_io::lseek(env, fd, 1, SEEK_CUR);
         assert!(new_offset > 0); // TODO: handle error
@@ -286,19 +316,13 @@ fn fgetc(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
     }
 
     let buffer = env.mem.alloc(1);
-
-    match posix_io::read(env, fd, buffer, 1) {
-        -1 => EOF,
-        bytes_read => {
-            let bytes_read: GuestUSize = bytes_read.try_into().unwrap();
-            if bytes_read < 1 {
-                EOF
-            } else {
-                let buf: MutPtr<u8> = buffer.cast();
-                env.mem.read(buf) as i32
-            }
-        }
-    }
+    let result = if posix_io::read(env, fd, buffer, 1) == 1 {
+        i32::from(env.mem.read(buffer.cast::<u8>()))
+    } else {
+        EOF
+    };
+    env.mem.free(buffer);
+    result
 }
 
 fn getc(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
@@ -321,6 +345,12 @@ fn ungetc(env: &mut Environment, c: i32, file_ptr: MutPtr<FILE>) -> i32 {
     }
     _touchHLE_check_file_object_lock(env, file_ptr);
     let FILE { fd } = env.mem.read(file_ptr);
+    if fd == STDIN_FILENO {
+        env.libc_state.stdio.get_file_host_obj_mut(&mut env.mem, file_ptr)
+            .pushbacks.push(c as u8);
+        env.libc_state.stdio.input_eof = false;
+        return i32::from(c as u8);
+    }
     let curr_offset = posix_io::lseek(env, fd, 0, SEEK_CUR);
     assert!(curr_offset > 0);
     // Note: successful seeking clears EOF indicator
@@ -523,6 +553,10 @@ fn fclose(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
     }
     assert!(State::get_mut(env).file_streams.remove(&file_ptr).is_some());
 
+    if env.libc_state.stdio.input == Some(file_ptr) {
+        env.libc_state.stdio.input = None;
+        env.libc_state.stdio.input_closed = true;
+    }
     env.mem.free(file_ptr.cast());
 
     match posix_io::close(env, fd) {
@@ -585,6 +619,9 @@ fn feof(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
 
     _touchHLE_check_file_object_lock(env, file_ptr);
     let FILE { fd } = env.mem.read(file_ptr);
+    if fd == STDIN_FILENO {
+        return i32::from(env.libc_state.stdio.input_eof);
+    }
     posix_io::eof(env, fd)
 }
 
@@ -594,6 +631,10 @@ fn clearerr(env: &mut Environment, file_ptr: MutPtr<FILE>) {
 
     _touchHLE_check_file_object_lock(env, file_ptr);
     let FILE { fd } = env.mem.read(file_ptr);
+    if fd == STDIN_FILENO {
+        env.libc_state.stdio.input_eof = false;
+        return;
+    }
     posix_io::clearerr(env, fd)
 }
 
@@ -795,7 +836,7 @@ pub const CONSTANTS: ConstantExports = &[
     (
         "___stdinp",
         HostConstant::Custom(|env| -> ConstVoidPtr {
-            let ptr = env.mem.alloc_and_write(FILE { fd: STDIN_FILENO });
+            let ptr = standard_input(env);
             // Note: Host object would be created lazily
             env.mem.alloc_and_write(ptr).cast().cast_const()
         }),

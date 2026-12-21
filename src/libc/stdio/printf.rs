@@ -839,6 +839,34 @@ mod tests {
     }
 
     #[test]
+    fn phase28_scan_empty_guest_input_does_not_modify_destination_or_read_host() {
+        use super::{scanf, ungetc, EOF};
+        use crate::abi::DotDotDot;
+        use crate::libc::stdio::{clearerr, fclose, feof, standard_input};
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let stream = standard_input(&mut env);
+        assert_eq!(stream, standard_input(&mut env));
+        let fmt = env.mem.alloc_and_write_cstr(b"%d").cast_const();
+        let empty = env.mem.alloc_and_write_cstr(b"").cast_const();
+        let out = env.mem.alloc_and_write(0x1234_i32);
+        let args = || DotDotDot::for_test(1, ConstVoidPtr::from_bits(0));
+        env.cpu.regs_mut()[1] = out.to_bits();
+        assert_eq!(scanf(&mut env, empty, args()), 0);
+        assert_eq!(feof(&mut env, stream), 0);
+        assert_eq!(scanf(&mut env, fmt, args()), EOF);
+        assert_eq!(env.mem.read(out), 0x1234);
+        assert_eq!(feof(&mut env, stream), 1);
+        clearerr(&mut env, stream);
+        assert_eq!(feof(&mut env, stream), 0);
+        assert_eq!(ungetc(&mut env, 55, stream), 55);
+        assert_eq!(scanf(&mut env, fmt, args()), 1);
+        assert_eq!(env.mem.read(out), 7);
+        assert_eq!(fclose(&mut env, stream), 0);
+        assert_eq!(scanf(&mut env, fmt, args()), EOF);
+        assert_eq!(env.mem.read(out), 7);
+    }
+
+    #[test]
     fn phase23_scan_character_width_suppression_whitespace() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let source = env.mem.alloc_and_write_cstr(b" xXY");
@@ -1692,6 +1720,18 @@ fn vsscanf(env: &mut Environment, src: ConstPtr<u8>, format: ConstPtr<u8>, arg: 
     sscanf_common(env, src, format, arg)
 }
 
+fn scanf(env: &mut Environment, format: ConstPtr<u8>, args: DotDotDot) -> i32 {
+    let stream = super::standard_input(env);
+    if stream.is_null() || env.mem.read(stream).fd < 0 {
+        set_errno(env, crate::libc::errno::EBADF);
+        return EOF;
+    }
+    if env.mem.read(format) == 0 {
+        return 0;
+    }
+    fscanf(env, stream, format, args)
+}
+
 fn fscanf(
     env: &mut Environment,
     stream: MutPtr<FILE>,
@@ -1785,6 +1825,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(sscanf(_, _, _)),
     export_c_func!(swscanf(_, _, _)),
     export_c_func!(vsscanf(_, _, _)),
+    export_c_func!(scanf(_, _)),
     export_c_func!(fscanf(_, _, _)),
     export_c_func!(snprintf(_, _, _, _)),
     export_c_func!(__snprintf_chk(_, _, _, _, _, _)),
