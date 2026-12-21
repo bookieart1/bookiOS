@@ -163,6 +163,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; text_label setTextColor:color]
 }
 
+- (UITextAlignment)textAlignment {
+    let text_label = env.objc.borrow::<UITextFieldHostObject>(this).text_label;
+    msg![env; text_label textAlignment]
+}
+
 - (())setTextAlignment:(UITextAlignment)text_alignment {
     let text_label = env.objc.borrow_mut::<UITextFieldHostObject>(this).text_label;
     () = msg![env; text_label setTextAlignment:text_alignment];
@@ -521,6 +526,23 @@ pub(crate) const RETURN_TEST: ClassExports = objc_classes! {
     }
     @end
 };
+
+#[test]
+fn phase28_field_alignment_round_trip() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let field: id = msg_class![env; UITextField new];
+    for alignment in [2, 1, 0] {
+        () = msg![env; field setTextAlignment:alignment];
+        let actual: UITextAlignment = msg![env; field textAlignment];
+        assert_eq!(actual, alignment);
+    }
+    () = msg![env; field release];
+    () = msg![env; pool drain];
+    env.mem.free(stack);
+}
 
 #[test]
 fn phase26b_return_trait_and_empty_field_dispatch() {
