@@ -495,5 +495,56 @@ fn draw_ui_image(
         cg_bitmap_context::draw_image_rows(env, context, rect, image, true);
         return;
     }
+    if env.options.test_atlas_rows {
+        use crate::frameworks::core_graphics::{cg_bitmap_context, cg_context::CGContextGetCTM};
+        // A guest may push a raw bitmap whose axes have already been
+        // converted to UIKit coordinates. Keep the image upright there.
+        let transform = CGContextGetCTM(env, context);
+        if transform.a > 0.0 && transform.d < 0.0 && transform.b == 0.0 && transform.c == 0.0 {
+            cg_bitmap_context::draw_image_rows(env, context, rect, image, true);
+            return;
+        }
+    }
     CGContextDrawImage(env, context, rect, image);
+}
+
+#[test]
+fn phase28_top_down_image_draw_preserves_atlas_rows_and_raw_quartz() {
+    use crate::frameworks::core_graphics::{
+        cg_bitmap_context::CGBitmapContextCreate,
+        cg_color_space::{CGColorSpaceCreateDeviceRGB, CGColorSpaceRelease},
+        cg_context::{CGContextGetCTM, CGContextRelease, CGContextScaleCTM, CGContextTranslateCTM},
+        cg_image::kCGImageAlphaPremultipliedLast,
+    };
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let rgb = CGColorSpaceCreateDeviceRGB(env);
+    let data = env.mem.alloc(24);
+    let ctx = CGBitmapContextCreate(env, data, 2, 2, 8, 12, rgb, kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(env, rgb);
+    let red_green = [255,0,0,255, 0,255,0,255];
+    let blue_white = [0,0,255,255, 255,255,255,255];
+    let image = cg_image::from_image(env, Image::from_pixel_vec([red_green,blue_white].concat(),(2,2)));
+    let rect = CGRect { origin: CGPoint::default(), size: CGSize {width:2.,height:2.} };
+    CGContextTranslateCTM(env, ctx, 0., 2.);
+    CGContextScaleCTM(env, ctx, 1., -1.);
+    let before = CGContextGetCTM(env, ctx);
+    for (option, quartz) in [(false,false), (true,false), (true,true)] {
+        env.mem.bytes_at_mut(data.cast(),24).fill(0);
+        env.options.test_atlas_rows=option;
+        if quartz {
+            CGContextDrawImage(env,ctx,rect,image);
+        } else {
+            draw_ui_image(env,ctx,rect,image);
+        }
+        assert_eq!(before, CGContextGetCTM(env, ctx));
+        let bytes = env.mem.bytes_at(data.cast(),24);
+        let (top,bottom)=if option && !quartz {(red_green,blue_white)} else {(blue_white,red_green)};
+        assert_eq!(&bytes[..8], top);
+        assert_eq!(&bytes[8..12], [0;4]);
+        assert_eq!(&bytes[12..20], bottom);
+        assert_eq!(&bytes[20..], [0;4]);
+    }
+    CGImageRelease(env,image);
+    CGContextRelease(env,ctx);
+    env.mem.free(data);
 }

@@ -144,6 +144,7 @@ pub struct Options {
     pub test_mutable_split: bool,
     pub test_array_file: bool,
     pub test_nil_scanner: bool,
+    pub test_atlas_rows: bool,
     pub test_wrapper_detach: bool,
     pub test_button_pan: bool,
     #[cfg(windows)]
@@ -211,6 +212,7 @@ impl Default for Options {
             test_mutable_split: false,
             test_array_file: false,
             test_nil_scanner: false,
+            test_atlas_rows: false,
             test_wrapper_detach: false,
             test_button_pan: false,
             #[cfg(windows)]
@@ -336,6 +338,10 @@ impl Options {
         }
         if arg == "--test-nil-scanner" {
             self.test_nil_scanner = true;
+            return Ok(true);
+        }
+        if arg == "--test-atlas-rows" {
+            self.test_atlas_rows = true;
             return Ok(true);
         }
         if arg == "--test-wrapper-detach" {
