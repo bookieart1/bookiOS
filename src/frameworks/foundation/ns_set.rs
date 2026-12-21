@@ -81,6 +81,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, new)
 }
 
+// KVC setters on a set address its members, not an ivar of the set.
+- (())setValue:(id)value forKey:(id)key {
+    let objects: id = msg![env; this allObjects];
+    () = msg![env; objects setValue:value forKey:key];
+}
+
 // Use the immutable allObjects snapshot so a callback may cancel or remove
 // a member without leaving a live borrow of the set or invalidating the walk.
 // Array dispatch already balances callback ownership and propagates failures.

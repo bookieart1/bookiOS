@@ -386,6 +386,28 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.mem.free(stop.cast());
 }
 
+- (())setValue:(id)value forKey:(id)key {
+    // Retain the original positions, including duplicates, before calling
+    // any setters. Do not retain a host borrow across a guest callback.
+    let count: NSUInteger = msg![env; this count];
+    let mut items = Vec::with_capacity(count as usize);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for i in 0..count {
+            let item: id = msg![env; this objectAtIndex:i];
+            items.push(retain(env, item));
+        }
+        for &item in &items {
+            () = msg![env; item setValue:value forKey:key];
+        }
+    }));
+    for item in items {
+        release(env, item);
+    }
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
 - (())makeObjectsPerformSelector:(SEL)sel {
     let count: NSUInteger = msg![env; this count];
     env.diagnostic_array_event("perform-begin", this.to_bits(), 0, 0, count, count);
@@ -1529,6 +1551,38 @@ fn collect_nil_terminated_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_collection_kvc_dispatches_to_members_and_preserves_lifetime() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let first: id = msg_class![env; NSMutableDictionary new];
+        let last: id = msg_class![env; NSMutableDictionary new];
+        let key = ns_string::get_static_str(env, "name");
+        let value = ns_string::get_static_str(env, "label");
+        let set: id = msg_class![env; NSMutableSet new];
+        () = msg![env; set addObject:first];
+        () = msg![env; set setValue:value forKey:key];
+        let actual: id = msg![env; first objectForKey:key];
+        assert_eq!(actual, value);
+        let items = vec![retain(env, first), retain(env,last), retain(env,first)];
+        let array = mutable_from_vec(env, items);
+        () = msg![env; array setValue:value forKey:key];
+        let actual: id = msg![env; last objectForKey:key];
+        assert_eq!(actual, value);
+        () = msg![env; array setValue:nil forKey:key];
+        for obj in [first,last] {
+            let actual: id = msg![env; obj objectForKey:key];
+            assert_eq!(actual,nil);
+        }
+        release(env,set);
+        release(env,array);
+        release(env,pool);
+        for object in [first,last] {
+            assert_eq!(env.objc.get_refcount(object).get(),1);
+            release(env,object);
+        }
+    }
 
     #[test]
     fn phase28_set_array_snapshots_owned_source_and_preserves_order() {
