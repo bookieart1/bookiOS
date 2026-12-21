@@ -2001,6 +2001,47 @@ mod tests {
     }
 
     #[test]
+    fn phase28_controls_drain_nested_view_trees_after_use() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let before = env.framework_state.uikit.ui_view.views.len();
+        let mut retained = Vec::new();
+        for _ in 0..8 {
+            let pool: id = msg_class![env; NSAutoreleasePool new];
+            let cell: id = msg_class![env; UITableViewCell alloc];
+            let cell: id = msg![env; cell initWithStyle:0i32 reuseIdentifier:nil];
+            for (name, view) in [
+                ("cell",cell),
+                ("field",msg_class![env; UITextField new]),
+                ("text",msg_class![env; UITextView new]),
+                ("switch",msg_class![env; UISwitch new]),
+                ("slider",msg_class![env; UISlider new]),
+                ("toolbar",msg_class![env; UIToolbar new]),
+                ("alert",msg_class![env; UIAlertView new]),
+            ] {
+                let child: id = msg_class![env; UIView new];
+                () = msg![env; view addSubview:child];
+                let layer: id = msg![env; view layer];
+                release(env,view);
+                if env.objc.get_host_object(layer).is_some()
+                    || env.objc.refcount_for_diagnostics(child) != Some(1) {
+                    retained.push(name);
+                } else {
+                    let parent: id = msg![env; child superview];
+                    assert_eq!(parent,nil);
+                }
+                release(env,child);
+            }
+            release(env,pool);
+            assert!(retained.is_empty(), "retained view trees: {retained:?}");
+            assert_eq!(env.framework_state.uikit.ui_view.views.len(),before);
+        }
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
     fn phase7_find_nested_controls_and_forget_detached_subtrees() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let stack = env.mem.alloc(0x10000);
