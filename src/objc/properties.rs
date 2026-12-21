@@ -87,7 +87,31 @@ impl ClassHostObject {
     }
 }
 
+fn valid_inline_pair(offset: u32, size: u32, instance_size: u32) -> bool {
+    offset >= 4 && size == 8 && offset.checked_add(size).is_some_and(|end| end <= instance_size)
+}
+
+#[test]
+fn phase28_inline_pair_requires_entire_field_inside_instance() {
+    assert!(valid_inline_pair(4, 8, 12));
+    assert!(!valid_inline_pair(0, 8, 12));
+    assert!(!valid_inline_pair(4, 4, 12));
+    assert!(!valid_inline_pair(4, 8, 11));
+    assert!(!valid_inline_pair(u32::MAX - 3, 8, u32::MAX));
+}
+
 impl ObjC {
+    pub(crate) fn checked_inline_pair(&self, mem: &Mem, obj: id, name: &str) -> bool {
+        let Some((ptr, handle)) = self.object_lookup_ivar_metadata(mem, obj, name) else {
+            return false;
+        };
+        let Some(offset) = ptr.to_bits().checked_sub(obj.to_bits()) else {
+            return false;
+        };
+        let class: &ClassHostObject = self.borrow(ObjC::read_isa(obj, mem));
+        !handle.is_null() && valid_inline_pair(offset, mem.read(handle).size, class.instance_size)
+    }
+
     /// Looks up an ivar by name and returns its metadata together with the
     /// address of that ivar in `obj`.
     pub(super) fn object_lookup_ivar_metadata(

@@ -96,6 +96,16 @@ fn unbox_point(env: &Environment, value: id) -> Option<crate::frameworks::core_g
     }
 }
 
+fn write_inline_pair(env: &mut Environment, value: id, field: MutVoidPtr, point: bool) {
+    if point {
+        let point = unbox_point(env, value).expect("CGPoint ivar requires a matching point value");
+        env.mem.write(field.cast(), point);
+    } else {
+        let size = unbox_size(env, value).expect("CGSize ivar requires a matching size value");
+        env.mem.write(field.cast(), size);
+    }
+}
+
 fn size_setter(types: &str) -> bool {
     types.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with("{CGSize=ff}")
 }
@@ -854,11 +864,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     let sel = env.objc.lookup_selector("accessInstanceVariablesDirectly").unwrap();
     let accessInstanceVariablesDirectly = msg_send(env, (class, sel));
     if accessInstanceVariablesDirectly {
-        if let Some((ivar_ptr, ivar_type)) = env.objc.object_lookup_ivar(&env.mem, this, &format!("_{key_string}"))
-            .or_else(|| env.objc.object_lookup_ivar(&env.mem, this, &format!("_is{camel_case_key_string}")))
-            .or_else(|| env.objc.object_lookup_ivar(&env.mem, this, &format!("{key_string}")))
-            .or_else(|| env.objc.object_lookup_ivar(&env.mem, this, &format!("is{camel_case_key_string}"))
+        let keys = [format!("_{key_string}"), format!("_is{camel_case_key_string}"),
+                    key_string.to_string(), format!("is{camel_case_key_string}")];
+        if let Some((ivar_key, (ivar_ptr, ivar_type))) = keys.iter().find_map(|k|
+            env.objc.object_lookup_ivar(&env.mem, this, k).map(|field| (k, field))
         ) {
+            if matches!(ivar_type, "{CGPoint=ff}" | "{CGPoint=\"x\"f\"y\"f}" |
+                                   "{CGSize=ff}" | "{CGSize=\"width\"f\"height\"f}") {
+                assert!(is_ns_value && env.objc.checked_inline_pair(&env.mem, this, ivar_key),
+                    "Invalid boxed value or pair ivar storage");
+                write_inline_pair(env, value, ivar_ptr.cast(), ivar_type.starts_with("{CGPoint="));
+                return;
+            }
             if is_ns_value {
                 // If value is a NSValue, it must be unwrapped
                 match ivar_type.chars().next().unwrap() {
@@ -1183,6 +1200,15 @@ mod tests {
         let pool: id = msg_class![env; NSAutoreleasePool new];
         let point = CGPoint { x: -1.25, y: 42.75 };
         let value: id = msg_class![env; NSValue valueWithCGPoint:point];
+        let fields = env.mem.alloc(16);
+        env.mem.bytes_at_mut(fields.cast(), 16).fill(0xa5);
+        let inner = MutVoidPtr::from_bits(fields.to_bits() + 4);
+        write_inline_pair(env, value, inner, true);
+        assert_eq!(env.mem.read(inner.cast::<CGPoint>()), point);
+        let bytes = env.mem.bytes_at(fields.cast(), 16);
+        assert_eq!(&bytes[..4], &[0xa5; 4]);
+        assert_eq!(&bytes[12..], &[0xa5; 4]);
+        env.mem.free(fields);
         assert_eq!(unbox_point(env,value),Some(point));
         let size = CGSize { width: -1.25, height: 42.75 };
         let value: id = msg_class![env; NSValue valueWithCGSize:size];
