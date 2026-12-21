@@ -699,6 +699,12 @@ const UIWindowDidBecomeKeyNotification: &str = "UIWindowDidBecomeKeyNotification
 const UIWindowDidResignKeyNotification: &str = "UIWindowDidResignKeyNotification";
 /// Keyboard notifications
 /// TODO: more keyboard notifications
+// Notification identities and payload keys are required to install
+// observers. Only a real keyboard geometry change should emit the event.
+pub const UIKeyboardWillChangeFrameNotification: &str = "UIKeyboardWillChangeFrameNotification";
+pub const UIKeyboardDidChangeFrameNotification: &str = "UIKeyboardDidChangeFrameNotification";
+pub const UIKeyboardFrameBeginUserInfoKey: &str = "UIKeyboardFrameBeginUserInfoKey";
+pub const UIKeyboardFrameEndUserInfoKey: &str = "UIKeyboardFrameEndUserInfoKey";
 pub const UIKeyboardWillShowNotification: &str = "UIKeyboardWillShowNotification";
 pub const UIKeyboardDidShowNotification: &str = "UIKeyboardDidShowNotification";
 pub const UIKeyboardWillHideNotification: &str = "UIKeyboardWillHideNotification";
@@ -716,6 +722,22 @@ pub const CONSTANTS: ConstantExports = &[
     (
         "_UIWindowDidResignKeyNotification",
         HostConstant::NSString(UIWindowDidResignKeyNotification),
+    ),
+    (
+        "_UIKeyboardWillChangeFrameNotification",
+        HostConstant::NSString(UIKeyboardWillChangeFrameNotification),
+    ),
+    (
+        "_UIKeyboardDidChangeFrameNotification",
+        HostConstant::NSString(UIKeyboardDidChangeFrameNotification),
+    ),
+    (
+        "_UIKeyboardFrameBeginUserInfoKey",
+        HostConstant::NSString(UIKeyboardFrameBeginUserInfoKey),
+    ),
+    (
+        "_UIKeyboardFrameEndUserInfoKey",
+        HostConstant::NSString(UIKeyboardFrameEndUserInfoKey),
     ),
     (
         "_UIKeyboardWillShowNotification",
@@ -1111,4 +1133,21 @@ fn phase10_visible_layout_is_explicit_and_independent() {
     assert_eq!(options.parse_argument("--layout-visible-window"), Ok(true));
     assert!(options.layout_visible_window);
     assert!(!options.preserve_controller_geometry);
+}
+
+
+#[test]
+fn phase28_frame_observer_names_and_payload_keys_are_exported_once() {
+    for key in [
+        "UIKeyboardWillChangeFrameNotification",
+        "UIKeyboardDidChangeFrameNotification",
+        "UIKeyboardFrameBeginUserInfoKey",
+        "UIKeyboardFrameEndUserInfoKey",
+        "UIKeyboardBoundsUserInfoKey",
+    ] {
+        let symbol = format!("_{key}");
+        let mut definitions = CONSTANTS.iter().filter(|(name, _)| *name == symbol.as_str());
+        assert!(matches!(definitions.next(), Some((_, HostConstant::NSString(s))) if *s == key));
+        assert!(definitions.next().is_none());
+    }
 }
