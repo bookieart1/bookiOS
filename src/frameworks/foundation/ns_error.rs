@@ -14,6 +14,7 @@ use crate::objc::{
 pub type NSErrorDomain = id;
 
 pub const NSCocoaErrorDomain: &str = "NSCocoaErrorDomain";
+pub const NSPOSIXErrorDomain: &str = "NSPOSIXErrorDomain";
 pub const NSOSStatusErrorDomain: &str = "NSOSStatusErrorDomain";
 
 const NSLocalizedDescriptionKey: &str = "NSLocalizedDescriptionKey";
@@ -140,6 +141,10 @@ pub const CONSTANTS: ConstantExports = &[
         HostConstant::NSString(NSCocoaErrorDomain),
     ),
     (
+        "_NSPOSIXErrorDomain",
+        HostConstant::NSString(NSPOSIXErrorDomain),
+    ),
+    (
         "_NSOSStatusErrorDomain",
         HostConstant::NSString(NSOSStatusErrorDomain),
     ),
@@ -150,6 +155,26 @@ mod tests {
     use super::*;
     use crate::objc::{msg_class, release};
     use crate::Environment;
+
+    #[test]
+    fn phase28_posix_domain_round_trips_separately_from_cocoa() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let key = CONSTANTS.iter().find(|(name, _)| *name == "_NSPOSIXErrorDomain").unwrap();
+        let HostConstant::NSString(domain) = &key.1 else { panic!("expected a string") };
+        let posix = ns_string::get_static_str(env, domain);
+        assert_ne!(posix, ns_string::get_static_str(env, NSCocoaErrorDomain));
+        let error: id = msg_class![env; NSError alloc];
+        let error: id = msg![env; error initWithDomain:posix code:2i32 userInfo:nil];
+        let read: id = msg![env; error domain];
+        let code: NSInteger = msg![env; error code];
+        assert_eq!(read, posix);
+        assert_eq!(code, 2);
+        assert_eq!(ns_string::to_rust_string(env, read), "NSPOSIXErrorDomain");
+        release(env, error);
+        env.mem.free(stack);
+    }
 
     #[test]
     fn immutable_error_copy_returns_the_same_retained_object() {
