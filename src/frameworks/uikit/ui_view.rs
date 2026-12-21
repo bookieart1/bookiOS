@@ -136,6 +136,7 @@ pub struct UIViewHostObject {
     pub(super) gesture_recognizers: Vec<id>,
     /// Whether `layoutSubviews` should be called before the next frame.
     needs_layout: bool,
+    accessibility_element: bool,
     autoresizes_subviews: bool,
     autoresizing_mask: u32,
 }
@@ -159,6 +160,7 @@ impl Default for UIViewHostObject {
             multiple_touch_enabled: false,
             gesture_recognizers: Vec::new(),
             needs_layout: true,
+            accessibility_element: false,
             autoresizes_subviews: true,
             autoresizing_mask: 0,
         }
@@ -959,6 +961,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     nil
 }
 
+// UIKit accessibility metadata is independent of hit testing. The
+// emulator exposes no host accessibility bridge or screen reader.
+- (bool)isAccessibilityElement {
+    env.objc.borrow::<UIViewHostObject>(this).accessibility_element
+}
+- (())setIsAccessibilityElement:(bool)value {
+    env.objc.borrow_mut::<UIViewHostObject>(this).accessibility_element = value;
+}
+
 - (bool)isUserInteractionEnabled {
     env.objc.borrow::<UIViewHostObject>(this).user_interaction_enabled
 }
@@ -1276,6 +1287,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         multiple_touch_enabled: _,
         gesture_recognizers,
         needs_layout: _,
+        accessibility_element: _,
         autoresizes_subviews: _,
         autoresizing_mask: _,
     } = std::mem::take(env.objc.borrow_mut(this));
@@ -2014,4 +2026,26 @@ fn phase26e_resize_flexible_axes_and_anchors() {
     assert_eq!(resize_axis(0., 5., 10., 0., 2), (0., 0.));
     assert_eq!(resize_axis(0., 100., 100., 140., 5), (20., 100.));
     assert_eq!(resize_axis(3., 10., 100., 300., 4), (3., 10.));
+}
+
+#[test]
+fn phase28_accessibility_identity_does_not_disable_touches() {
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let a: id = msg_class![env; UIView new];
+    let b: id = msg_class![env; UIView new];
+    () = msg![env; a setUserInteractionEnabled:true];
+    for value in [true, false] {
+        () = msg![env; a setIsAccessibilityElement:value];
+        let read: bool = msg![env; a isAccessibilityElement];
+        let other: bool = msg![env; b isAccessibilityElement];
+        let interactive: bool = msg![env; a isUserInteractionEnabled];
+        assert_eq!((read, other, interactive), (value, false, true));
+    }
+    release(env, a);
+    release(env, b);
+    release(env, pool);
+    env.mem.free(stack);
 }
