@@ -114,6 +114,15 @@ fn update_array(env: &mut Environment, this: id, edit: impl FnOnce(&mut Environm
     release(env, snapshot);
 }
 
+// Reading defaults returns a non-owned value. A subsequent write (including
+// a nested notification handler) may replace the dictionary's last reference
+// before the caller has used the value. Balance the temporary hold in the
+// caller's pool, without changing NSDictionary's own ownership convention.
+fn defaults_result(env: &mut Environment, value: id) -> id {
+    let value = crate::objc::retain(env, value);
+    autorelease(env, value)
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -344,7 +353,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         env.diagnostic_user_defaults_lookup(
             this.to_bits(), key.to_bits(), res.to_bits(), "application"
         );
-        return res;
+        return defaults_result(env, res);
     }
     let global_domain_dict = env.objc.borrow::<NSUserDefaultsHostObject>(this).global_domain_dict;
     let res: id = msg![env; global_domain_dict objectForKey:key];
@@ -352,7 +361,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         env.diagnostic_user_defaults_lookup(
             this.to_bits(), key.to_bits(), res.to_bits(), "global"
         );
-        return res;
+        return defaults_result(env, res);
     }
     let registration_domain_dict = env.objc.borrow::<NSUserDefaultsHostObject>(this).registration_domain_dict;
     let res: id = msg![env; registration_domain_dict objectForKey:key];
@@ -362,7 +371,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         res.to_bits(),
         if res == nil { "missing" } else { "registration" },
     );
-    res
+    defaults_result(env, res)
 }
 
 - (())registerDefaults:(id)registration_dictionary {
@@ -1520,4 +1529,34 @@ mod tests {
 
         std::fs::remove_dir_all(host_root).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn phase28_defaults_value_survives_replacement_only_through_pool_drain() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    env.bundle.set_fake_identity_for_test();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let outer: id = msg_class![env; NSAutoreleasePool new];
+    let defaults: id = msg_class![env; NSUserDefaults alloc];
+    let dict: id = msg_class![env; NSMutableDictionary new];
+    env.objc.borrow_mut::<NSUserDefaultsHostObject>(defaults).app_domain_dict = dict;
+    let key = ns_string::get_static_str(env, "message");
+    let clear = ns_string::get_static_str(env, "");
+    let original = ns_string::from_rust_string(env, "first|second".to_owned());
+    () = msg![env; dict setObject:original forKey:key];
+    release(env, original);
+    let inner: id = msg_class![env; NSAutoreleasePool new];
+    let value: id = msg![env; defaults objectForKey:key];
+    assert_eq!(value, original);
+    () = msg![env; defaults setObject:clear forKey:key];
+    let current: id = msg![env; defaults objectForKey:key];
+    assert_ne!(current, nil);
+    assert_eq!(to_rust_string(env, current), "");
+    assert_eq!(to_rust_string(env, value), "first|second");
+    release(env, inner);
+    assert!(env.objc.get_host_object(value).is_none());
+    release(env, defaults);
+    release(env, outer);
 }
