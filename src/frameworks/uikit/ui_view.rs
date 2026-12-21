@@ -127,6 +127,7 @@ pub struct UIViewHostObject {
     /// on the common view host object avoids a parallel side table for the
     /// subclass while leaving ordinary UIViews at nil.
     pub(super) ui_web_view_delegate: id,
+    pub(super) web_view_detectors: NSUInteger,
     tag: NSInteger,
     /// UIViewContentMode. ScaleToFill (0) is UIKit's historical default.
     content_mode: NSInteger,
@@ -156,6 +157,7 @@ impl Default for UIViewHostObject {
             view_controller: nil,
             window_appearance: false,
             ui_web_view_delegate: nil,
+            web_view_detectors: 1,
             tag: 0,
             content_mode: 0,
             clears_context_before_drawing: true,
@@ -1347,6 +1349,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         view_controller,
         window_appearance: _,
         ui_web_view_delegate: _,
+        web_view_detectors: _,
         tag: _,
         content_mode: _,
         clears_context_before_drawing: _,

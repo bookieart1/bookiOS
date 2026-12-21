@@ -33,6 +33,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     this
 }
 
+// UIDataDetectorTypePhoneNumber is the default. Keep the complete
+// guest mask per view. With no loaded document, no links are generated.
+- (NSUInteger)dataDetectorTypes {
+    env.objc.borrow::<UIViewHostObject>(this).web_view_detectors
+}
+- (())setDataDetectorTypes:(NSUInteger)types {
+    env.objc.borrow_mut::<UIViewHostObject>(this).web_view_detectors = types;
+}
+
 - (())setScalesPageToFit:(bool)_scales {
     // TODO
 }
@@ -119,6 +128,30 @@ fn add_scroll_view(env: &mut Environment, web_view: id) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_web_detector_mask_is_per_view_without_loading() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let a: id = msg_class![env; UIWebView alloc];
+        let a: id = msg![env; a initWithFrame:(CGRect::default())];
+        let b: id = msg_class![env; UIWebView alloc];
+        let b: id = msg![env; b initWithFrame:(CGRect::default())];
+        for value in [0, 2, NSUInteger::MAX, 1] {
+            () = msg![env; a setDataDetectorTypes:value];
+            let actual: NSUInteger = msg![env; a dataDetectorTypes];
+            let other: NSUInteger = msg![env; b dataDetectorTypes];
+            let loading: bool = msg![env; a isLoading];
+            assert_eq!((actual, other, loading), (value, 1, false));
+        }
+        release(env, a);
+        release(env, b);
+        release(env, pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 
     #[test]
     fn load_html_string_is_an_exported_instance_method() {
