@@ -1592,38 +1592,25 @@ pub(super) fn class_replaceMethod(
     imp: IMP,
     types: ConstPtr<u8>,
 ) -> IMP {
-    // TODO: avoid unnecessary copy of types
-    let types_copy = strdup(env, types).cast_const();
-    let &mut ClassHostObject {
-        ref mut methods,
-        ref mut guest_method_signatures,
-        ..
-    } = env.objc.borrow_mut(cls);
-    if let Entry::Vacant(e) = methods.entry(name) {
-        // TODO: use `class_addMethod` once implemented
-        log_dbg!(
-            "class_replaceMethod: adding new implementation {:?} for method {}",
-            imp,
-            name.as_str(&env.mem)
-        );
-        let types = env.mem.cstr_at_utf8(types).unwrap().to_owned();
-        e.insert(Method { types, imp });
-        guest_method_signatures.insert(name, types_copy);
+    // objc4-532.2 class_replaceMethod calls addMethod with types ?: "".
+    // Only a local implementation is replaced. An inherited one is shadowed.
+    if cls == nil {
         return IMP::guest_null();
     }
-    env.mem.free(types_copy.cast().cast_mut());
-    // TODO: use `method_setImplementation` once implemented
-    // Note: encoding types are ignored
-    let method = methods.get_mut(&name).unwrap();
-    let existing = std::mem::replace(&mut method.imp, imp);
-    assert!(matches!(existing, IMP::Guest(_))); // TODO
-    log_dbg!(
-        "class_replaceMethod: existing {:?} replaced with {:?} for method {}",
-        existing,
-        method.imp,
-        name.as_str(&env.mem)
-    );
-    existing
+    if env.objc.borrow::<ClassHostObject>(cls).methods.contains_key(&name) {
+        let IMP::Guest(new_imp) = imp else { unreachable!() };
+        let handle = class_getInstanceMethod(env, cls, name);
+        return IMP::Guest(method_setImplementation(env, handle, new_imp));
+    }
+    if types.is_null() {
+        let empty = env.mem.alloc_and_write_cstr(b"");
+        let added = class_addMethod(env, cls, name, imp, empty.cast_const());
+        env.mem.free(empty.cast());
+        assert!(added);
+    } else {
+        assert!(class_addMethod(env, cls, name, imp, types));
+    }
+    IMP::guest_null()
 }
 
 pub(super) fn class_addMethod(
@@ -1907,4 +1894,29 @@ fn phase26c_direct_instance_requires_class_allocation_and_clean_payload() {
     env.mem.direct_blocks.insert(spare.to_bits(), 8);
     env.mem.free(spare);
     assert!(!env.mem.direct_blocks.contains_key(&spare.to_bits()));
+}
+
+#[test]
+fn phase28_replace_empty_signature_and_inherited_method() {
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let parent = env.objc.get_known_class("NSObject", &mut env.mem);
+    let child = env.objc.get_known_class("UIResponder", &mut env.mem);
+    let sel = env.objc.register_host_selector("phase28Count".into(), &mut env.mem);
+    let implementation = |addr| IMP::Guest(GuestIMP::from_addr_with_thumb_bit(addr));
+    let addr = |imp| match imp {
+        IMP::Guest(f) => f.addr_with_thumb_bit(),
+        _ => unreachable!(),
+    };
+    let types = env.mem.alloc_and_write_cstr(b"I8@0:4").cast_const();
+    assert_eq!(addr(class_replaceMethod(env, nil, sel, implementation(1), Ptr::null())), 0);
+    assert_eq!(addr(class_replaceMethod(env, parent, sel, implementation(0x1001), types)), 0);
+    let root = class_getInstanceMethod(env, parent, sel);
+    assert_eq!(addr(class_replaceMethod(env, child, sel, implementation(0x2001), Ptr::null())), 0);
+    let local = class_getInstanceMethod(env, child, sel);
+    assert_ne!(root, local);
+    assert_eq!(addr(class_replaceMethod(env, child, sel, implementation(0x3000), types)), 0x2001);
+    assert_eq!(env.mem.read(local).imp.addr_with_thumb_bit(), 0x3000);
+    assert_eq!(env.mem.cstr_at_utf8(env.mem.read(local).types).unwrap(), "");
+    assert_eq!(addr(class_replaceMethod(env, parent, sel, implementation(0x4000), Ptr::null())), 0x1001);
+    assert_eq!(env.mem.cstr_at_utf8(env.mem.read(root).types).unwrap(), "I8@0:4");
 }
