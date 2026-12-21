@@ -10,7 +10,8 @@ use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant}
 use crate::environment::ThreadBlock;
 use crate::mem::{ConstPtr, ConstVoidPtr, MutPtr, MutVoidPtr, SafeRead};
 use crate::Environment;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 const QUEUE_MAGIC: u32 = 0x7175_6575;
 const QUEUE_RETAIN_COUNT_OFFSET: u32 = 1;
@@ -18,6 +19,7 @@ const QUEUE_GLOBAL_OFFSET: u32 = 2;
 
 #[derive(Default)]
 pub struct State {
+    semaphores: HashMap<MutVoidPtr, Semaphore>,
     main_queue: MutVoidPtr,
     global_queues: HashMap<i32, MutVoidPtr>,
     copied_blocks: HashMap<u32, OwnedBlock>,
@@ -312,6 +314,10 @@ fn dispatch_release(env: &mut Environment, object: MutVoidPtr) {
     let count = env.mem.read(queue + QUEUE_RETAIN_COUNT_OFFSET);
     assert_ne!(count, 0);
     if count == 1 {
+        if let Some(sem) = env.libc_state.dispatch.semaphores.remove(&object) {
+            assert!(sem.waiters.is_empty() && sem.granted.is_empty() && sem.permits >= sem.initial,
+                "dispatch semaphore released while in use");
+        }
         env.mem.free(object);
     } else {
         env.mem.write(queue + QUEUE_RETAIN_COUNT_OFFSET, count - 1);
@@ -407,12 +413,119 @@ fn dispatch_once(env: &mut Environment, predicate: MutPtr<i32>, block: MutPtr<Bl
     }
 }
 
+// Dispatch uses the guest Mach clock (nanoseconds), not the host's
+// absolute clock. Reserve zero for NOW and all ones for FOREVER.
+const FOREVER: u64 = u64::MAX;
+
+fn dispatch_time(env: &mut Environment, when: u64, delta: i64) -> u64 {
+    if when == FOREVER {
+        return FOREVER;
+    }
+    let when = if when == 0 {
+        super::mach::time::mach_absolute_time(env)
+    } else {
+        when
+    };
+    assert!(when <= i64::MAX as u64, "unsupported dispatch wall clock");
+    let sum = i128::from(when) + i128::from(delta);
+    if sum > i128::from(i64::MAX) {
+        FOREVER
+    } else {
+        sum.max(1) as u64
+    }
+}
+
+struct Semaphore {
+    permits: i32,
+    initial: i32,
+    waiters: VecDeque<(usize, Option<Instant>)>,
+    granted: Vec<usize>,
+}
+
+impl Semaphore {
+    fn signal(&mut self, now: Instant) -> i32 {
+        while let Some((thread, deadline)) = self.waiters.pop_front() {
+            if deadline.is_some_and(|time| time <= now) {
+                continue;
+            }
+            // Reserve the permit for this waiter before another thread
+            // (including the signaler) can attempt a nonblocking wait.
+            self.granted.push(thread);
+            return 1;
+        }
+        self.permits = self.permits.checked_add(1).expect("semaphore overflow");
+        0
+    }
+}
+
+impl State {
+    pub(crate) fn dispatch_granted(&self, sem: MutVoidPtr, thread: usize) -> bool {
+        self.semaphores[&sem].granted.contains(&thread)
+    }
+}
+
+fn dispatch_semaphore_create(env: &mut Environment, value: i32) -> MutVoidPtr {
+    if value < 0 {
+        return MutVoidPtr::null();
+    }
+    let object = new_queue_object(env, false);
+    let previous = env.libc_state.dispatch.semaphores.insert(object, Semaphore {
+        permits: value,
+        initial: value,
+        waiters: VecDeque::new(),
+        granted: Vec::new(),
+    });
+    assert!(previous.is_none());
+    object
+}
+
+fn dispatch_semaphore_signal(env: &mut Environment, sem: MutVoidPtr) -> i32 {
+    env.libc_state.dispatch.semaphores.get_mut(&sem).unwrap().signal(Instant::now())
+}
+
+fn dispatch_semaphore_wait(env: &mut Environment, sem: MutVoidPtr, timeout: u64) -> i32 {
+    let state = env.libc_state.dispatch.semaphores.get_mut(&sem).unwrap();
+    if state.permits > 0 {
+        state.permits -= 1;
+        return 0;
+    }
+    let deadline = if timeout == FOREVER {
+        None
+    } else {
+        assert!(timeout <= i64::MAX as u64, "unsupported dispatch wall clock");
+        let end = env.startup_time + Duration::from_nanos(timeout);
+        if end <= Instant::now() {
+            return 1;
+        }
+        Some(end)
+    };
+    let thread = env.current_thread;
+    state.waiters.push_back((thread, deadline));
+    dispatch_retain(env, sem);
+    env.yield_thread(ThreadBlock::DispatchSemaphore(sem, deadline));
+    let state = env.libc_state.dispatch.semaphores.get_mut(&sem).unwrap();
+    let result = if let Some(index) = state.granted.iter().position(|id| *id == thread) {
+        state.granted.swap_remove(index);
+        0
+    } else {
+        assert!(deadline.is_some_and(|time| time <= Instant::now()));
+        state.waiters.retain(|(id, _)| *id != thread);
+        1
+    };
+    dispatch_release(env, sem);
+    result
+}
+
 pub const CONSTANTS: ConstantExports = &[(
     "__dispatch_main_q",
     HostConstant::Custom(|env| get_main_queue(env).cast_const()),
 )];
 
 pub const FUNCTIONS: FunctionExports = &[
+    export_c_func!(dispatch_time(_, _)),
+    export_c_func!(dispatch_semaphore_create(_)),
+    export_c_func!(dispatch_semaphore_wait(_, _)),
+    export_c_func!(dispatch_semaphore_signal(_)),
     export_c_func!(dispatch_queue_create(_, _)),
     export_c_func!(dispatch_group_create()),
     export_c_func!(dispatch_get_global_queue(_, _)),
@@ -451,6 +564,61 @@ mod tests {
             }
         }
         panic!("dispatch guest fixture exceeded its yield budget");
+    }
+
+    #[test]
+    fn phase28_semaphore_poll_retain_and_deadline() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        assert!(dispatch_semaphore_create(env, -1).is_null());
+        let sem = dispatch_semaphore_create(env, 1);
+        assert_eq!(dispatch_semaphore_wait(env, sem, FOREVER), 0);
+        assert_ne!(dispatch_semaphore_wait(env, sem, 0), 0);
+        assert_eq!(dispatch_time(env, FOREVER, -10), FOREVER);
+        assert_eq!(dispatch_time(env, i64::MAX as u64, 10), FOREVER);
+        assert_eq!(dispatch_time(env, 4, -9), 1);
+        let expired = dispatch_time(env, 0, i64::MIN);
+        assert_ne!(dispatch_semaphore_wait(env, sem, expired), 0);
+        assert_eq!(dispatch_semaphore_signal(env, sem), 0);
+        dispatch_retain(env, sem);
+        dispatch_release(env, sem);
+        assert!(env.libc_state.dispatch.semaphores.contains_key(&sem));
+        dispatch_release(env, sem);
+        assert!(env.libc_state.dispatch.semaphores.is_empty());
+    }
+
+    #[test]
+    fn phase28_semaphore_signal_reserves_one_permit() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let sem = dispatch_semaphore_create(&mut env, 0);
+        let mut coroutine = corosensei::Coroutine::new(move |yielder, mut env: Environment| {
+            env.with_yielder(yielder, move |env| {
+                assert_eq!(dispatch_semaphore_wait(env, sem, FOREVER), 0);
+            });
+            env
+        });
+        let corosensei::CoroutineResult::Yield(mut env) = coroutine.resume(env) else {panic!()};
+        assert!(matches!(env.threads[0].blocked_by, ThreadBlock::DispatchSemaphore(s, None) if s == sem));
+        assert_eq!(dispatch_semaphore_signal(&mut env, sem), 1);
+        assert!(env.libc_state.dispatch.dispatch_granted(sem, 0));
+        assert_ne!(dispatch_semaphore_wait(&mut env, sem, 0), 0);
+        env.threads[0].blocked_by = ThreadBlock::NotBlocked;
+        let corosensei::CoroutineResult::Return(mut env) = coroutine.resume(env) else {panic!()};
+        assert!(!env.libc_state.dispatch.dispatch_granted(sem, 0));
+        dispatch_release(&mut env, sem);
+        assert!(env.libc_state.dispatch.semaphores.is_empty());
+    }
+
+    #[test]
+    fn phase28_semaphore_expired_waiter_does_not_consume_signal() {
+        let mut state = Semaphore { initial: 0, permits: 0, waiters: VecDeque::new(), granted: vec![] };
+        let now = Instant::now();
+        state.waiters.extend([(1, Some(now)), (2, None), (3, None)]);
+        assert_eq!(state.signal(now), 1);
+        assert_eq!(state.granted, [2]);
+        assert_eq!(state.signal(now), 1);
+        assert_eq!(state.granted, [2, 3]);
+        assert_eq!(state.signal(now), 0);
+        assert_eq!(state.permits, 1);
     }
 
     #[test]

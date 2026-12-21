@@ -261,6 +261,7 @@ pub enum ThreadBlock {
     Mutex(MutexId),
     // Thread is waiting on a semaphore.
     Semaphore(MutPtr<sem_t>),
+    DispatchSemaphore(MutVoidPtr, Option<Instant>),
     // Thread is waiting on a condition variable
     Condition(MutPtr<pthread_cond_t>, Option<Duration>),
     // Thread is waiting for a Mach port receive. The current single-process
@@ -291,6 +292,7 @@ impl std::fmt::Display for ThreadBlock {
                 }
             }
             ThreadBlock::Mutex(ptr) => write!(f, "Blocked on mutex {ptr:?}"),
+            ThreadBlock::DispatchSemaphore(ptr, _) => write!(f, "Waiting for dispatch semaphore {ptr:?}"),
             ThreadBlock::Semaphore(ptr) => write!(f, "Blocked on semaphore {ptr:?}"),
             ThreadBlock::Condition(ptr, _) => write!(f, "Blocked on condition {ptr:?}"),
             ThreadBlock::MachMessageReceive(port) => {
@@ -1733,6 +1735,7 @@ impl Environment {
                         ThreadBlock::NotBlocked => (0, 0),
                         ThreadBlock::Sleeping(_) => (1, 0),
                         ThreadBlock::Mutex(mutex) => (2, *mutex as u32),
+                        ThreadBlock::DispatchSemaphore(pointer, _) => (10, pointer.to_bits()),
                         ThreadBlock::Semaphore(pointer) => (3, pointer.to_bits()),
                         ThreadBlock::Condition(pointer, _) => (4, pointer.to_bits()),
                         ThreadBlock::MachMessageReceive(port) => (9, *port),
@@ -2533,6 +2536,17 @@ impl Environment {
                             self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
                             self.relock_unblocked_mutex_for_thread(thread_id, mutex_id);
                             return thread_id;
+                        }
+                    }
+                    ThreadBlock::DispatchSemaphore(sem, deadline) => {
+                        if self.libc_state.dispatch.dispatch_granted(sem, thread_id)
+                            || deadline.is_some_and(|time| time <= Instant::now())
+                        {
+                            candidate.blocked_by = ThreadBlock::NotBlocked;
+                            return thread_id;
+                        }
+                        if let Some(end) = deadline {
+                            next_awakening = Some(next_awakening.map_or(end, |t| t.min(end)));
                         }
                     }
                     ThreadBlock::Semaphore(sem) => {
