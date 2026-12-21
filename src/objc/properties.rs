@@ -87,6 +87,19 @@ impl ClassHostObject {
     }
 }
 
+fn valid_inline_byte(offset: u32, size: u32, instance_size: u32) -> bool {
+    size == 1 && offset >= 4 && offset < instance_size
+}
+
+#[test]
+fn phase28_unsigned_byte_requires_exact_ivar_storage() {
+    assert!(valid_inline_byte(6, 1, 7));
+    assert!(!valid_inline_byte(6, 1, 6));
+    assert!(!valid_inline_byte(6, 4, 10));
+    assert!(!valid_inline_byte(3, 1, 9));
+    assert!(!valid_inline_byte(u32::MAX, 1, u32::MAX));
+}
+
 fn valid_inline_pair(offset: u32, size: u32, instance_size: u32) -> bool {
     offset >= 4 && size == 8 && offset.checked_add(size).is_some_and(|end| end <= instance_size)
 }
@@ -101,6 +114,17 @@ fn phase28_inline_pair_requires_entire_field_inside_instance() {
 }
 
 impl ObjC {
+    pub(crate) fn checked_inline_byte(&self, mem: &Mem, obj: id, name: &str) -> bool {
+        let Some((ptr, handle)) = self.object_lookup_ivar_metadata(mem, obj, name) else {
+            return false;
+        };
+        let Some(offset) = ptr.to_bits().checked_sub(obj.to_bits()) else {
+            return false;
+        };
+        let class: &ClassHostObject = self.borrow(ObjC::read_isa(obj, mem));
+        !handle.is_null() && valid_inline_byte(offset, mem.read(handle).size, class.instance_size)
+    }
+
     pub(crate) fn checked_inline_pair(&self, mem: &Mem, obj: id, name: &str) -> bool {
         let Some((ptr, handle)) = self.object_lookup_ivar_metadata(mem, obj, name) else {
             return false;

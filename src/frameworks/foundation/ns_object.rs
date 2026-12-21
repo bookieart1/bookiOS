@@ -96,6 +96,11 @@ fn unbox_point(env: &Environment, value: id) -> Option<crate::frameworks::core_g
     }
 }
 
+fn write_unsigned_byte(env: &mut Environment, value: id, field: MutVoidPtr) {
+    let byte: u8 = msg![env; value unsignedCharValue];
+    env.mem.write(field.cast(), byte);
+}
+
 fn write_inline_pair(env: &mut Environment, value: id, field: MutVoidPtr, point: bool) {
     if point {
         let point = unbox_point(env, value).expect("CGPoint ivar requires a matching point value");
@@ -869,6 +874,14 @@ pub const CLASSES: ClassExports = objc_classes! {
         if let Some((ivar_key, (ivar_ptr, ivar_type))) = keys.iter().find_map(|k|
             env.objc.object_lookup_ivar(&env.mem, this, k).map(|field| (k, field))
         ) {
+            if ivar_type == "C" {
+                // An unboxed byte can be the last field of an odd-sized instance.
+                // Never store a whole object pointer into a scalar destination.
+                assert!(is_ns_value && env.objc.checked_inline_byte(&env.mem, this, ivar_key),
+                    "Invalid unsigned byte value or ivar storage");
+                write_unsigned_byte(env, value, ivar_ptr.cast());
+                return;
+            }
             if matches!(ivar_type, "{CGPoint=ff}" | "{CGPoint=\"x\"f\"y\"f}" |
                                    "{CGSize=ff}" | "{CGSize=\"width\"f\"height\"f}") {
                 assert!(is_ns_value && env.objc.checked_inline_pair(&env.mem, this, ivar_key),
@@ -1109,6 +1122,24 @@ forUndefinedKey:(id)key { // NSString*
 mod tests {
     use super::*;
     use crate::objc::release;
+
+    #[test]
+    fn phase28_unsigned_byte_writes_do_not_touch_neighbors() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let data = env.mem.alloc(3);
+        for v in [0u32, 128, 255] {
+            let value: id = msg_class![env; NSNumber numberWithUnsignedInt:v];
+            env.mem.bytes_at_mut(data.cast(), 3).fill(0x5a);
+            write_unsigned_byte(env, value, (data.cast::<u8>() + 1u32).cast());
+            assert_eq!(env.mem.bytes_at(data.cast(), 3), &[0x5a, v as u8, 0x5a]);
+        }
+        () = msg![env; pool drain];
+        env.mem.free(data);
+        env.mem.free(stack);
+    }
 
     #[test]
     fn phase28_size_setter_rejects_unrelated_same_size_boxes() {
