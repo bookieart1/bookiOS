@@ -1037,6 +1037,33 @@ mod dev_246_graphics_state_tests {
     }
 
     #[test]
+    fn phase28_context_arcs_append_to_latest_subpath_and_transform_once() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.calloc(16 * 8);
+        let ctx = CGBitmapContextCreate(env,data,16,8,8,16,Ptr::null(),kCGImageAlphaOnly);
+        CGContextTranslateCTM(env,ctx,4.,0.);
+        CGContextSetRGBFillColor(env,ctx,1.,1.,1.,1.);
+        CGContextMoveToPoint(env,ctx,0.,0.);
+        CGContextMoveToPoint(env,ctx,0.,4.);
+        CGContextAddArcToPoint(env,ctx,0.,8.,8.,8.,4.);
+        let path = env.objc.borrow::<CGContextHostObject>(ctx).path;
+        let current = super::super::cg_path::CGPathGetCurrentPoint(env,path);
+        assert!((current.x-4.).abs()<0.01 && (current.y-8.).abs()<0.01);
+        CGContextAddLineToPoint(env,ctx,8.,8.);
+        CGContextAddLineToPoint(env,ctx,8.,0.);
+        CGContextAddLineToPoint(env,ctx,0.,0.);
+        CGContextClosePath(env,ctx);
+        CGContextFillPath(env,ctx);
+        let bytes=env.mem.bytes_at(data.cast(),16*8);
+        assert_eq!(bytes[4],0);
+        assert!(bytes[9]>245 && bytes[4*16+5]>245);
+        assert_eq!(bytes[4*16+2],0);
+        assert_eq!(bytes[4*16+13],0);
+        CGContextRelease(env,ctx);
+        env.mem.free(data);
+    }
+
+    #[test]
     fn phase28_line_width_survives_nested_graphics_states() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let data = env.mem.alloc(16);
@@ -1412,48 +1439,36 @@ fn CGContextSetStrokeColorWithColor(
     CGContextSetRGBStrokeColor(env, context, r, g, b, a)
 }
 
+// Store all segments in user space. The renderer transforms the whole
+// path when filling, clipping or stroking it.
+fn writable_path(env: &mut Environment, context: CGContextRef) -> CGMutablePathRef {
+    if env.objc.borrow::<CGContextHostObject>(context).path.is_null() {
+        CGContextBeginPath(env, context);
+    }
+    env.objc.borrow::<CGContextHostObject>(context).path
+}
+
 fn CGContextMoveToPoint(env: &mut Environment, context: CGContextRef, x: CGFloat, y: CGFloat) {
-    log_dbg!("CGContextMoveToPoint({:?}, {}, {})", context, x, y);
-
-    let host_obj = if env
-        .objc
-        .borrow_mut::<CGContextHostObject>(context)
-        .path
-        .is_null()
-    {
-        CGPathCreateMutable(env)
-    } else {
-        env.objc.borrow_mut::<CGContextHostObject>(context).path
-    };
-
-    env.objc
-        .borrow_mut::<CGMutablePathHostObject>(host_obj)
-        .path_elements
-        .insert(
-            0,
-            CGPathElement {
-                points: vec![CGPoint { x, y }],
-                r#type: kCGPathElementMoveToPoint,
-            },
-        );
-
-    env.objc.borrow_mut::<CGContextHostObject>(context).path = host_obj;
+    let path = writable_path(env, context);
+    super::cg_path::CGPathMoveToPoint(env, path, ConstPtr::null(), x, y);
 }
 
 fn CGContextAddLineToPoint(env: &mut Environment, context: CGContextRef, x: CGFloat, y: CGFloat) {
-    log_dbg!("CGContextAddLineToPoint({:?}, {}, {})", context, x, y);
+    let path = writable_path(env, context);
+    super::cg_path::CGPathAddLineToPoint(env, path, ConstPtr::null(), x, y);
+}
 
-    let host_obj = env.objc.borrow_mut::<CGContextHostObject>(context).path;
-
-    env.objc
-        .borrow_mut::<CGMutablePathHostObject>(host_obj)
-        .path_elements
-        .push(CGPathElement {
-            points: vec![CGPoint { x, y }],
-            r#type: kCGPathElementAddLineToPoint,
-        });
-
-    env.objc.borrow_mut::<CGContextHostObject>(context).path = host_obj;
+fn CGContextAddArcToPoint(
+    env: &mut Environment,
+    context: CGContextRef,
+    x1: CGFloat,
+    y1: CGFloat,
+    x2: CGFloat,
+    y2: CGFloat,
+    radius: CGFloat,
+) {
+    let path = writable_path(env, context);
+    super::cg_path::CGPathAddArcToPoint(env, path, ConstPtr::null(), x1, y1, x2, y2, radius);
 }
 
 fn CGContextClosePath(env: &mut Environment, context: CGContextRef) {
@@ -1692,6 +1707,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGContextSetLineWidth(_, _)),
     export_c_func!(CGContextMoveToPoint(_, _, _)),
     export_c_func!(CGContextAddLineToPoint(_, _, _)),
+    export_c_func!(CGContextAddArcToPoint(_, _, _, _, _, _)),
     export_c_func!(CGContextClosePath(_)),
     export_c_func!(CGContextAddPath(_, _)),
     export_c_func!(CGContextStrokePath(_)),
