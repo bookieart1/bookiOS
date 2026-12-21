@@ -880,6 +880,14 @@ pub fn get_animation_start_time(
         .started_at
 }
 
+pub(super) fn interrupt_ui_group(env: &mut Environment, animation: id) {
+    let state = env.objc.borrow::<CAAnimationHostObject>(animation);
+    if !state.stopped && state.delegate != nil {
+        let delegate = state.delegate;
+        crate::frameworks::uikit::ui_view::interrupt_animation_group(env, delegate);
+    }
+}
+
 pub fn get_animation_stopped(env: &mut Environment, animation: id) -> &mut bool {
     &mut env
         .objc

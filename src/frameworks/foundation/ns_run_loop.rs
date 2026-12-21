@@ -645,6 +645,7 @@ pub(crate) fn run_with_timer_mode(
 
         // We want to process those only on the main run loop
         if is_main_run_loop {
+            uikit::ui_view::complete_animations(env);
             crate::frameworks::game_kit::complete_pending(env);
             let next_due = uikit::handle_events(env);
             limit_sleep_time(&mut sleep_until, next_due);

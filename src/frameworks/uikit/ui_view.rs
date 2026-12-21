@@ -42,7 +42,11 @@ use crate::frameworks::core_graphics::cg_context::{CGContextClearRect, CGContext
 use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::{from_rust_string, get_static_str, to_rust_string};
 use crate::frameworks::foundation::{ns_array, NSInteger, NSTimeInterval, NSUInteger};
-use crate::mem::{ConstVoidPtr, GuestUSize};
+use crate::abi::CallFromHost;
+use crate::libc::dispatch::{
+    copy_block_for_later, dispose_copied_block, invoke_block_synchronously, BlockLiteral, CopiedBlock,
+};
+use crate::mem::{ConstVoidPtr, GuestUSize, MutPtr};
 use crate::objc::{
     autorelease, id, msg, msg_class, msg_send, nil, objc_classes, release, retain,
     todo_objc_setter, Class, ClassExports, HostObject, NSZonePtr, ObjC, SEL,
@@ -85,6 +89,7 @@ pub struct State {
     pub animation_block_count: usize,
     /// Set by `+[UIView setAnimationsEnabled:NO]`.
     pub animations_disabled: bool,
+    completions: VecDeque<(CopiedBlock, bool)>,
     /// Last UIKit lifecycle mutations. This is diagnostic-only, bounded, and
     /// intentionally stores no strong object references.
     recent_view_transitions: VecDeque<ViewTransitionDiagnostic>,
@@ -465,6 +470,83 @@ fn resize_children(env: &mut Environment, this: id, old: CGSize, new: CGSize) {
         release(env, child);
     }
 }
+// Keep a single copy of the guest completion, even if multiple layer
+// properties animate. The animation bodies themselves run synchronously.
+#[derive(Default)]
+struct AnimationGroup {
+    pending: usize,
+    interrupted: bool,
+    completion: Option<CopiedBlock>,
+}
+impl HostObject for AnimationGroup {}
+
+fn finish_group(env: &mut Environment, group: id, finished: bool) {
+    let state = env.objc.borrow_mut::<AnimationGroup>(group);
+    if state.completion.is_none() {
+        return;
+    }
+    state.interrupted |= !finished;
+    if state.pending > 0 {
+        state.pending -= 1;
+    }
+    if state.pending == 0 {
+        let result = (state.completion.take().unwrap(), !state.interrupted);
+        env.framework_state.uikit.ui_view.completions.push_back(result);
+    }
+}
+
+/// Drain a snapshot only. Completion blocks may themselves enqueue animations.
+pub(crate) fn complete_animations(env: &mut Environment) {
+    let pending = std::mem::take(&mut env.framework_state.uikit.ui_view.completions);
+    for (copy, finished) in pending {
+        let block = copy.block();
+        let invoke = env.mem.read(block).invoke;
+        assert_ne!(invoke.addr_without_thumb_bit(), 0);
+        () = invoke.call_from_host(env, (block.cast_void(), finished));
+        dispose_copied_block(env, copy);
+    }
+}
+
+fn animate(
+    env: &mut Environment,
+    duration: NSTimeInterval,
+    animations: MutPtr<BlockLiteral>,
+    completion: MutPtr<BlockLiteral>,
+) {
+    let copy = (!completion.is_null()).then(|| copy_block_for_later(env, completion));
+    () = msg_class![env; UIView beginAnimations:nil context:(ConstVoidPtr::null())];
+    if duration > 0.0 && !env.framework_state.uikit.ui_view.animations_disabled {
+        () = msg_class![env; UIView setAnimationDuration:duration];
+    } else {
+        () = msg_class![env; CATransaction setDisableActions:true];
+    }
+    if !animations.is_null() {
+        invoke_block_synchronously(env, animations);
+    }
+    if let Some(copy) = copy {
+        let transaction = ca_transaction::ThreadLocalState::get_current_transaction(env).unwrap();
+        let changes = transaction.get_animations();
+        if changes.is_empty() || transaction.disables_actions() {
+            env.framework_state.uikit.ui_view.completions.push_back((copy, true));
+        } else {
+            let group: id = msg_class![env; _touchHLE_UIView_BlockGroup new];
+            let state = env.objc.borrow_mut::<AnimationGroup>(group);
+            state.pending = changes.len();
+            state.completion = Some(copy);
+            let key = get_static_str(env, "_touchHLE_UIView_BlockGroup");
+            () = msg_class![env; CATransaction setValue:group forKey:key];
+            release(env, group);
+        }
+    }
+    () = msg_class![env; UIView commitAnimations];
+}
+
+pub(crate) fn interrupt_animation_group(env: &mut Environment, group: id) {
+    if env.objc.get_host_object(group).is_some_and(|h| h.as_any().is::<AnimationGroup>()) {
+        finish_group(env, group, false);
+    }
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -601,6 +683,17 @@ pub const CLASSES: ClassExports = objc_classes! {
     () = msg_class![env; CATransaction setValue:value forKey:(get_static_str(env, touchHLE_kCATransactionAnimationDidStopSelector))];
 }
 
++ (())animateWithDuration:(NSTimeInterval)duration
+               animations:(MutPtr<BlockLiteral>)animations {
+    animate(env, duration, animations, MutPtr::null());
+}
+
++ (())animateWithDuration:(NSTimeInterval)duration
+               animations:(MutPtr<BlockLiteral>)animations
+               completion:(MutPtr<BlockLiteral>)completion {
+    animate(env, duration, animations, completion);
+}
+
 + (())beginAnimations:(id)animation_id // NSString*
               context:(ConstVoidPtr)context {
     log_dbg!("[UIView beginAnimations:{:?} context:{:?}]", animation_id, context);
@@ -636,7 +729,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         // Even if the animation block is committed with no animations,
         // we still proceed so the delegate gets called
         let animation_delegate = if delegate == nil {
-            nil
+            let key = get_static_str(env, "_touchHLE_UIView_BlockGroup");
+            let group: id = msg_class![env; CATransaction valueForKey:key];
+            if group != nil { retain(env, group); }
+            group
         } else {
             let animation_delegate = msg_class![env; _touchHLE_UIView_AnimationDelegate new];
             () = msg![env; animation_delegate setDelegate:delegate];
@@ -1580,6 +1676,25 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (CGFloat)contentScaleFactor {
     let layer: id = msg![env; this layer];
     msg![env; layer contentsScale]
+}
+
+@end
+
+@implementation _touchHLE_UIView_BlockGroup: NSObject
+
++ (id)alloc {
+    env.objc.alloc_object(this, Box::<AnimationGroup>::default(), &mut env.mem)
+}
+
+- (())animationDidStop:(id)_animation finished:(bool)finished {
+    finish_group(env, this, finished);
+}
+
+- (())dealloc {
+    if let Some(copy) = env.objc.borrow_mut::<AnimationGroup>(this).completion.take() {
+        env.framework_state.uikit.ui_view.completions.push_back((copy, false));
+    }
+    env.objc.dealloc_object(this, &mut env.mem)
 }
 
 @end

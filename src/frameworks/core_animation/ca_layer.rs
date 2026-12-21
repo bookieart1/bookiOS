@@ -316,6 +316,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     } = env.objc.borrow_mut(this);
     let sublayers = std::mem::take(sublayers);
 
+    let host = env.objc.borrow_mut::<CALayerHostObject>(this);
+    let anonymous = std::mem::take(&mut host.anonymous_animations);
+    for animation in anonymous {
+        super::ca_animation::interrupt_ui_group(env, animation);
+        release(env, animation);
+    }
+
     if drawable_properties != nil {
         release(env, drawable_properties);
     }
@@ -1006,6 +1013,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         .chain(host_obj.anonymous_animations.drain())
         .collect();
     for anim in animations {
+        super::ca_animation::interrupt_ui_group(env, anim);
         release(env, anim);
     }
 }

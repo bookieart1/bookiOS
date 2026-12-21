@@ -454,6 +454,76 @@ mod tests {
     }
 
     #[test]
+    fn phase28_animation_block_lifetime_and_cancellation() {
+        use crate::objc::{id, msg, msg_class, release, SEL};
+        use crate::frameworks::uikit::ui_view::complete_animations;
+        with_guest_test(|env| {
+            let pool: id = msg_class![env; NSAutoreleasePool new];
+            let view: id = msg_class![env; UIView new];
+            let layer: id = msg![env; view layer];
+            let out = env.mem.alloc_and_write(9u32);
+            let descriptor = env.mem.alloc(8).cast::<u32>();
+            env.mem.write(descriptor, 0);
+            env.mem.write(descriptor + 1, 24);
+            let invoke = env.mem.alloc(12).cast::<u32>();
+            for (i, ins) in [0xe5902014u32, 0xe5821000, 0xe12fff1e].into_iter().enumerate() {
+                env.mem.write(invoke + i as u32, ins);
+            }
+            let completion = env.mem.alloc(24).cast::<BlockLiteral>();
+            env.mem.write(completion, BlockLiteral {
+                _isa: MutVoidPtr::null(), _flags: 0, _reserved: 0,
+                invoke: GuestFunction::from_addr_with_thumb_bit(invoke.to_bits()),
+                _descriptor: descriptor.cast_void(),
+            });
+            env.mem.write(completion.cast::<u32>() + 5, out.to_bits());
+            // The body tail-calls objc_msgSend(view, @selector(setAlpha:), 0.5).
+            let send = env.dyld.create_proc_address(&mut env.mem, &mut env.cpu, "_objc_msgSend").unwrap();
+            let sel = env.objc.lookup_selector("setAlpha:").unwrap();
+            let body = env.mem.alloc(36).cast::<BlockLiteral>();
+            let code = env.mem.alloc(20).cast::<u32>();
+            for (i, word) in [0xe5901018u32,0xe590201c,0xe590c020,0xe5900014,0xe12fff1c].into_iter().enumerate() {
+                env.mem.write(code + i as u32, word);
+            }
+            env.mem.write(body, BlockLiteral {
+                _isa: MutVoidPtr::null(), _flags: 0, _reserved: 0,
+                invoke: GuestFunction::from_addr_with_thumb_bit(code.to_bits()),
+                _descriptor: MutVoidPtr::null(),
+            });
+            let args = body.cast::<u32>();
+            env.mem.write(args + 5, view.to_bits());
+            env.mem.write((args + 6).cast::<SEL>(), sel);
+            env.mem.write(args + 7, 0.5f32.to_bits());
+            env.mem.write(args + 8, send.addr_with_thumb_bit());
+            () = msg_class![env; UIView animateWithDuration:0.0f64 animations:body completion:completion];
+            let alpha: f32 = msg![env; view alpha];
+            assert_eq!(alpha, 0.5);
+            assert_eq!(env.mem.read(out),9);
+            // The original stack capture is no longer valid.
+            env.mem.write(completion.cast::<u32>() + 5, 0);
+            complete_animations(env);
+            assert_eq!(env.mem.read(out),1);
+            env.mem.write(completion.cast::<u32>() + 5,out.to_bits());
+            env.mem.write(out,9);
+            env.mem.write(args + 7, 0.75f32.to_bits());
+            () = msg_class![env; UIView animateWithDuration:1.0f64 animations:body completion:completion];
+            complete_animations(env);
+            assert_eq!(env.mem.read(out),9);
+            () = msg![env; layer removeAllAnimations];
+            complete_animations(env);
+            assert_eq!(env.mem.read(out),0);
+            env.mem.write(out,9);
+            complete_animations(env);
+            assert_eq!(env.mem.read(out),9);
+            assert_eq!(env.framework_state.uikit.ui_view.animation_block_count,0);
+            release(env,view);
+            release(env,pool);
+            for ptr in [body.cast_void(),code.cast_void(),invoke.cast_void(),completion.cast_void(),descriptor.cast_void(),out.cast_void()] {
+                env.mem.free(ptr);
+            }
+        });
+    }
+
+    #[test]
     fn development_255_dispatch_global_queue_lifetime_contract() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let default = dispatch_get_global_queue(&mut env, 0, 0);
