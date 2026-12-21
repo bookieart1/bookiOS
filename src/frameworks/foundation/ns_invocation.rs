@@ -145,12 +145,13 @@ fn record_invocation_state(
     );
 }
 
-/// Handle only void sends with at most two words of explicit arguments.
+/// Forward at most three one-word arguments for a void send. An existing single CGPoint uses r2 and r3.
 /// Capture r2 and r3 before any nested message. A missing or unsupported
 /// signature falls through to the original strict dispatch failure.
 pub(crate) fn try_forward_void(env: &mut crate::Environment, receiver: id, sel: SEL) -> bool {
     use crate::objc::msg_class;
-    let args = [env.cpu.regs()[2], env.cpu.regs()[3]];
+    let sp = env.cpu.regs()[Cpu::SP];
+    let mut args = [env.cpu.regs()[2], env.cpu.regs()[3], 0];
     let sig: id = msg![env; receiver methodSignatureForSelector:sel];
     if sig == nil {
         return false;
@@ -160,7 +161,7 @@ pub(crate) fn try_forward_void(env: &mut crate::Environment, receiver: id, sel: 
         return false;
     }
     let n: NSUInteger = msg![env; sig numberOfArguments];
-    if !(2..=4).contains(&n)
+    if !(2..=5).contains(&n)
         || sel.as_str(&env.mem).matches(':').count() != (n - 2) as usize
     {
         return false;
@@ -176,18 +177,24 @@ pub(crate) fn try_forward_void(env: &mut crate::Environment, receiver: id, sel: 
                 point = true;
                 true
             }
-            _ => matches!(kind, b"i" | b"I" | b"@" | b":" | b"f"),
+            _ => matches!(kind, b"i" | b"I" | b"@" | b":" | b"f" | b"c"),
         };
         if !supported {
             return false;
         }
+    }
+    // Signature discovery can change the live registers. Read through
+    // the original stack pointer only for a validated fifth parameter.
+    // The caller's slot must not be consulted after forwarding returns.
+    if n == 5 {
+        args[2] = env.mem.read(ConstPtr::from_bits(sp));
     }
     let inv: id = msg_class![env; NSInvocation invocationWithMethodSignature:sig];
     () = msg![env; inv setTarget:receiver];
     () = msg![env; inv setSelector:sel];
     for i in 2..n {
         let slot: MutVoidPtr = if point {
-            env.mem.alloc_and_write(CGPoint::from_regs(&args)).cast()
+            env.mem.alloc_and_write(CGPoint::from_regs(&args[..2])).cast()
         } else {
             env.mem.alloc_and_write(args[(i - 2) as usize]).cast()
         };
@@ -647,6 +654,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 #[cfg(test)]
 thread_local! {
+    static DELAYED: std::cell::Cell<Option<id>> = const { std::cell::Cell::new(None) };
     static RECEIVED: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
@@ -654,6 +662,12 @@ thread_local! {
 pub const FORWARD_TEST_CLASSES: ClassExports = objc_classes! {
 (env, this, _cmd);
 @implementation PhaseFiveSink: NSObject
+- (())recordObject:(id)obj flag:(u8)flag time:(i32)time {
+    assert_ne!(obj,nil);
+    assert!(env.objc.get_host_object(obj).is_some());
+    assert_eq!(flag,1);
+    RECEIVED.with(|result| result.set(Some(time)));
+}
 - (())recordSizeWith:(id)a other:(id)b size:(CGSize)size first:(i32)first second:(i32)second flag:(u8)flag {
     assert_eq!((a, b), (this, nil));
     assert_eq!((size.width, size.height), (84.0, -7.25));
@@ -687,6 +701,8 @@ pub const FORWARD_TEST_CLASSES: ClassExports = objc_classes! {
 - (id)methodSignatureForSelector:(SEL)sel {
     let encoding: &[u8] = match sel.as_str(&env.mem) {
         "recordNumber:" => b"v12@0:4i8",
+        "recordObject:flag:time:" => b"v20@0:4@8c12i16",
+        "unsupported:flag:time:" => b"v24@0:4@8c12d16",
         "recordPoint:" => b"v16@0:4{CGPoint=ff}8",
         "hitPoint:" => b"i16@0:4{CGPoint=ff}8",
         _ => return nil,
@@ -705,6 +721,14 @@ pub const FORWARD_TEST_CLASSES: ClassExports = objc_classes! {
     let retained: bool = msg![env; invocation argumentsRetained];
     assert!(retained);
     let target: id = crate::objc::msg_class![env; PhaseFiveSink new];
+    let selector: SEL = msg![env; invocation selector];
+    if selector.as_str(&env.mem) == "recordObject:flag:time:" {
+        () = msg![env; invocation setTarget:target];
+        release(env,target);
+        retain(env,invocation);
+        DELAYED.with(|p| assert!(p.replace(Some(invocation)).is_none()));
+        return;
+    }
     () = msg![env; invocation invokeWithTarget:target];
     release(env, target);
 }
@@ -867,5 +891,43 @@ fn phase26_size_stack_with_two_objects_integers_and_byte() {
     assert_eq!(RECEIVED.with(|r| r.take()), Some(70));
     release(env, inv);
     env.cpu.regs_mut()[Cpu::SP] = 0;
+    env.mem.free(stack);
+}
+
+#[test]
+fn phase28_delayed_forwarding_owns_object_byte_and_first_stack_word() {
+    use crate::objc::msg_class;
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10008);
+    let sp = stack.to_bits()+0x10000;
+    env.cpu.regs_mut()[Cpu::SP] = sp;
+    let pool:id = msg_class![env; NSAutoreleasePool new];
+    let proxy:id = msg_class![env; PhaseFiveProxy new];
+    let obj:id = msg_class![env; NSObject new];
+    let selector = env.objc.register_host_selector("recordObject:flag:time:".into(), &mut env.mem);
+    let unsupported = env.objc.register_host_selector("unsupported:flag:time:".into(), &mut env.mem);
+    assert!(!try_forward_void(env,proxy,unsupported));
+    RECEIVED.with(|v|v.set(None));
+    env.cpu.regs_mut()[2]=obj.to_bits();
+    env.cpu.regs_mut()[3]=0xaabbcc01;
+    env.mem.write(MutPtr::from_bits(sp),-12345i32);
+    objc_msgSend(env,proxy,selector);
+    assert_eq!(env.cpu.regs()[Cpu::SP],sp);
+    env.mem.write(MutPtr::from_bits(sp),666i32);
+    release(env,obj);
+    release(env,proxy);
+    release(env,pool);
+    assert!(env.objc.get_host_object(proxy).is_none());
+    assert!(env.objc.get_host_object(obj).is_some());
+    assert_eq!(RECEIVED.with(|v|v.get()),None);
+    let pool:id = msg_class![env; NSAutoreleasePool new];
+    let inv = DELAYED.with(|v|v.take().unwrap());
+    ()=msg![env; inv invoke];
+    assert_eq!(RECEIVED.with(|v|v.get()),Some(-12345));
+    assert_eq!(env.cpu.regs()[Cpu::SP],sp);
+    release(env,inv);
+    release(env,pool);
+    assert!(env.objc.get_host_object(obj).is_none());
+    env.cpu.regs_mut()[Cpu::SP]=0;
     env.mem.free(stack);
 }
