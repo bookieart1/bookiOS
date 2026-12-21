@@ -35,7 +35,136 @@ pub struct SymphoniaDecodedToPcm {
     pub compressed_format: Option<CompressedFormat>,
 }
 
+// Symphonia's packet reader assumes whole ADPCM blocks, but some old
+// game effects end with just part of a block. Decode its actual duration.
+// Restrict this path to the coefficient table supported by the decoder.
+fn ms_wave(bytes: &[u8]) -> Option<Result<SymphoniaDecodedToPcm, ()>> {
+    if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" {
+        return None;
+    }
+    let word = |s: &[u8]| u16::from_le_bytes([s[0], s[1]]);
+    let dword = |s: &[u8]| u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+    let mut chunks = bytes.get(12..8usize.checked_add(dword(&bytes[4..]) as usize)?)?;
+    let (mut fmt, mut fact, mut data) = (None, None, None);
+    while chunks.len() >= 8 {
+        let n = dword(&chunks[4..]) as usize;
+        let body = chunks.get(8..8usize.checked_add(n)?)?;
+        match &chunks[..4] {
+            b"fmt " => fmt = Some(body),
+            b"fact" if n >= 4 => fact = Some(dword(body)),
+            b"data" => data = Some(body),
+            _ => {}
+        }
+        if chunks.len() == 8 + n { break; }
+        // Some encoders put LIST directly after an odd-sized data chunk.
+        // Only skip the RIFF pad when present. Still validate the LIST
+        // length on the next iteration and never decode metadata as audio.
+        let tail = &chunks[8 + n..];
+        let unpadded = &chunks[..4] == b"data" && tail.starts_with(b"LIST");
+        chunks = tail.get(if unpadded { 0 } else { n & 1 }..)?;
+    }
+    let fmt = fmt?;
+    if fmt.len() < 2 || word(fmt) != 2 { return None; }
+    let data = data?;
+    Some((|| {
+        use symphonia::core::codecs::audio::well_known::CODEC_ID_ADPCM_MS;
+        const COEFFS: [i16; 14] = [256,0,512,-256,0,0,192,64,240,0,460,-208,392,-232];
+        if fmt.len() < 50 || word(&fmt[14..]) != 4 || word(&fmt[16..]) != 32
+            || word(&fmt[20..]) != 7
+            || !fmt[22..50].chunks_exact(2).map(|s| word(s) as i16).eq(COEFFS) {
+            return Err(());
+        }
+        let channels = word(&fmt[2..]) as usize;
+        let sample_rate = dword(&fmt[4..]);
+        let align = word(&fmt[12..]) as usize;
+        let frames = word(&fmt[18..]) as usize;
+        if !(1..=2).contains(&channels) || sample_rate == 0 || align < 7 * channels
+            || frames != 2 + (align - 7 * channels) * 2 / channels || data.is_empty() {
+            return Err(());
+        }
+        let mut params = AudioCodecParameters::new();
+        params.for_codec(CODEC_ID_ADPCM_MS)
+            .with_sample_rate(sample_rate)
+            .with_channels(Channels::Positioned(if channels == 1 {
+                Position::FRONT_CENTER
+            } else {
+                Position::FRONT_LEFT | Position::FRONT_RIGHT
+            }))
+            .with_frames_per_block(frames as u64)
+            .with_max_frames_per_packet(frames as u64);
+        let mut decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(&params, &Default::default()).map_err(|_| ())?;
+        let mut bytes = Vec::new();
+        let mut tmp = Vec::new();
+        for block in data.chunks(align) {
+            if block.len() < 7 * channels { return Err(()); }
+            let valid = 2 + (block.len() - 7 * channels) * 2 / channels;
+            let mut packet = block.to_vec();
+            packet.resize(align, 0);
+            let packet = Packet::new(0, Timestamp::ZERO, Duration::new(frames as u64), packet);
+            let audio = decoder.decode(&packet).map_err(|_| ())?;
+            tmp.clear();
+            audio.copy_bytes_to_vec_interleaved_as::<i16>(&mut tmp);
+            bytes.extend_from_slice(tmp.get(..valid * channels * 2).ok_or(())?);
+        }
+        if let Some(n) = fact.filter(|&n| n != 0) {
+            let n = (n as usize).checked_mul(channels * 2).ok_or(())?;
+            if n > bytes.len() { return Err(()); }
+            bytes.truncate(n);
+        }
+        Ok(SymphoniaDecodedToPcm {
+            bytes, sample_rate, channels: channels as u32, compressed_format: None,
+        })
+    })())
+}
+
+#[test]
+fn phase28_ms_wave_short_tail_stereo_order_and_invalid_predictor() {
+    fn fixture(channels: u16, align: u16, frames: u16, samples: &[u8]) -> Vec<u8> {
+        let mut wav = b"RIFF0000WAVEfmt ".to_vec();
+        wav.extend(50u32.to_le_bytes());
+        for n in [2, channels, 22050, 0, 11025, 0, align, 4, 32, frames, 7] {
+            wav.extend(n.to_le_bytes());
+        }
+        for n in [256i16,0,512,-256,0,0,192,64,240,0,460,-208,392,-232] {
+            wav.extend(n.to_le_bytes());
+        }
+        wav.extend(b"data");
+        wav.extend((samples.len() as u32).to_le_bytes());
+        wav.extend(samples);
+        let size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&size.to_le_bytes());
+        wav
+    }
+    let mono = fixture(1, 512, 1012, &[0,16,0,2,0,1,0,0x1f]);
+    let pcm = decode_symphonia_to_pcm(Cursor::new(mono.clone())).unwrap();
+    assert_eq!(pcm.bytes, [1,0,2,0,18,0,2,0]);
+    for padded in [false, true] {
+        let mut odd = fixture(1, 512, 1012, &[0,16,0,2,0,1,0]);
+        if padded { odd.push(0); }
+        odd.extend_from_slice(b"LIST\x04\0\0\0INFO");
+        let size = (odd.len() - 8) as u32;
+        odd[4..8].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(ms_wave(&odd).unwrap().unwrap().bytes, [1,0,2,0]);
+        odd.pop();
+        assert!(ms_wave(&odd).is_none());
+    }
+    let mut corrupt = mono.clone();
+    corrupt[78] = 7;
+    assert!(ms_wave(&corrupt).unwrap().is_err());
+    let mut bad_table = mono;
+    bad_table[43] = 0;
+    assert!(ms_wave(&bad_table).unwrap().is_err());
+    let stereo = fixture(2, 16, 4, &[0,0,16,0,16,0,4,0,5,0,2,0,3,0,0x11,0xff]);
+    let pcm = ms_wave(&stereo).unwrap().unwrap();
+    assert_eq!(pcm.channels, 2);
+    assert_eq!(pcm.bytes, [2,0,3,0,4,0,5,0,20,0,21,0,4,0,5,0]);
+}
+
 pub fn decode_symphonia_to_pcm(file: Cursor<Vec<u8>>) -> Result<SymphoniaDecodedToPcm, ()> {
+    if let Some(result) = ms_wave(file.get_ref()) {
+        return result;
+    }
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
     // If this failed, the container format is not supported.
