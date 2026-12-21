@@ -498,6 +498,16 @@ impl AudioFile {
             if spec.sample_format == hound::SampleFormat::Int
                 && matches!(spec.bits_per_sample, 8 | 16)
             {
+                // Hound accepts some stale data lengths at open, then fails
+                // halfway through the first read. Use the same complete-frame
+                // fallback as rejected headers only for a proven short payload.
+                let declared = u64::from(reader.len()) * u64::from(spec.bits_per_sample / 8);
+                let start = reader.into_inner().position();
+                if declared > (bytes.len() as u64).saturating_sub(start) {
+                    return riff_pcm_to_pcm16(&bytes)
+                        .map(AudioFileInner::Symphonia)
+                        .ok_or(AudioFileOpenError::FileDecodeError);
+                }
                 let reader = hound::WavReader::new(Cursor::new(bytes)).unwrap();
                 Ok(AudioFileInner::Wave(reader))
             } else {
@@ -809,6 +819,22 @@ mod tests {
         let mut sample = [0; 2];
         assert_eq!(file.read_bytes(0, &mut sample), Ok(2));
         assert_eq!(i16::from_le_bytes(sample), 0x1234);
+    }
+
+    #[test]
+    fn phase28_wav_bounded_data_and_partial_frame() {
+        let mut bytes = b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x22\x56\0\0\x88\x58\x01\0\x04\0\x10\0data\x08\0\0\0".to_vec();
+        bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        for len in [8usize, 7, 4] {
+            let mut file = AudioFile::read_from_vec(bytes[..44+len].to_vec()).unwrap();
+            let expected = len / 4 * 4;
+            assert_eq!(file.byte_count(), expected as u64);
+            let mut buf = [99; 8];
+            assert_eq!(file.read_bytes(0, &mut buf), Ok(expected));
+            assert_eq!(&buf[..expected], &bytes[44..44+expected]);
+            assert!(buf[expected..].iter().all(|&x| x == 99));
+            assert_eq!(file.read_bytes(expected as u64, &mut buf), Ok(0));
+        }
     }
 
     #[test]
