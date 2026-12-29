@@ -832,7 +832,11 @@ unsafe fn composite_layer_recursive(
             // No special handling for opacity is needed here: the alpha channel
             // on an image is meaningful and won't be ignored.
             upload_rgba8_pixels(gles.as_mut(), image.pixels(), image.dimensions());
-        } else if let Some(cg_context) = host_obj.cg_context {
+        } else if let Some(cg_context) = host_obj.cg_context.filter(|_| {
+            // A view can acquire a backing context before its first GL present.
+            // Do not overwrite the submitted drawable with that fallback bitmap.
+            host_obj.presented_pixels.is_none()
+        }) {
             // Make sure this is in sync with the code in ca_layer.rs that
             // sets up the context!
             let (width, height, data) = cg_bitmap_context::get_data(&env.objc, cg_context);

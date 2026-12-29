@@ -249,8 +249,11 @@ fn perform_selector_on_thread(
         wait
     );
 
-    let thread_id = thread_id_for_ns_thread(env, thread)
-        .expect("performSelector:onThread: target NSThread has not been started");
+    let Some(thread_id) = thread_id_for_ns_thread(env, thread) else {
+        assert!(!wait, "cannot wait synchronously on an unstarted NSThread");
+        super::ns_thread::queue_before_start(env, thread, receiver, sel, arg);
+        return;
+    };
     if wait && thread_id == env.current_thread {
         if sel.as_str(&env.mem).ends_with(':') {
             () = msg_send_no_type_checking(env, (receiver, sel, arg));
@@ -276,7 +279,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 @implementation NSObject
 
 + (id)alloc {
-    msg![env; this allocWithZone:(MutVoidPtr::null())]
+    let obj: id = msg![env; this allocWithZone:(MutVoidPtr::null())];
+    obj
 }
 + (id)allocWithZone:(NSZonePtr)_zone { // struct _NSZone*
     log_dbg!("[{:?} allocWithZone:]", this);
@@ -435,6 +439,11 @@ pub const CLASSES: ClassExports = objc_classes! {
             env.objc.mark_dealloc_call(this, env.current_thread, true);
             () = msg![env; this dealloc];
             env.objc.mark_dealloc_call(this, env.current_thread, false);
+            // Some framework classes free their host object directly and
+            // never call NSObject.dealloc. Do not detach from a live pool.
+            if env.objc.get_host_object(this).is_none() {
+                crate::objc::objc_removeAssociatedObjects(env, this);
+            }
         }
     }
 }
@@ -453,10 +462,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     if env.options.objc_cxx_members {
         crate::objc::destroy_object_members(env, this);
     }
+    crate::objc::objc_removeAssociatedObjects(env, this);
     ns_key_value_observing::forget_object(env, this);
     env.objc.dealloc_object(this, &mut env.mem)
 }
 
+- (id)self {
+    this
+}
 - (Class)class {
     ObjC::read_isa(this, &env.mem)
 }
@@ -501,6 +514,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 // TODO: localized description methods also? (not sure if NSObject has them)
+
+// Objective-C allocations use the default guest heap.
+- (NSZonePtr)zone {
+    crate::libc::malloc::NSDefaultMallocZone(env).cast()
+}
 
 // Helper for NSCopying
 - (id)copy {
@@ -1120,12 +1138,38 @@ forUndefinedKey:(id)key { // NSString*
 
 @end
 
+// The literal's isa must participate in NSObject category dispatch and
+// signature lookup. Ownership is still handled by the Blocks runtime.
+@implementation NSBlock: NSObject
+@end
+@implementation __NSStackBlock__: NSBlock
+@end
+@implementation __NSGlobalBlock__: NSBlock
+@end
+@implementation __NSMallocBlock__: NSBlock
+@end
+
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::objc::release;
+
+    #[test]
+    fn phase28_instance_self_preserves_identity_and_ownership() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let obj: id = msg_class![env; NSMutableArray new];
+        let before: NSUInteger = msg![env; obj retainCount];
+        let same: id = msg![env; obj self];
+        let after: NSUInteger = msg![env; obj retainCount];
+        assert_eq!(same, obj);
+        assert_eq!(before, after);
+        let cls: id = msg_class![env; NSMutableArray class];
+        let same_class: id = msg_class![env; NSMutableArray self];
+        assert_eq!(same_class, cls);
+        release(env, obj);
+    }
 
     #[test]
     fn phase28_unsigned_byte_writes_do_not_touch_neighbors() {
@@ -1316,6 +1360,20 @@ mod tests {
         release(env, key);
         release(env, target);
         release(env, source);
+    }
+
+    #[test]
+    fn phase28_object_zone_matches_the_default_guest_allocator() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let object: id = msg_class![env; NSObject new];
+        let zone: NSZonePtr = msg![env; object zone];
+        assert!(!zone.is_null());
+        assert_eq!(zone, crate::libc::malloc::NSDefaultMallocZone(env).cast());
+        let copy: id = msg_class![env; NSObject allocWithZone:zone];
+        release(env, object);
+        let other: NSZonePtr = msg![env; copy zone];
+        assert_eq!(other, zone);
+        release(env, copy);
     }
 
     #[test]

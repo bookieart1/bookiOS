@@ -23,6 +23,10 @@ fn swapped_descendant(env: &crate::Environment, root: id, depth: usize) -> bool 
         || host.subviews.iter().any(|v| swapped_descendant(env, *v, depth + 1))
 }
 
+// An inverse-rotated full-screen image may have been installed before
+// the navigation container became landscape. Detect only the previous
+// portrait center. Leave manually positioned children alone.
+
 fn still_mounted(env: &crate::Environment, window: id, vc: id, view: id) -> bool {
     let host = env.objc.borrow::<UIViewHostObject>(view);
     host.superview == window && host.view_controller == vc
@@ -95,21 +99,9 @@ pub struct State {
     // matching addSubview: may re-evaluate the initial orientation.
     installing: Option<(id, id, id)>,
     pub(crate) launch_layout_closed: bool,
+    pub(crate) launch_drawable_refit: bool,
     // Only a status bar request from this guest during startup can supply
     // missing declaration evidence. An emulator default is not an app request.
-    pub(crate) requested_launch_rotation: Option<crate::window::DeviceOrientation>,
-}
-
-// UIInterfaceOrientation names describe the UI rather than the handset.
-// If either landscape is allowed, preserve the actual interface reported
-// by statusBarOrientation and the bundle. Keep the legacy behavior when
-// the controller imposes a particular direction unless opted in.
-fn controller_orientation(
-    device: crate::window::DeviceOrientation,
-    align: bool,
-    supports: [bool; 4],
-) -> UIInterfaceOrientation {
-    let align = align || supports == [false, false, true, true];
     match device {
         crate::window::DeviceOrientation::Portrait => UIInterfaceOrientationPortrait,
         crate::window::DeviceOrientation::PortraitUpsideDown => UIInterfaceOrientationPortraitUpsideDown,
@@ -118,6 +110,17 @@ fn controller_orientation(
         crate::window::DeviceOrientation::LandscapeLeft => UIInterfaceOrientationLandscapeLeft,
         crate::window::DeviceOrientation::LandscapeRight => UIInterfaceOrientationLandscapeRight,
     }
+}
+
+fn restore_self_rotation(
+    initial: crate::window::DeviceOrientation,
+    requested: Option<crate::window::DeviceOrientation>,
+    observed: crate::window::DeviceOrientation,
+    supports: [bool; 4],
+) -> bool {
+    use crate::window::DeviceOrientation::{LandscapeLeft, LandscapeRight};
+    requested == Some(initial) && supports == [true, false, false, false]
+        && matches!((initial, observed), (LandscapeLeft, LandscapeRight) | (LandscapeRight, LandscapeLeft))
 }
 
 fn explicit_launch_conflict(
@@ -137,6 +140,7 @@ fn conflicting_launch_policy(
     device: crate::window::DeviceOrientation,
     supports: [bool; 4],
     declarations: &[&str],
+    requested: Option<crate::window::DeviceOrientation>,
 ) -> bool {
     use crate::window::DeviceOrientation::{LandscapeLeft, LandscapeRight};
     let current = match device {
@@ -144,7 +148,8 @@ fn conflicting_launch_policy(
         LandscapeRight => "UIInterfaceOrientationLandscapeLeft",
         _ => return false,
     };
-    supports == [true, false, false, false]
+    requested == Some(device)
+        && supports == [true, false, false, false]
         && declarations.contains(&current)
         && declarations.iter().all(|s| matches!(
             *s, "UIInterfaceOrientationLandscapeLeft" | "UIInterfaceOrientationLandscapeRight"
@@ -213,6 +218,87 @@ fn apply_nib_screen(
     }
 }
 
+fn rotated_strip(
+    (w, h): (f32, f32),
+    (width, height): (f32, f32),
+    t: CGAffineTransform,
+) -> bool {
+    let quarter = t.a.abs() < 0.0001 && t.d.abs() < 0.0001
+        && (t.b.abs() - 1.).abs() < 0.0001 && (t.b + t.c).abs() < 0.0001;
+    quarter && width > 0. && height > 0. && w > 0. && h > 0.
+        && (((width == h || width == w) && height < w.min(h))
+            || ((height == w || height == h) && width < w.min(h)))
+}
+
+// A later direct subview can have its own controller without becoming
+// the window's orientation owner. Preserve an existing landscape surface
+// only when it is still visible and fills the window after its transform.
+fn landscape_surface(screen: (f32,f32), size: (f32,f32), t: CGAffineTransform) -> bool {
+    screen.0 > 0.0 && screen.1 > screen.0
+        && (screen.0 - size.1).abs() < 0.01 && (screen.1 - size.0).abs() < 0.01
+        && t.a.abs() < 0.0001 && t.d.abs() < 0.0001
+        && (t.b.abs() - 1.0).abs() < 0.0001 && (t.b + t.c).abs() < 0.0001
+        && t.tx.abs() < 0.01 && t.ty.abs() < 0.01
+}
+
+fn presented_landscape_below(env: &crate::Environment, window: id, child: id) -> bool {
+    use crate::frameworks::core_animation::ca_layer::{mount_geometry, visible_drawable};
+    let parent = env.objc.borrow::<UIViewHostObject>(window);
+    let (screen, _) = mount_geometry(env, parent.layer);
+    parent.subviews.iter().take_while(|&&v| v != child).any(|&v| {
+        let host = env.objc.borrow::<UIViewHostObject>(v);
+        if host.view_controller == nil || !visible_drawable(env, host.layer) {
+            return false;
+        }
+        let (size, transform) = mount_geometry(env, host.layer);
+        landscape_surface((screen.width, screen.height), (size.width, size.height), transform)
+    })
+}
+
+#[test]
+fn phase28_landscape_owner_must_fill_window_after_rotation() {
+    let screen = (320.,480.);
+    for angle in [1.,-1.] {
+        let turn = CGAffineTransform::make_rotation(angle * std::f32::consts::FRAC_PI_2);
+        assert!(landscape_surface(screen, (480.,320.00003), turn));
+        assert!(!landscape_surface(screen, (480.,50.), turn));
+        assert!(!landscape_surface(screen, (320.,480.), turn));
+    }
+    assert!(!landscape_surface(screen, (480.,320.), CGAffineTransform::make_rotation(0.)));
+}
+
+fn has_rotated_strip(env: &crate::Environment, window: id, child: id) -> bool {
+    use crate::frameworks::core_animation::ca_layer::mount_geometry;
+    let parent = env.objc.borrow::<UIViewHostObject>(window);
+    if parent.subviews.first() == Some(&child) || parent.subviews.len() < 2 {
+        return false;
+    }
+    // Only a secondary controller over another controller that owns the
+    // window. A decoration behind a normal root cannot trigger this rule.
+    if !parent.subviews.iter().take_while(|&&v| v != child).any(|&v| {
+        env.objc.borrow::<UIViewHostObject>(v).view_controller != nil
+    }) {
+        return false;
+    }
+    let (screen, _) = mount_geometry(env, parent.layer);
+    let (size, transform) = mount_geometry(env, env.objc.borrow::<UIViewHostObject>(child).layer);
+    let strip = rotated_strip((screen.width, screen.height), (size.width, size.height), transform);
+    strip
+}
+
+#[test]
+fn phase28_only_recognize_rotated_partial_window_strips() {
+    let turn = CGAffineTransform::make_rotation(-std::f32::consts::FRAC_PI_2);
+    let screen = (320.,480.);
+    assert!(rotated_strip(screen, (480.,50.), turn));
+    assert!(rotated_strip(screen, (320.,50.), turn));
+    assert!(rotated_strip(screen, (50.,320.), turn));
+    for size in [(480.,320.), (320.,480.), (300.,250.), (480.,0.), (480.,321.)] {
+        assert!(!rotated_strip(screen, size, turn));
+    }
+    assert!(!rotated_strip(screen,(480.,50.),CGAffineTransform::make_rotation(0.)));
+}
+
 // Route either mount through the same lifecycle and orientation checks.
 // The caller supplies the original UIView primitive so index zero stays
 // underneath existing siblings, including the launch overlay.
@@ -220,6 +306,7 @@ fn mount_window_child(
     env: &mut crate::Environment,
     this: id,
     view: id,
+    evaluate_rotation: bool,
     insert: impl Fn(&mut crate::Environment),
 ) {
     log_dbg!("[(UIWindow*){:?} addSubview:{:?}] => ()", this, view);
@@ -296,6 +383,11 @@ fn mount_window_child(
     let rotate = |env: &mut crate::Environment| {
         if !mounted(env) || env.window.is_none() { return; }
 
+        // A rotated partial-width or partial-height secondary child
+        // already has a guest-defined size. Expanding it here would put
+        // a full-screen hit target in front of an interactive sibling.
+        if !is_root && has_rotated_strip(env, this, view) { return; }
+
         // Support initial auto-rotation. UIKit starts launch layout in portrait,
         // then, on iOS 5 and below, asks the visible controller which interface
         // orientations it accepts before showing the window. The Info.plist
@@ -312,28 +404,55 @@ fn mount_window_child(
         //        Info.plist UIInterfaceOrientation etc). It's not clear if these
         //        are really equivalent and should all trigger autorotation.
         let device = env.window().current_rotation();
+        let requested = env.framework_state.uikit.ui_view.ui_window.requested_launch_rotation;
         let mut supports = [false; 4];
-        for (slot, orientation) in supports.iter_mut().zip([
+        for (index, orientation) in [
             UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown,
             UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationLandscapeLeft,
-        ]) {
-            *slot = msg![env; vc shouldAutorotateToInterfaceOrientation:orientation];
+        ].into_iter().enumerate() {
+            supports[index] = msg![env; vc shouldAutorotateToInterfaceOrientation:orientation];
             if !mounted(env) { return; }
+        }
+        // Some portrait controllers rotate their own GL content inside a
+        // rejected orientation query. Undo the speculative turn through the
+        // same callback so the guest and its UIKit overlays agree again.
+        if restore_self_rotation(device, requested, env.window().current_rotation(), supports) {
+            let original = controller_orientation(device, true, supports);
+            let _: bool = msg![env; vc shouldAutorotateToInterfaceOrientation:original];
+            if !mounted(env) { return; }
+            if env.window().current_rotation() == device {
+                if env.options.display_trace { echo!("orientation29 restored self-managed landscape"); }
+                return;
+            }
         }
         if env.options.display_trace {
             echo!("display-trace controller={vc:?} view={view:?} device={device:?} portrait,upside,right,left={supports:?}");
         }
+        if !is_root && supports == [true, false, false, false]
+            && matches!(device, crate::window::DeviceOrientation::LandscapeLeft | crate::window::DeviceOrientation::LandscapeRight)
+            && presented_landscape_below(env, this, view)
+        {
+            if env.options.display_trace {
+                echo!("display-trace retained landscape for visible drawable below secondary controller");
+            }
+            return;
+        }
+        // Lab only. Check the first game view attached after the launch
+        // delegate has returned, before the first guest renderbuffer swap.
         if env.options.keep_launch_landscape
             && !env.framework_state.uikit.ui_view.ui_window.launch_layout_closed
-            && (conflicting_launch_policy(device, supports, &env.bundle.supported_interface_orientations())
+            && (conflicting_launch_policy(device, supports, &env.bundle.supported_interface_orientations(),
+                    env.framework_state.uikit.ui_view.ui_window.requested_launch_rotation)
                 || explicit_launch_conflict(device, supports, env.bundle.has_orientation_declaration(),
                     env.framework_state.uikit.ui_view.ui_window.requested_launch_rotation))
         {
             if env.options.display_trace {
-                echo!("display-trace preserved requested or declared launch landscape for portrait-only controller");
+                echo!("display-trace preserved explicitly requested launch landscape for portrait-only controller");
             }
             return;
         }
+        // A legacy nib can attach a landscape drawable before its controller
+        // has finished configuring its autorotation policy.
         let current_orientation = controller_orientation(
             device, env.options.align_controller_orientation, supports,
         );
@@ -375,6 +494,10 @@ fn mount_window_child(
 
                     () = msg![env; view setFrame:window_frame];
 
+                    if !mounted(env) { return; }
+                    // A GL root can cache its first scene dimensions as soon as
+                    // setRootViewController returns. Flush pending drawable
+                    // layout after rotation, before the guest constructs that scene.
                     let view_frame: CGRect = msg![env; view frame];
                     log_dbg!("New view frame after re-applying old view frame: {view_frame:?}");
                 };
@@ -387,9 +510,22 @@ fn mount_window_child(
             }
         }
     };
-    rotate(env);
+    if evaluate_rotation { rotate(env); }
     release(env, view);
     release(env, vc);
+}
+
+// Both the compositor and hit testing consume this back-to-front order.
+// Equal-level windows retain their relative order except for the one raised.
+fn order_front(state: &mut State, window: id) {
+    let Some(index) = state.windows.iter().position(|&w| w == window) else { return };
+    let levels = &state.window_levels;
+    let level = |w| levels.iter().rev().find(|entry| entry.0 == w)
+        .map_or(0.0, |entry| entry.1);
+    state.windows.remove(index);
+    let index = state.windows.iter().position(|&w| level(w) > level(window))
+        .unwrap_or(state.windows.len());
+    state.windows.insert(index, window);
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -411,6 +547,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     state.windows.push(this);
     // Default to normal window level (0.0 on iOS)
     state.window_levels.push((this, 0.0));
+    order_front(state, this);
     state.root_view_controllers.push((this, nil));
 
     log_dbg!(
@@ -439,6 +576,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let state = &mut env.framework_state.uikit.ui_view.ui_window;
     state.windows.push(this);
     state.window_levels.push((this, 0.0));
+    order_front(state, this);
     state.root_view_controllers.push((this, nil));
 
     log_dbg!(
@@ -531,24 +669,21 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())makeKeyAndVisible {
-    // TODO: We don't currently have send any non-touch events to windows,
-    // so there's no meaning in it yet.
-
-    // FIXME: This should also bump the window to the top of the list.
-
+    // Order before delivering notifications so a reentrant presentation wins.
+    order_front(&mut env.framework_state.uikit.ui_view.ui_window, this);
     () = msg![env; this makeKeyWindow];
 
     // TODO: post UIWindowDidBecomeVisibleNotification
     () = msg![env; this setHidden:false];
     if env.options.layout_swapped_drawable {
         let state = &env.framework_state.uikit.ui_view.ui_window;
-        if !state.launch_layout_closed && state.key_window == Some(this)
+        if !state.launch_layout_closed && !state.launch_drawable_refit && state.key_window == Some(this)
             && swapped_descendant(env, this, 0) {
-            // Close before the guest callback, including any reentrant window changes.
-            env.framework_state.uikit.ui_view.ui_window.launch_layout_closed = true;
+            // Consume before reentrant layout, without ending launch rotation policy.
+            env.framework_state.uikit.ui_view.ui_window.launch_drawable_refit = true;
             () = msg![env; this layoutIfNeeded];
+            return;
         }
-        return;
     }
     // Probe only. Early layout may call guest drawing before activation.
     // Keep the normal post-activation pass in ui_application unchanged.
@@ -634,9 +769,35 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())addSubview:(id)view {
-    mount_window_child(env, this, view, |env| {
+    mount_window_child(env, this, view, true, |env| {
         () = msg_super![env; this addSubview:view];
     });
+}
+
+// Sibling transitions preserve guest geometry. A newly attached
+// controller still receives the same appearance callbacks as addSubview:.
+- (())insertSubview:(id)view belowSubview:(id)sibling {
+    retain(env, sibling);
+    mount_window_child(env, this, view, false, |env| {
+        // viewWillAppear: can detach the reference view.
+        if env.objc.borrow::<UIViewHostObject>(this).subviews.contains(&sibling) {
+            () = msg_super![env; this insertSubview:view belowSubview:sibling];
+        }
+    });
+    release(env, sibling);
+}
+
+// Sibling transitions preserve guest geometry. A newly attached
+// controller still receives the same appearance callbacks as addSubview:.
+- (())insertSubview:(id)view aboveSubview:(id)sibling {
+    retain(env, sibling);
+    mount_window_child(env, this, view, false, |env| {
+        // viewWillAppear: can detach the reference view.
+        if env.objc.borrow::<UIViewHostObject>(this).subviews.contains(&sibling) {
+            () = msg_super![env; this insertSubview:view aboveSubview:sibling];
+        }
+    });
+    release(env, sibling);
 }
 
 - (())insertSubview:(id)view atIndex:(i32)index {
@@ -645,7 +806,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         () = msg_super![env; this insertSubview:view atIndex:index];
         return;
     }
-    mount_window_child(env, this, view, |env| {
+    mount_window_child(env, this, view, true, |env| {
         () = msg_super![env; this insertSubview:view atIndex:index];
     });
 }
@@ -679,6 +840,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let state = &mut env.framework_state.uikit.ui_view.ui_window;
 
     if let Some((_, stored_level)) = state.window_levels.iter_mut().find(|(w, _)| *w == this) {
+        if *stored_level == level { return; }
         *stored_level = level;
     } else {
         state.window_levels.push((this, level));
@@ -686,7 +848,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     log_dbg!("[(UIWindow*){:?} setWindowLevel:{}]", this, level);
 
-    // TODO: re-order windows based on windowLevel for proper z-ordering.
+    order_front(state, this);
 }
 
 @end
@@ -786,6 +948,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phase29_rejected_turn_requires_guest_rotation_during_query() {
+        use crate::window::DeviceOrientation::{LandscapeLeft as L, LandscapeRight as R, Portrait as P};
+        let policy = [true, false, false, false];
+        for (a,b) in [(L,R),(R,L)] {
+            assert!(restore_self_rotation(a, Some(a), b, policy));
+            assert!(!restore_self_rotation(a, None, b, policy));
+            assert!(!restore_self_rotation(a, Some(a), a, policy));
+            assert!(!restore_self_rotation(a, Some(a), P, policy));
+            assert!(!restore_self_rotation(a, Some(a), b, [true,false,true,true]));
+        }
+    }
+
+    #[test]
     fn phase25_nib_window_resizes_only_when_requested() {
         use crate::frameworks::core_graphics::CGSize;
         let env = &mut crate::Environment::new_fake_for_test_with_thread();
@@ -821,7 +996,33 @@ mod tests {
     }
 
     #[test]
-    fn phase20_launch_layout_is_opt_in_visible_and_once() {
+    fn phase28_key_visible_raises_within_level_only() {
+        let env = &mut crate::Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let a: id = msg_class![env; UIWindow new];
+        let high: id = msg_class![env; UIWindow new];
+        () = msg![env; high setWindowLevel:1000.0f32];
+        let b: id = msg_class![env; UIWindow new];
+        () = msg![env; a makeKeyWindow];
+        assert_eq!(env.framework_state.uikit.ui_view.ui_window.windows, [a,b,high]);
+        () = msg![env; a makeKeyAndVisible];
+        () = msg![env; a makeKeyAndVisible];
+        assert_eq!(env.framework_state.uikit.ui_view.ui_window.windows, [b,a,high]);
+        () = msg![env; b makeKeyAndVisible];
+        assert_eq!(env.framework_state.uikit.ui_view.ui_window.windows, [a,b,high]);
+        release(env, b);
+        release(env, high);
+        release(env, a);
+        release(env, pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
+    fn phase20_launch_layout_is_automatic_visible_and_once() {
         use crate::frameworks::core_animation::ca_layer::set_launch_storage;
         let env = &mut crate::Environment::new_fake_for_test_with_thread();
         env.bundle.set_fake_identity_for_test();
@@ -855,6 +1056,8 @@ mod tests {
         set_launch_storage(env, layer, portrait);
         assert!(swapped_descendant(env, window, 0));
         () = msg![env; window makeKeyAndVisible];
+        assert!(!env.framework_state.uikit.ui_view.ui_window.launch_layout_closed);
+        assert!(env.framework_state.uikit.ui_view.ui_window.launch_drawable_refit);
         assert!(!env.objc.borrow::<UIViewHostObject>(child).needs_layout);
         () = msg![env; child setNeedsLayout];
         () = msg![env; window makeKeyAndVisible];
@@ -903,6 +1106,38 @@ mod tests {
             for item in [vc, child, window] { release(env, item); }
         }
         () = msg![env; pool drain];
+    }
+
+    #[test]
+    fn phase28_window_sibling_transition_appears_once_without_reordering_callbacks() {
+        let env = &mut crate::Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        for above in [false, true] {
+            let window: id = msg_class![env; UIWindow new];
+            let view: id = msg_class![env; UIView new];
+            let cover: id = msg_class![env; UIView new];
+            let vc: id = msg_class![env; RootAppearanceProbe new];
+            () = msg![env; vc setView:view];
+            () = msg![env; window addSubview:cover];
+            for top in [above, !above] {
+                if top {
+                    () = msg![env; window insertSubview:view aboveSubview:cover];
+                } else {
+                    () = msg![env; window insertSubview:view belowSubview:cover];
+                }
+                let expected = if top { [cover, view] } else { [view, cover] };
+                assert_eq!(env.objc.borrow::<UIViewHostObject>(window).subviews, expected);
+                let tag: i32 = msg![env; view tag];
+                assert_eq!(tag, 110);
+            }
+            for item in [vc, view, cover, window] { release(env, item); }
+        }
+        () = msg![env; pool drain];
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
     }
 
     #[test]
@@ -1044,7 +1279,7 @@ mod tests {
     }
 
     #[test]
-    fn phase26_landscape_override_is_opt_in_and_requires_an_exact_conflict() {
+    fn phase26_landscape_preservation_is_automatic_and_requires_an_exact_conflict() {
         use crate::window::DeviceOrientation::*;
         let mut options = crate::options::Options::default();
         assert!(options.keep_launch_landscape);
@@ -1059,13 +1294,15 @@ mod tests {
         assert!(!explicit_launch_conflict(Portrait, portrait, false, Some(Portrait)));
         assert!(!explicit_launch_conflict(LandscapeLeft, portrait, true, Some(LandscapeLeft)));
         assert!(!explicit_launch_conflict(LandscapeLeft, [true; 4], false, Some(LandscapeLeft)));
-        assert!(conflicting_launch_policy(LandscapeLeft, portrait, &[left, right]));
-        assert!(conflicting_launch_policy(LandscapeRight, portrait, &[left]));
-        assert!(!conflicting_launch_policy(LandscapeLeft, portrait, &[left]));
-        assert!(!conflicting_launch_policy(Portrait, portrait, &[left, right]));
-        assert!(!conflicting_launch_policy(LandscapeRight, portrait, &[]));
-        assert!(!conflicting_launch_policy(LandscapeRight, portrait, &[left, "UIInterfaceOrientationPortrait"]));
-        assert!(!conflicting_launch_policy(LandscapeRight, [true; 4], &[left]));
+        assert!(conflicting_launch_policy(LandscapeLeft, portrait, &[left, right], Some(LandscapeLeft)));
+        assert!(!conflicting_launch_policy(LandscapeRight, portrait, &[left], None));
+        assert!(!conflicting_launch_policy(LandscapeRight, portrait, &[left], Some(LandscapeLeft)));
+        assert!(conflicting_launch_policy(LandscapeRight, portrait, &[left], Some(LandscapeRight)));
+        assert!(!conflicting_launch_policy(LandscapeLeft, portrait, &[left], Some(LandscapeLeft)));
+        assert!(!conflicting_launch_policy(Portrait, portrait, &[left, right], Some(Portrait)));
+        assert!(!conflicting_launch_policy(LandscapeRight, portrait, &[], Some(LandscapeRight)));
+        assert!(!conflicting_launch_policy(LandscapeRight, portrait, &[left, "UIInterfaceOrientationPortrait"], Some(LandscapeRight)));
+        assert!(!conflicting_launch_policy(LandscapeRight, [true; 4], &[left], Some(LandscapeRight)));
     }
 
     #[test]

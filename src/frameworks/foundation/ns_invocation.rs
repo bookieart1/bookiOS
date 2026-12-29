@@ -90,6 +90,7 @@ struct NSInvocationHostObject {
     /// Most recent return value, in the representation exposed by
     /// `getReturnValue:`.
     return_value: Vec<u8>,
+    return_written: bool,
     target: id,
     selector: Option<SEL>,
     /// Per-slot owned buffer for each argument.
@@ -145,26 +146,29 @@ fn record_invocation_state(
     );
 }
 
-/// Forward at most three one-word arguments for a void send. An existing single CGPoint uses r2 and r3.
+/// Forward at most three one-word arguments for a void send, or two
+/// for an integer result. An existing single CGPoint uses r2 and r3.
 /// Capture r2 and r3 before any nested message. A missing or unsupported
 /// signature falls through to the original strict dispatch failure.
-pub(crate) fn try_forward_void(env: &mut crate::Environment, receiver: id, sel: SEL) -> bool {
+pub(crate) fn try_forward_word(env: &mut crate::Environment, receiver: id, sel: SEL) -> Option<u32> {
     use crate::objc::msg_class;
     let sp = env.cpu.regs()[Cpu::SP];
     let mut args = [env.cpu.regs()[2], env.cpu.regs()[3], 0];
     let sig: id = msg![env; receiver methodSignatureForSelector:sel];
     if sig == nil {
-        return false;
+        return None;
     }
     let ret: ConstPtr<u8> = msg![env; sig methodReturnType];
-    if env.mem.cstr_at(ret) != b"v" {
-        return false;
-    }
+    let integer = match env.mem.cstr_at(ret) {
+        b"v" => false,
+        b"i" | b"I" => true,
+        _ => return None,
+    };
     let n: NSUInteger = msg![env; sig numberOfArguments];
-    if !(2..=5).contains(&n)
+    if !(2..=5).contains(&n) || (n == 5 && integer)
         || sel.as_str(&env.mem).matches(':').count() != (n - 2) as usize
     {
-        return false;
+        return None;
     }
     let mut point = false;
     for i in 0..n {
@@ -180,7 +184,7 @@ pub(crate) fn try_forward_void(env: &mut crate::Environment, receiver: id, sel: 
             _ => matches!(kind, b"i" | b"I" | b"@" | b":" | b"f" | b"c"),
         };
         if !supported {
-            return false;
+            return None;
         }
     }
     // Signature discovery can change the live registers. Read through
@@ -202,7 +206,14 @@ pub(crate) fn try_forward_void(env: &mut crate::Environment, receiver: id, sel: 
         env.mem.free(slot);
     }
     () = msg![env; receiver forwardInvocation:inv];
-    true
+    if !integer {
+        return Some(0);
+    }
+    let output = env.objc.borrow::<NSInvocationHostObject>(inv);
+    if !output.return_written {
+        return None;
+    }
+    Some(u32::from_le_bytes(output.return_value.as_slice().try_into().ok()?))
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -227,6 +238,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         argument_types,
         return_type,
         return_value: vec![0; return_length as usize],
+        return_written: false,
         target: nil,
         selector: None,
         arguments: vec![None; num_of_args as usize],
@@ -438,7 +450,9 @@ pub const CLASSES: ClassExports = objc_classes! {
             .mem
             .bytes_at(buffer.cast(), return_length.try_into().unwrap())
             .to_vec();
-        env.objc.borrow_mut::<NSInvocationHostObject>(this).return_value = new_value;
+        let host = env.objc.borrow_mut::<NSInvocationHostObject>(this);
+        host.return_value = new_value;
+        host.return_written = true;
     }
 }
 
@@ -615,6 +629,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             .borrow_mut::<NSInvocationHostObject>(this)
             .return_value
             .copy_from_slice(&raw_return[..return_length]);
+        env.objc.borrow_mut::<NSInvocationHostObject>(this).return_written = true;
     }
 
     let regs = env.cpu.regs_mut(); // re-borrow
@@ -678,6 +693,7 @@ pub const FORWARD_TEST_CLASSES: ClassExports = objc_classes! {
     assert_eq!((p.x, p.y), (-17.5, 231.25));
     RECEIVED.with(|r| r.set(Some(9)));
 }
+- (i32)proxyState { 2 }
 - (i32)hitPoint:(CGPoint)p {
     assert_eq!((p.x, p.y), (-17.5, 231.25));
     -901
@@ -700,6 +716,7 @@ pub const FORWARD_TEST_CLASSES: ClassExports = objc_classes! {
 @implementation PhaseFiveProxy: NSObject
 - (id)methodSignatureForSelector:(SEL)sel {
     let encoding: &[u8] = match sel.as_str(&env.mem) {
+        "proxyState" | "noResult" => b"i8@0:4",
         "recordNumber:" => b"v12@0:4i8",
         "recordObject:flag:time:" => b"v20@0:4@8c12i16",
         "unsupported:flag:time:" => b"v24@0:4@8c12d16",
@@ -713,6 +730,10 @@ pub const FORWARD_TEST_CLASSES: ClassExports = objc_classes! {
     sig
 }
 - (())forwardInvocation:(id)invocation {
+    let selector: SEL = msg![env; invocation selector];
+    if selector.as_str(&env.mem) == "noResult" {
+        return;
+    }
     let original: id = msg![env; invocation target];
     assert_eq!(original, this);
     let retained: bool = msg![env; invocation argumentsRetained];
@@ -721,7 +742,6 @@ pub const FORWARD_TEST_CLASSES: ClassExports = objc_classes! {
     let retained: bool = msg![env; invocation argumentsRetained];
     assert!(retained);
     let target: id = crate::objc::msg_class![env; PhaseFiveSink new];
-    let selector: SEL = msg![env; invocation selector];
     if selector.as_str(&env.mem) == "recordObject:flag:time:" {
         () = msg![env; invocation setTarget:target];
         release(env,target);
@@ -798,7 +818,10 @@ fn phase9_forward_point_before_nested_dispatch() {
     objc_msgSend(env, proxy, sel);
     assert_eq!(RECEIVED.with(|r| r.get()), Some(9));
     let other = env.objc.register_host_selector("hitPoint:".into(), &mut env.mem);
-    assert!(!try_forward_void(env, proxy, other));
+    env.cpu.regs_mut()[2] = (-17.5f32).to_bits();
+    env.cpu.regs_mut()[3] = 231.25f32.to_bits();
+    objc_msgSend(env, proxy, other);
+    assert_eq!(env.cpu.regs()[0] as i32, -901);
     release(env, proxy);
     release(env, pool);
     env.mem.free(stack);
@@ -895,6 +918,24 @@ fn phase26_size_stack_with_two_objects_integers_and_byte() {
 }
 
 #[test]
+fn phase28_forward_proxy_integer_and_reject_unwritten_return() {
+    use crate::objc::msg_class;
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let proxy: id = msg_class![env; PhaseFiveProxy new];
+    let sel = env.objc.register_host_selector("proxyState".into(), &mut env.mem);
+    objc_msgSend(env, proxy, sel);
+    assert_eq!(env.cpu.regs()[0], 2);
+    let missing = env.objc.register_host_selector("noResult".into(), &mut env.mem);
+    assert_eq!(try_forward_word(env, proxy, missing), None);
+    release(env, proxy);
+    release(env, pool);
+    env.mem.free(stack);
+}
+
+#[test]
 fn phase28_delayed_forwarding_owns_object_byte_and_first_stack_word() {
     use crate::objc::msg_class;
     let env = &mut crate::Environment::new_fake_for_test_with_thread();
@@ -906,7 +947,7 @@ fn phase28_delayed_forwarding_owns_object_byte_and_first_stack_word() {
     let obj:id = msg_class![env; NSObject new];
     let selector = env.objc.register_host_selector("recordObject:flag:time:".into(), &mut env.mem);
     let unsupported = env.objc.register_host_selector("unsupported:flag:time:".into(), &mut env.mem);
-    assert!(!try_forward_void(env,proxy,unsupported));
+    assert_eq!(try_forward_word(env,proxy,unsupported),None);
     RECEIVED.with(|v|v.set(None));
     env.cpu.regs_mut()[2]=obj.to_bits();
     env.cpu.regs_mut()[3]=0xaabbcc01;

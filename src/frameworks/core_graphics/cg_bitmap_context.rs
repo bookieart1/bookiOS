@@ -23,7 +23,7 @@ use super::cg_image::{
     kCGImageByteOrder32Little, kCGImageByteOrderDefault, CGBitmapInfo, CGImageAlphaInfo,
     CGImageByteOrderInfo, CGImageRef,
 };
-use super::cg_path::{kCGLineCapButt, kCGLineCapRound, CGLineCap};
+use super::cg_path::kCGLineCapButt;
 use super::{CGFloat, CGPoint, CGRect};
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::image::{gamma_decode, gamma_encode, Image};
@@ -42,6 +42,79 @@ pub(super) struct CGBitmapContextData {
     color_space: &'static str,
     alpha_info: CGImageAlphaInfo,
     byte_order: CGImageByteOrderInfo,
+}
+
+pub(super) struct TransparencyGroup {
+    pub(super) parent: CGBitmapContextData,
+    shadow: Option<super::cg_context::Shadow>,
+    alpha: CGFloat,
+    mode: CGBlendMode,
+    clips: Vec<super::cg_context::ClipPath>,
+}
+
+// Draw into a transparent buffer in device space. Applying the parent
+// opacity, clip and shadow when each child is painted would darken overlaps.
+pub(super) fn begin_group(env: &mut Environment, context: CGContextRef) {
+    let ctx = env.objc.borrow_mut::<CGContextHostObject>(context);
+    let CGContextSubclass::CGBitmapContext(parent) = ctx.subclass;
+    let mut layer = parent;
+    // Opaque targets need a separate coverage channel inside the group.
+    if pixel_offsets(&parent).3.is_none() {
+        layer.alpha_info = kCGImageAlphaPremultipliedLast;
+        layer.byte_order = kCGImageByteOrderDefault;
+        layer.bytes_per_row = layer.width.checked_mul(bytes_per_pixel(&layer)).unwrap();
+    }
+    layer.data = env.mem.calloc(layer.bytes_per_row.checked_mul(layer.height).unwrap());
+    layer.data_is_owned = true;
+    ctx.groups.push(TransparencyGroup {
+        parent,
+        shadow: ctx.shadow.take(),
+        alpha: std::mem::replace(&mut ctx.global_alpha, 1.0),
+        mode: std::mem::replace(&mut ctx.blend_mode, kCGBlendModeNormal),
+        clips: std::mem::take(&mut ctx.clip_paths),
+    });
+    ctx.subclass = CGContextSubclass::CGBitmapContext(layer);
+}
+
+pub(super) fn end_group(env: &mut Environment, context: CGContextRef) {
+    let ctx = env.objc.borrow_mut::<CGContextHostObject>(context);
+    let group = ctx.groups.pop().expect("Unbalanced end of transparency layer");
+    let CGContextSubclass::CGBitmapContext(layer) = ctx.subclass;
+    ctx.subclass = CGContextSubclass::CGBitmapContext(group.parent);
+    ctx.blend_mode = group.mode;
+    ctx.global_alpha = group.alpha;
+    ctx.shadow = group.shadow;
+    ctx.clip_paths = group.clips;
+    let mut bytes = get_pixels(&layer, &mut env.mem).to_vec();
+    env.mem.free(layer.data);
+    let bpp = bytes_per_pixel(&layer);
+    let mut dst = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
+    dst.paint(|drawer| {
+        for row in 0..layer.height {
+            for x in 0..layer.width {
+                let offset = (row * layer.bytes_per_row + x * bpp) as usize;
+                let pixel = get_pixel(&layer, &mut bytes, offset);
+                if pixel.3 == 0.0 && group.mode == kCGBlendModeNormal {
+                    continue;
+                }
+                let pos = (x as i32, (layer.height - 1 - row) as i32);
+                if pixel_offsets(&group.parent).3.is_none() {
+                    if pixel.3 != 0.0 {
+                        let scale = |v| gamma_decode((gamma_encode(v) / pixel.3).min(1.0));
+                        let mut source = (scale(pixel.0), scale(pixel.1), scale(pixel.2), pixel.3);
+                        if group.parent.color_space == kCGColorSpaceGenericRGB {
+                            let dst_index = (row * group.parent.bytes_per_row + x * bytes_per_pixel(&group.parent)) as usize;
+                            let old = get_pixel(&group.parent, drawer.pixels, dst_index);
+                            source = blend_straight(old, source, group.mode);
+                        }
+                        drawer.put_pixel(pos, source, true);
+                    }
+                } else {
+                    drawer.put_pixel(pos, pixel, true);
+                }
+            }
+        }
+    });
 }
 
 pub fn CGBitmapContextCreate(
@@ -144,6 +217,8 @@ pub fn CGBitmapContextCreate(
         text_drawing_mode: super::cg_context::kCGTextFill,
         text_encoding: 0,
         state_stack: Vec::new(),
+        global_alpha: 1.0,
+        groups: Vec::new(),
         line_cap: kCGLineCapButt,
         line_join: super::cg_path::kCGLineJoinMiter,
         miter_limit: 10.0,
@@ -671,21 +746,10 @@ fn put_pixel(
     }
 }
 
-pub fn draw_rect_with_line_cap(
-    env: &mut Environment,
-    context: CGContextRef,
-    line_cap: CGLineCap,
-    rect: CGRect,
-) {
-    match line_cap {
-        kCGLineCapRound => fill_ellipse(env, context, rect),
-        _ => unimplemented!(),
-    }
-}
-
 /// Abstract interface for use by host code that wants to draw in a bitmap
 /// context.
 pub struct CGBitmapContextDrawer<'a> {
+    global_alpha: CGFloat,
     shadow: Option<super::cg_context::Shadow>,
     coverage: Option<Vec<f32>>,
     bitmap_info: CGBitmapContextData,
@@ -707,6 +771,7 @@ impl CGBitmapContextDrawer<'_> {
             transform,
             blend_mode,
             ref clip_paths,
+            global_alpha,
             shadow,
             ..
         } = objc.borrow(context);
@@ -715,6 +780,7 @@ impl CGBitmapContextDrawer<'_> {
 
         CGBitmapContextDrawer {
             bitmap_info,
+            global_alpha,
             shadow,
             coverage: None,
             rgb_fill_color,
@@ -731,6 +797,14 @@ impl CGBitmapContextDrawer<'_> {
     pub fn height(&self) -> GuestUSize {
         self.bitmap_info.height
     }
+    /// UIKit image snapshots store row zero at the top. Apply the
+    /// device-space reflection to this drawer only, after the caller's CTM.
+    pub(crate) fn use_top_left_rows(&mut self) {
+        self.transform.b = -self.transform.b;
+        self.transform.d = -self.transform.d;
+        self.transform.ty = self.height() as CGFloat - self.transform.ty;
+    }
+
     /// How much the current transform scales things up, at least 1. Text is
     /// rasterized at this scale so that it's sharp.
     pub fn transform_scale(&self) -> CGFloat {
@@ -827,7 +901,7 @@ impl CGBitmapContextDrawer<'_> {
             x: coords.0 as CGFloat + 0.5,
             y: coords.1 as CGFloat + 0.5,
         };
-        let mut coverage = 1.0;
+        let mut coverage = if blend { self.global_alpha } else { 1.0 };
         for clip in &self.clip_paths {
             coverage *= clip.coverage(point);
             if coverage == 0.0 {
@@ -917,6 +991,7 @@ fn test_iter_transformed_pixels() {
             transform,
             clip_paths: Vec::new(),
             pixels: &mut [],
+            global_alpha: 1.0,
             shadow: None,
             coverage: None,
         }

@@ -140,3 +140,6 @@ pub fn present_pixels(env: &mut Environment, layer: id, pixels: Vec<u8>, width: 
     host_obj.presented_pixels = Some((pixels, width, height));
     host_obj.gles_texture_is_up_to_date = false;
 }
+
+// Lab-only front-to-back visibility audit, sampled at two guest presents.
+// Read host metadata without dispatching extra selectors into the guest.

@@ -181,6 +181,7 @@ impl State {
                 () = msg![env; delegate animationDidStop: animation finished: finished];
             }
 
+            super::ca_animation::retire_completion(env, animation);
             if removed_on_completion {
                 if let Some(key) = key {
                     let key = from_rust_string(env, key);

@@ -196,14 +196,8 @@ pub fn lookup_imp_for_class(
     selector: SEL,
     receiver: id,
     is_super: bool,
+    forwarded_result: &mut u32,
 ) -> Option<IMP> {
-    let unimplemented_introspection_fallback =
-        if selector.as_str(&env.mem) == "instancesRespondToSelector:" {
-            let ns_object = env.objc.get_known_class("NSObject", &mut env.mem);
-            Some(ObjC::read_isa(ns_object, &env.mem))
-        } else {
-            None
-        };
     let mut class = orig_class;
     loop {
         if class == nil {
@@ -226,9 +220,11 @@ pub fn lookup_imp_for_class(
                     && !matches!(selector_name.as_str(), "methodSignatureForSelector:" | "forwardInvocation:")
                     && env.objc.class_has_method_named(orig_class, "forwardInvocation:")
                     && env.objc.class_has_method_named(orig_class, "methodSignatureForSelector:")
-                    && crate::frameworks::foundation::ns_invocation::try_forward_void(env, receiver, selector)
                 {
-                    return None;
+                    if let Some(word) = crate::frameworks::foundation::ns_invocation::try_forward_word(env, receiver, selector) {
+                        *forwarded_result = word;
+                        return None;
+                    }
                 }
                 env.diagnostic_dispatch_failure(receiver, orig_class, &selector_name);
                 panic!(
@@ -284,8 +280,11 @@ pub fn lookup_imp_for_class(
             // framework class itself is not implemented. Let NSObject answer
             // this one inherited query; all other use of the placeholder keeps
             // the existing fail-fast behavior.
-            if let Some(fallback) = unimplemented_introspection_fallback.filter(|_| is_metaclass) {
-                class = fallback;
+            // Only inspect the selector string on the placeholder path.
+            // Ordinary method lookup already uses the interned selector.
+            if is_metaclass && selector.as_str(&env.mem) == "instancesRespondToSelector:" {
+                let ns_object = env.objc.get_known_class("NSObject", &mut env.mem);
+                class = ObjC::read_isa(ns_object, &env.mem);
                 continue;
             }
             panic!(
@@ -390,7 +389,9 @@ fn objc_msgSend_inner(
             selector_name
         );
     }
-    if super2.is_none() {
+    // Only a Block marker can enter the Block ownership path. Ordinary
+    // instances need neither a BlockLiteral read nor an owned selector.
+    if super2.is_none() && env.objc.is_block_marker(orig_class) {
         let selector_name = selector.as_str(&env.mem).to_owned();
         if let Some(returns_object) = crate::libc::dispatch::try_objc_block_message(
             env,
@@ -408,14 +409,18 @@ fn objc_msgSend_inner(
         env.objc.register_direct_instance(receiver, orig_class, &mut env.mem);
     }
     if !skip_initialize {
-        maybe_initialize_class(env, receiver);
+        // Block literals can reside on a guest stack or in static storage.
+        // Their class is registered, but they are not alloc-created objects.
+        let target = if env.objc.is_block_marker(orig_class) { orig_class } else { receiver };
+        maybe_initialize_class(env, target);
     }
 
     // Traverse the chain of superclasses to find the method implementation.
-    let Some(imp) = lookup_imp_for_class(env, orig_class, selector, receiver, super2.is_some())
+    let mut forwarded_result = 0;
+    let Some(imp) = lookup_imp_for_class(env, orig_class, selector, receiver, super2.is_some(), &mut forwarded_result)
     else {
-        // A handled void forward or a faked method has no result to pass back.
-        env.cpu.regs_mut()[0..2].fill(0);
+        // Only a validated one-word proxy result overrides the nil/void path.
+        env.cpu.regs_mut()[0..2].copy_from_slice(&[forwarded_result, 0]);
         env.diagnostic_end(diagnostic_call, false);
         return;
     };
@@ -473,6 +478,26 @@ Type mismatch when sending message {} to {:?}!
         }
     }
 }
+
+// Keep diagnostic formatting and temporary arrays off the recursive
+// dispatch path while the guest or a host implementation is executing.
+
+// A per-runtime, two-way cache for Body and MainBody. Only verified methods on initialized
+// classes qualify. Registration and IMP mutation invalidate all entries.
+// The ivar offset still comes from guest memory on every use.
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 /// Standard variant of `objc_msgSend`. See [objc_msgSend_inner].
 #[allow(non_snake_case)]

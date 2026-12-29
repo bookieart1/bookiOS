@@ -13,6 +13,10 @@ pub struct State {
     null: Option<id>,
 }
 
+pub(super) fn is_null(env: &crate::Environment, obj: id) -> bool {
+    env.framework_state.foundation.ns_null.null == Some(obj)
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);

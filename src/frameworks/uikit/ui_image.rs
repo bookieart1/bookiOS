@@ -53,6 +53,7 @@ impl State {
 }
 
 struct UIImageHostObject {
+    caps: (NSInteger, NSInteger),
     cg_image: CGImageRef,
 }
 impl HostObject for UIImageHostObject {}
@@ -64,7 +65,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 @implementation UIImage: NSObject
 
 + (id)allocWithZone:(NSZonePtr)_zone {
-    let host_object = Box::new(UIImageHostObject { cg_image: nil });
+    let host_object = Box::new(UIImageHostObject { cg_image: nil, caps: (0, 0) });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
 
@@ -115,7 +116,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dealloc {
-    let &UIImageHostObject { cg_image } = env.objc.borrow(this);
+    let &UIImageHostObject { cg_image, .. } = env.objc.borrow(this);
+    // A guest may release an autoreleased image and consume the cache's
+    // retain. Forget that address before it can be reused. Ordinary eviction
+    // already took the map, so this never releases the same image twice.
+    let cache = &mut State::get_mut(env).cached_images;
+    if !cache.is_empty() {
+        cache.retain(|_, value| *value != this);
+    }
     CGImageRelease(env, cg_image);
 
     env.objc.dealloc_object(this, &mut env.mem)
@@ -191,10 +199,19 @@ pub const CLASSES: ClassExports = objc_classes! {
     this
 }
 
-- (id)stretchableImageWithLeftCapWidth:(NSInteger)_leftCapWidth
-                          topCapHeight:(NSInteger)_topCapHeight {
-    log!("TODO: properly support stretchableImageWithLeftCapWidth:topCapHeight:");
-    retain(env, this)
+- (id)stretchableImageWithLeftCapWidth:(NSInteger)left
+                          topCapHeight:(NSInteger)top {
+    // The same cached source can be used with different borders.
+    let image = env.objc.borrow::<UIImageHostObject>(this).cg_image;
+    let copy: id = msg_class![env; UIImage imageWithCGImage:image];
+    env.objc.borrow_mut::<UIImageHostObject>(copy).caps = (left, top);
+    copy
+}
+- (NSInteger)leftCapWidth {
+    env.objc.borrow::<UIImageHostObject>(this).caps.0
+}
+- (NSInteger)topCapHeight {
+    env.objc.borrow::<UIImageHostObject>(this).caps.1
 }
 
 // TODO: more init methods
@@ -227,7 +244,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())drawInRect:(CGRect)rect {
     let context = UIGraphicsGetCurrentContext(env);
     let image = env.objc.borrow::<UIImageHostObject>(this).cg_image;
-    draw_ui_image(env, context, rect, image);
+    if let Some(rendered) = stretch_for_size(env, this, rect.size) {
+        draw_ui_image(env, context, rect, rendered);
+        CGImageRelease(env, rendered);
+    } else {
+        draw_ui_image(env, context, rect, image);
+    }
 }
 
 - (())drawAtPoint:(CGPoint)point {
@@ -469,6 +491,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phase28_deallocated_named_image_cannot_survive_in_cache() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let image: id = msg_class![env; UIImage alloc];
+        let other: id = msg_class![env; UIImage alloc];
+        autorelease(env, image);
+        retain(env, image);
+        let cache = &mut State::get_mut(env).cached_images;
+        cache.insert("image".into(), image);
+        cache.insert("control".into(), other);
+        // Simulate the extra release seen in a guest image-loading routine.
+        release(env, image);
+        assert!(env.objc.get_host_object(image).is_some());
+        release(env, pool);
+        assert!(env.objc.get_host_object(image).is_none());
+        let cache = &State::get(env).cached_images;
+        assert!(!cache.contains_key("image"));
+        assert_eq!(cache.get("control"), Some(&other));
+        assert_eq!(env.objc.get_refcount(other).get(), 1);
+        let remaining = std::mem::take(&mut State::get_mut(env).cached_images);
+        for (_, image) in remaining {
+            release(env, image);
+        }
+        assert!(env.objc.get_host_object(other).is_none());
+    }
+
+    #[test]
     fn image_named_nil_returns_nil_without_touching_the_bundle() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let env = &mut env;
@@ -547,4 +598,48 @@ fn phase28_top_down_image_draw_preserves_atlas_rows_and_raw_quartz() {
     CGImageRelease(env,image);
     CGContextRelease(env,ctx);
     env.mem.free(data);
+}
+
+
+// Legacy UIImage caps select a single stretchable column and row. Keep
+// axes without caps at source size for the existing renderer to scale.
+fn stretch_axis(src: u32, dst: u32, cap: NSInteger) -> (u32, u32) {
+    if cap <= 0 || cap as u32 >= src || dst < src {
+        (src, 0)
+    } else {
+        (dst, cap as u32)
+    }
+}
+
+fn source_pixel(x: u32, cap: u32, extra: u32) -> u32 {
+    x - x.saturating_sub(cap).min(extra)
+}
+
+pub(super) fn has_caps(env: &Environment, image: id) -> bool {
+    env.objc.get_host_object(image)
+        .and_then(|obj| obj.as_any().downcast_ref::<UIImageHostObject>())
+        .is_some_and(|obj| obj.caps != (0, 0))
+}
+
+/// Returns an owned raster only for a capped image changing size.
+pub(super) fn stretch_for_size(env: &mut Environment, image: id, size: CGSize) -> Option<CGImageRef> {
+    let host = env.objc.get_host_object(image)?.as_any().downcast_ref::<UIImageHostObject>()?;
+    if host.caps == (0, 0) || host.cg_image == nil { return None; }
+    let src = cg_image::borrow_image(&env.objc, host.cg_image);
+    let (sw, sh) = src.dimensions();
+    let (w, left) = stretch_axis(sw, size.width.round() as u32, host.caps.0);
+    let (h, top) = stretch_axis(sh, size.height.round() as u32, host.caps.1);
+    if (w, h) == (sw, sh) || w == 0 || h == 0 || w.checked_mul(h)? > 4_194_304 {
+        return None;
+    }
+    let bytes = src.pixels();
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let row = source_pixel(y, top, h - sh) * sw;
+        for x in 0..w {
+            let i = ((row + source_pixel(x, left, w - sw)) * 4) as usize;
+            out.extend_from_slice(&bytes[i..i+4]);
+        }
+    }
+    Some(cg_image::from_image(env, Image::from_pixel_vec(out, (w, h))))
 }

@@ -18,6 +18,23 @@ use crate::objc::{
 use crate::Environment;
 use std::collections::HashMap;
 
+fn inset_title(mut bounds: CGRect, edges: UIEdgeInsets) -> CGRect {
+    bounds.origin.x += edges.left;
+    bounds.origin.y += edges.top;
+    bounds.size.width = (bounds.size.width - edges.left - edges.right).max(0.0);
+    bounds.size.height = (bounds.size.height - edges.top - edges.bottom).max(0.0);
+    bounds
+}
+
+#[test]
+fn phase28_inset_button_title_moves_without_resizing_button() {
+    let bounds = CGRect { origin: CGPoint { x: 1.0, y: 2.0 }, size: CGSize { width: 60.0, height: 64.0 } };
+    let title = inset_title(bounds, UIEdgeInsets { top: 46.0, left: 2.0, bottom: 0.0, right: 0.0 });
+    assert_eq!((title.origin.x, title.origin.y), (3.0, 48.0));
+    assert_eq!((title.size.width, title.size.height), (58.0, 18.0));
+    assert_eq!((bounds.size.width, bounds.size.height), (60.0, 64.0));
+}
+
 type UIButtonType = NSInteger;
 pub const UIButtonTypeCustom: UIButtonType = 0;
 pub const UIButtonTypeRoundedRect: UIButtonType = 1;
@@ -49,6 +66,7 @@ pub struct UIButtonHostObject {
     superclass: super::UIControlHostObject,
     type_: UIButtonType,
     content_edge_insets: UIEdgeInsets,
+    title_edge_insets: UIEdgeInsets,
     /// `UILabel*`
     title_label: id,
     /// `UIImageView*`
@@ -62,6 +80,7 @@ pub struct UIButtonHostObject {
     /// Values are `UIColor*`
     title_shadow_colors_for_states: HashMap<UIControlState, id>,
     title_shadow_offset: CGSize,
+    reverses_title_shadow: bool,
     /// Values are `UIImage*`
     images_for_states: HashMap<UIControlState, id>,
     /// Values are `UIImage*`
@@ -74,6 +93,7 @@ impl Default for UIButtonHostObject {
             superclass: Default::default(),
             type_: UIButtonTypeCustom,
             content_edge_insets: UIEdgeInsets::default(),
+            title_edge_insets: UIEdgeInsets::default(),
             title_label: nil,
             image_view: nil,
             background_image_view: nil,
@@ -81,6 +101,7 @@ impl Default for UIButtonHostObject {
             title_colors_for_states: HashMap::new(),
             title_shadow_colors_for_states: HashMap::new(),
             title_shadow_offset: CGSize::default(),
+            reverses_title_shadow: false,
             images_for_states: HashMap::new(),
             background_images_for_states: HashMap::new(),
         }
@@ -106,6 +127,13 @@ fn foreground_rect(bounds: CGRect, size: CGSize, h: NSInteger, v: NSInteger) -> 
     let (x, width) = axis(bounds.origin.x, bounds.size.width, size.width, h);
     let (y, height) = axis(bounds.origin.y, bounds.size.height, size.height, v);
     CGRect { origin: CGPoint { x, y }, size: CGSize { width, height } }
+}
+
+fn reverse_label_shadow(env: &mut Environment, this: id) {
+    let label = env.objc.borrow::<UIButtonHostObject>(this).title_label;
+    let mut offset: CGSize = msg![env; label shadowOffset];
+    offset.height = -offset.height;
+    () = msg![env; label setShadowOffset:offset];
 }
 
 fn update(env: &mut Environment, this: id) {
@@ -233,6 +261,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     let type_: i32 = msg![env; coder decodeIntForKey:key_ns_string];
     set_type(env, this, type_);
 
+    let font_key = get_static_str(env, "UIFont");
+    let font: id = msg![env; coder decodeObjectForKey:font_key];
+    if font != nil {
+        let label = env.objc.borrow::<UIButtonHostObject>(this).title_label;
+        () = msg![env; label setFont:font];
+    }
+
+    let key = get_static_str(env, "UITitleEdgeInsets");
+    let has_title_insets: bool = msg![env; coder containsValueForKey:key];
+    if has_title_insets {
+        let insets: UIEdgeInsets = msg![env; coder decodeUIEdgeInsetsForKey:key];
+        () = msg![env; this setTitleEdgeInsets:insets];
+    }
+
     let key_ns_string = get_static_str(env, "UIButtonStatefulContent");
     let dict: id = msg![env; coder decodeObjectForKey:key_ns_string];
     assert!(dict != nil);
@@ -284,6 +326,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         superclass,
         type_: _,
         content_edge_insets: _,
+        title_edge_insets: _,
         title_label,
         image_view,
         background_image_view,
@@ -291,6 +334,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         title_colors_for_states,
         title_shadow_colors_for_states,
         title_shadow_offset: _,
+        reverses_title_shadow: _,
         images_for_states,
         background_images_for_states
     } = std::mem::take(env.objc.borrow_mut(this));
@@ -326,7 +370,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     let image_view = host_object.image_view;
     let bounds: CGRect = msg![env; this bounds];
 
-    () = msg![env; title_label setFrame:bounds];
+    let edges = env.objc.borrow::<UIButtonHostObject>(this).title_edge_insets;
+    let title_rect = inset_title(bounds, edges);
+    () = msg![env; title_label setFrame:title_rect];
     () = msg![env; background_image_view setFrame:bounds];
     let image: id = msg![env; image_view image];
     let title: id = msg![env; title_label text];
@@ -343,6 +389,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (UIButtonType)buttonType {
     env.objc.borrow_mut::<UIButtonHostObject>(this).type_
+}
+
+- (UIEdgeInsets)titleEdgeInsets {
+    env.objc.borrow::<UIButtonHostObject>(this).title_edge_insets
+}
+- (())setTitleEdgeInsets:(UIEdgeInsets)edges {
+    env.objc.borrow_mut::<UIButtonHostObject>(this).title_edge_insets = edges;
+    () = msg![env; this setNeedsLayout];
 }
 
 - (UIEdgeInsets)contentEdgeInsets {
@@ -372,19 +426,36 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<UIButtonHostObject>(this).title_shadow_offset
 }
 - (())setTitleShadowOffset:(CGSize)offset {
-    let title_label = {
-        let host = env.objc.borrow_mut::<UIButtonHostObject>(this);
-        host.title_shadow_offset = offset;
-        host.title_label
-    };
-    () = msg![env; title_label setShadowOffset:offset];
+    let highlighted: bool = msg![env; this isHighlighted];
+    let host = env.objc.borrow_mut::<UIButtonHostObject>(this);
+    host.title_shadow_offset = offset;
+    let mut shown = offset;
+    if highlighted && host.reverses_title_shadow {
+        shown.height = -shown.height;
+    }
+    let label = host.title_label;
+    () = msg![env; label setShadowOffset:shown];
+}
+- (bool)reversesTitleShadowWhenHighlighted {
+    env.objc.borrow::<UIButtonHostObject>(this).reverses_title_shadow
+}
+- (())setReversesTitleShadowWhenHighlighted:(bool)value {
+    let host = env.objc.borrow_mut::<UIButtonHostObject>(this);
+    if host.reverses_title_shadow == value { return; }
+    host.reverses_title_shadow = value;
+    let highlighted: bool = msg![env; this isHighlighted];
+    if highlighted { reverse_label_shadow(env, this); }
 }
 - (())setSelected:(bool)selected {
     () = msg_super![env; this setSelected:selected];
     update(env, this);
 }
 - (())setHighlighted:(bool)highlighted {
+    let old: bool = msg![env; this isHighlighted];
     () = msg_super![env; this setHighlighted:highlighted];
+    if old != highlighted && env.objc.borrow::<UIButtonHostObject>(this).reverses_title_shadow {
+        reverse_label_shadow(env, this);
+    }
     update(env, this);
 }
 - (())setAdjustsImageWhenHighlighted:(bool)adjusts {
@@ -395,6 +466,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())setShowsTouchWhenHighlighted:(bool)shows {
     todo_objc_setter!(this, shows);
+}
+// Legacy UIButton font and titleLabel.font share a single owner.
+- (id)font {
+    let label = env.objc.borrow::<UIButtonHostObject>(this).title_label;
+    msg![env; label font]
 }
 - (())setFont:(id)font { // UIFont*
     let label = env.objc.borrow_mut::<UIButtonHostObject>(this).title_label;
@@ -651,6 +727,53 @@ mod tests {
         assert_eq!({ foreground_rect(bounds, back, 2, 0).origin.x }, 81.0);
         assert_eq!(foreground_rect(bounds, play, 3, 3), bounds);
         assert_eq!(foreground_rect(bounds, bounds.size, 0, 0), bounds);
+    }
+
+    #[test]
+    fn phase28_button_shadow_reverses_only_on_state_changes() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let button: id = msg_class![env; UIButton new];
+        let label: id = msg![env; button titleLabel];
+        let normal = CGSize { width: 2., height: 3. };
+        () = msg![env; button setTitleShadowOffset:normal];
+        () = msg![env; button setReversesTitleShadowWhenHighlighted:true];
+        for pressed in [true, true, false, true] {
+            () = msg![env; button setHighlighted:pressed];
+            let actual: CGSize = msg![env; label shadowOffset];
+            assert_eq!({ actual.width }, 2.);
+            assert_eq!({ actual.height }, if pressed { -3. } else { 3. });
+        }
+        () = msg![env; button setReversesTitleShadowWhenHighlighted:false];
+        let actual: CGSize = msg![env; label shadowOffset];
+        assert_eq!(actual, normal);
+        release(env,button);
+        release(env,pool);
+    }
+
+    #[test]
+    fn phase28_button_legacy_font_tracks_the_label_in_both_directions() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let button: id = msg_class![env; UIButton new];
+        let label: id = msg![env; button titleLabel];
+        let font: id = msg_class![env; UIFont systemFontOfSize:13.0f32];
+        () = msg![env; button setFont:font];
+        let current: id = msg![env; label font];
+        assert_ne!(font,nil);
+        assert_eq!(current,font);
+        let other: id = msg_class![env; UIFont systemFontOfSize:19.0f32];
+        () = msg![env; label setFont:other];
+        let current: id = msg![env; button font];
+        assert_eq!(current,other);
+        release(env,button);
+        release(env,pool);
     }
 
     #[test]

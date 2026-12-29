@@ -1343,7 +1343,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         let array = ns_array::mutable_from_vec(env, component_ns_strings);
         return autorelease(env, array);
     }
-    let array = ns_array::from_vec(env, component_ns_strings);
+    let array = ns_array::split_fields(env, component_ns_strings);
     autorelease(env, array)
 }
 
@@ -1741,23 +1741,23 @@ pub const CLASSES: ClassExports = objc_classes! {
    baselineAdjustment:(NSInteger)adjustment {
     let text = to_rust_string(env, this);
     let fitted = fitted_line_font(env, &text, font, minimum, actual, width);
-    let mut origin = point;
-    if fitted != font {
-        match adjustment {
-            0 => {
-                let before: CGFloat = msg![env; font ascender];
-                let after: CGFloat = msg![env; fitted ascender];
-                origin.y += before - after;
-            }
-            1 => {
-                let before: CGFloat = msg![env; font lineHeight];
-                let after: CGFloat = msg![env; fitted lineHeight];
-                origin.y += (before - after) * 0.5;
-            }
-            _ => {}
-        }
-    }
-    ui_font::draw_at_point(env, fitted, &text, origin, Some((width, mode)))
+    draw_adjusted_line(env, &text, font, fitted, point, width, mode, adjustment)
+}
+
+- (CGSize)drawAtPoint:(CGPoint)point
+             forWidth:(CGFloat)width
+             withFont:(id)font
+             fontSize:(CGFloat)size
+        lineBreakMode:(UILineBreakMode)mode
+   baselineAdjustment:(NSInteger)adjustment {
+    let text = to_rust_string(env, this);
+    let original: CGFloat = msg![env; font pointSize];
+    let fitted: id = if size.is_finite() && size > 0.0 && size != original {
+        msg![env; font fontWithSize:size]
+    } else {
+        font
+    };
+    draw_adjusted_line(env, &text, font, fitted, point, width, mode, adjustment)
 }
 
 - (CGSize)drawAtPoint:(CGPoint)point
@@ -2260,25 +2260,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)componentsSeparatedByCharactersInSet:(id)cset { // NSCharacterSet*
-    let string = {
-        let host_object = env.objc.borrow_mut::<StringHostObject>(this);
-        let (orig_string, did_convert) = host_object.convert_to_utf16_inplace();
-        if did_convert {
-            log_dbg!("[{:?} componentsSeparatedByCharactersInSet]: converted string to UTF-16", this);
-        }
-        orig_string.clone()
-    };
-
-    let substrings: Vec<&[u16]> = {
-        string.split(|&c| msg![env; cset characterIsMember:c]).collect()
-    };
-
-    let substrings: Vec<id> = substrings.into_iter().map(|substr| {
-        from_u16_vec(env, substr.to_vec())
-    }).collect();
-
-    let res = ns_array::from_vec(env, substrings);
-    autorelease(env, res)
+    split_on_character_set(env, this, cset)
 }
 
 - (id)substringWithRange:(NSRange)range {
@@ -2365,6 +2347,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::new(StringHostObject::Utf8(Cow::Borrowed("")));
     env.objc.alloc_object(this, host_object, &mut env.mem)
+}
+
+- (id)componentsSeparatedByCharactersInSet:(id)cset { // NSCharacterSet*
+    split_on_character_set(env, this, cset)
 }
 
 - (id)initWithCapacity:(NSUInteger)_capacity {
@@ -2577,6 +2563,31 @@ pub fn get_static_str(env: &mut Environment, from: &'static str) -> id {
     }
 }
 
+/// One owned immutable path per guest main bundle. Never use for arbitrary file lookups.
+pub(super) fn main_bundle_path(env: &mut Environment, path: String) -> id {
+    let string: id = msg_class![env; _touchHLE_NSString_Static alloc];
+    *env.objc.borrow_mut(string) = StringHostObject::Utf8(Cow::Owned(path));
+    string
+}
+
+#[test]
+fn phase28_main_bundle_path_is_stable_but_file_names_are_releasable() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let path = main_bundle_path(env, "/Applications/Example.app".to_owned());
+    let file = from_rust_string(env, "image.png".to_owned());
+    assert!(env.objc.has_static_lifetime(path));
+    assert!(!env.objc.has_static_lifetime(file));
+    release(env, file);
+    release(env, path);
+    release(env, pool);
+    assert_eq!(to_rust_string(env, path), "/Applications/Example.app");
+    assert!(env.objc.get_host_object(file).is_none());
+    env.mem.free(stack);
+}
+
 /// Shortcut for host code, roughly equivalent to
 /// `[[NSString alloc] initWithUTF8String:]` in the proper API.
 pub fn from_rust_string(env: &mut Environment, from: String) -> id {
@@ -2595,6 +2606,28 @@ pub fn mutable_from_rust_string(env: &mut Environment, from: String) -> id {
     string
 }
 
+fn split_on_character_set(env: &mut Environment, this: id, cset: id) -> id {
+    let string = {
+        let host_object = env.objc.borrow_mut::<StringHostObject>(this);
+        let (orig_string, did_convert) = host_object.convert_to_utf16_inplace();
+        if did_convert {
+            log_dbg!("[{:?} componentsSeparatedByCharactersInSet]: converted string to UTF-16", this);
+        }
+        orig_string.clone()
+    };
+
+    let substrings: Vec<&[u16]> = {
+        string.split(|&c| msg![env; cset characterIsMember:c]).collect()
+    };
+
+    let substrings: Vec<id> = substrings.into_iter().map(|substr| {
+        from_u16_vec(env, substr.to_vec())
+    }).collect();
+
+    let res = ns_array::from_vec(env, substrings);
+    autorelease(env, res)
+}
+
 /// Shortcut for host code, allocs and inits with the given u16 vec.
 pub fn from_u16_vec(env: &mut Environment, from: Vec<u16>) -> id {
     let string: id = msg_class![env; _touchHLE_NSString alloc];
@@ -2609,6 +2642,7 @@ pub fn from_u16_vec(env: &mut Environment, from: Vec<u16>) -> id {
 /// TODO: Try to avoid allocating a new String in more cases.
 ///
 /// TODO: Try to avoid converting from UTF-16 in more cases.
+#[track_caller]
 pub fn to_rust_string(env: &mut Environment, string: id) -> Cow<'static, str> {
     // TODO: handle foreign subclasses of NSString
     env.objc
@@ -3031,6 +3065,29 @@ fn line_range_helper(
     )
 }
 
+fn draw_adjusted_line(
+    env: &mut Environment, text: &str, font: id, fitted: id, point: CGPoint,
+    width: CGFloat, mode: UILineBreakMode, adjustment: NSInteger,
+) -> CGSize {
+    let mut origin = point;
+    if fitted != font {
+        match adjustment {
+            0 => {
+                let before: CGFloat = msg![env; font ascender];
+                let after: CGFloat = msg![env; fitted ascender];
+                origin.y += before - after;
+            }
+            1 => {
+                let before: CGFloat = msg![env; font lineHeight];
+                let after: CGFloat = msg![env; fitted lineHeight];
+                origin.y += (before - after) * 0.5;
+            }
+            _ => {}
+        }
+    }
+    ui_font::draw_at_point(env, fitted, text, origin, Some((width, mode)))
+}
+
 // Use the same one-point fitting steps as UILabel, stopping at the
 // requested minimum even if the drawing code must still clip the line.
 fn fitted_line_font(env: &mut Environment, text: &str, font: id, minimum: CGFloat,
@@ -3083,7 +3140,31 @@ mod ns_string_tests {
     }
 
     #[test]
-    fn phase28_split_lists_opt_in_only_preserves_empty_fields() {
+    fn phase28_character_set_split_matches_on_mutable_and_immutable_text() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let original = from_rust_string(env, "a,,b:".to_owned());
+        let editable: id = msg_class![env; NSMutableString new];
+        () = msg![env; editable setString:original];
+        let separators = from_rust_string(env, ",:".to_owned());
+        let set: id = msg_class![env; NSCharacterSet characterSetWithCharactersInString:separators];
+        for text in [original, editable] {
+            let parts: id = msg![env; text componentsSeparatedByCharactersInSet:set];
+            let count: NSUInteger = msg![env; parts count];
+            assert_eq!(count, 4);
+            for (i, expected) in ["a", "", "b", ""].iter().enumerate() {
+                let field: id = msg![env; parts objectAtIndex:(i as NSUInteger)];
+                assert_eq!(to_rust_string(env, field), *expected);
+            }
+        }
+        release(env, separators);
+        release(env, editable);
+        release(env, original);
+        () = msg![env; pool drain];
+    }
+
+    #[test]
+    fn phase28_split_lists_preserve_empty_fields_and_isolate_removal() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let input = from_rust_string(env, "a,,b,".to_owned());
         let comma = from_rust_string(env, ",".to_owned());
@@ -3100,6 +3181,17 @@ mod ns_string_tests {
                 () = msg![env; parts removeLastObject];
                 let last: id = msg![env; parts lastObject];
                 assert_eq!(to_rust_string(env, last), "b");
+            } else {
+                let copy: id = msg![env; parts copy];
+                let remove = env.objc.register_host_selector("removeObjectAtIndex:".to_owned(), &mut env.mem);
+                let allowed: bool = msg![env; copy respondsToSelector:remove];
+                assert!(!allowed);
+                () = msg![env; parts removeObjectAtIndex:1u32];
+                let second: id = msg![env; parts objectAtIndex:1u32];
+                let unchanged: id = msg![env; copy objectAtIndex:1u32];
+                assert_eq!(to_rust_string(env, second), "b");
+                assert_eq!(to_rust_string(env, unchanged), "");
+                release(env, copy);
             }
             () = msg![env; pool drain];
         }

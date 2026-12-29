@@ -35,6 +35,7 @@ struct ObjectEnumeratorHostObject {
 }
 impl HostObject for ObjectEnumeratorHostObject {}
 
+
 fn enumerate_objects_using<F>(env: &mut Environment, array: id, mut visit: F)
 where
     F: FnMut(&mut Environment, id, NSUInteger) -> bool,
@@ -667,14 +668,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
     let path = ns_string::to_rust_string(env, path);
-    // Opt-in only. A game that edits a reopened graph can require
-    // mutable children. This must not affect immutable loads or copies.
-    if env.options.test_array_file {
-        use super::ns_property_list_serialization as plist;
-        return plist::deserialize_plist_from_file_with_mutability(
-            env, GuestPath::new(&path), true, plist::NSPropertyListMutableContainers,
-        );
-    }
+    // Windows-only comparison for legacy callers editing an element
+    // after reopening a saved array. No change to array copies or defaults.
     let tmp = deserialize_plist_from_file(
         env,
         GuestPath::new(&path),
@@ -704,6 +699,26 @@ pub const CLASSES: ClassExports = objc_classes! {
     let res = msg![env; res initWithArray:tmp];
     release(env, tmp);
     res
+}
+
+- (())replaceObjectsInRange:(NSRange)range withObjectsFromArray:(id)other {
+    let count: NSUInteger = msg![env; this count];
+    let target = checked_slice(count, range);
+    let n: NSUInteger = msg![env; other count];
+    (count - range.length).checked_add(n).expect("array size overflow");
+    // The source can be the receiver or an element about to be removed.
+    let mut items = Vec::new();
+    for i in 0..n {
+        let item: id = msg![env; other objectAtIndex:i];
+        items.push(retain(env, item));
+    }
+    for i in target.rev() {
+        () = msg![env; this removeObjectAtIndex:i];
+    }
+    for (index, item) in (range.location..).zip(items) {
+        () = msg![env; this insertObject:item atIndex:index];
+        release(env, item);
+    }
 }
 
 - (())setArray:(id)other {
@@ -854,6 +869,21 @@ pub const CLASSES: ClassExports = objc_classes! {
     build_description(env, this)
 }
 
+@end
+
+// Some legacy callers remove fields in place from a freshly split string.
+// Keep this behavior local to the result. A copy must be an independent
+// ordinary NSArray because the original can still lose elements.
+@implementation _touchHLE_SplitFields: _touchHLE_NSArray
+
+- (())removeObjectAtIndex:(NSUInteger)index {
+    remove_retained_item(env, this, index)
+}
+
+- (id)copyWithZone:(NSZonePtr)_zone {
+    let copy: id = msg_class![env; NSArray alloc];
+    msg![env; copy initWithArray:this]
+}
 @end
 
 // Special variant for use by CFArray with NULL callbacks: objects aren't
@@ -1202,10 +1232,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())removeObjectAtIndex:(NSUInteger)index {
-    let before: NSUInteger = env.objc.borrow::<ArrayHostObject>(this).array.len().try_into().unwrap();
-    let object = env.objc.borrow_mut::<ArrayHostObject>(this).array.remove(index as usize);
-    env.diagnostic_array_event("remove", this.to_bits(), index, object.to_bits(), before, before - 1);
-    release(env, object)
+    remove_retained_item(env, this, index)
 }
 
 - (())removeObjectsInRange:(NSRange)range {
@@ -1315,34 +1342,119 @@ pub const CLASSES: ClassExports = objc_classes! {
 @implementation _touchHLE_NSMutableArray_non_retaining: _touchHLE_NSMutableArray
 
 - (id)subarrayWithRange:(NSRange)range {
-    // No object messages to opaque pointers from a NULL-callback CFArray.
-    array_slice(env, this, range, false)
+    let host = env.objc.borrow::<ArrayHostObject>(this);
+    let (copy, cleanup, equal) = (host.cf_retain, host.cf_cleanup, host.cf_equal);
+    let indices = checked_slice(host.array.len().try_into().unwrap(), range);
+    assert!(copy.is_some() || cleanup.is_none() || indices.is_empty(),
+        "mutable release-only CFArray cannot transfer ownership to a slice");
+    let mut items = host.array[indices.start as usize..indices.end as usize].to_vec();
+    if let Some((allocator, callback)) = copy {
+        for item in &mut items {
+            *item = callback.call_from_host(env, (allocator, *item));
+        }
+    }
+    let result = from_cf_values(env, items, copy, cleanup, equal);
+    autorelease(env, result)
 }
 
 - (())dealloc {
+    cf_clear(env, this);
     env.objc.dealloc_object(this, &mut env.mem)
 }
 
 - (())addObject:(id)object {
     assert_can_grow(env, this);
-    env.objc.borrow_mut::<ArrayHostObject>(this).array.push(object);
+    let stored = cf_acquire(env, this, object);
+    env.objc.borrow_mut::<ArrayHostObject>(this).array.push(stored);
+}
+
+- (())insertObject:(id)object atIndex:(NSUInteger)index {
+    assert_can_grow(env, this);
+    assert!(index as usize <= env.objc.borrow::<ArrayHostObject>(this).array.len());
+    let stored = cf_acquire(env, this, object);
+    env.objc.borrow_mut::<ArrayHostObject>(this).array.insert(index as usize, stored);
 }
 
 - (())removeObjectAtIndex:(NSUInteger)index {
-    env.objc.borrow_mut::<ArrayHostObject>(this).array.remove(index as usize);
+    let old = env.objc.borrow_mut::<ArrayHostObject>(this).array.remove(index as usize);
+    cf_dispose(env, this, old);
 }
 
 - (())replaceObjectAtIndex:(NSUInteger)index withObject:(id)obj {
-    env.objc.borrow_mut::<ArrayHostObject>(this).array[index as usize] = obj;
+    assert!((index as usize) < env.objc.borrow::<ArrayHostObject>(this).array.len());
+    let stored = cf_acquire(env, this, obj);
+    let old = std::mem::replace(&mut env.objc.borrow_mut::<ArrayHostObject>(this).array[index as usize], stored);
+    cf_dispose(env, this, old);
 }
 
 - (())removeLastObject {
-    env.objc.borrow_mut::<ArrayHostObject>(this).array.pop().unwrap();
+    let item = env.objc.borrow_mut::<ArrayHostObject>(this).array.pop();
+    if let Some(item) = item { cf_dispose(env, this, item); }
+}
+
+- (())removeAllObjects {
+    cf_clear(env, this)
+}
+
+- (())exchangeObjectAtIndex:(NSUInteger)first withObjectAtIndex:(NSUInteger)second {
+    env.objc.borrow_mut::<ArrayHostObject>(this).array.swap(first as usize, second as usize);
+}
+
+- (NSUInteger)indexOfObject:(id)object {
+    let count: NSUInteger = msg![env; this count];
+    for i in 0..count {
+        if cf_matches(env, this, i, object) { return i; }
+    }
+    NSNotFound as NSUInteger
+}
+
+- (())removeObject:(id)object {
+    let count: NSUInteger = msg![env; this count];
+    let indices: Vec<_> = (0..count).filter(|&i| cf_matches(env, this, i, object)).collect();
+    for i in indices.into_iter().rev() {
+        () = msg![env; this removeObjectAtIndex:i];
+    }
 }
 
 @end
 
 };
+
+pub(crate) fn configure_cf_array(env: &mut Environment, array: id,
+    copy: Option<(CFAllocatorRef, GuestFunction)>,
+    cleanup: Option<(CFAllocatorRef, GuestFunction)>, equal: Option<GuestFunction>) {
+    let host = env.objc.borrow_mut::<ArrayHostObject>(array);
+    host.cf_retain = copy;
+    host.cf_cleanup = cleanup;
+    host.cf_equal = equal;
+}
+
+fn cf_matches(env: &mut Environment, array: id, i: NSUInteger, object: id) -> bool {
+    let host = env.objc.borrow::<ArrayHostObject>(array);
+    let item = host.array[i as usize];
+    let equal = host.cf_equal;
+    item == object || equal.is_some_and(|f| f.call_from_host(env, (item, object)))
+}
+
+fn cf_acquire(env: &mut Environment, array: id, item: id) -> id {
+    let copy = env.objc.borrow::<ArrayHostObject>(array).cf_retain;
+    match copy {
+        Some((allocator, f)) => f.call_from_host(env, (allocator, item)),
+        None => item,
+    }
+}
+
+fn cf_dispose(env: &mut Environment, array: id, item: id) {
+    let cleanup = env.objc.borrow::<ArrayHostObject>(array).cf_cleanup;
+    if let Some((allocator, f)) = cleanup {
+        () = f.call_from_host(env, (allocator, item));
+    }
+}
+
+fn cf_clear(env: &mut Environment, array: id) {
+    let items = std::mem::take(&mut env.objc.borrow_mut::<ArrayHostObject>(array).array);
+    for item in items { cf_dispose(env, array, item); }
+}
 
 // Callback arrays can contain raw non-object pointers. In particular a
 // release-only table transfers ownership without an implicit retain.
@@ -1480,6 +1592,19 @@ fn object_enumerator_inner_helper(env: &mut Environment, arr: id, vec: Vec<id>) 
         .get_known_class("_touchHLE_NSArray_ObjectEnumerator", &mut env.mem);
     let enumerator = env.objc.alloc_object(class, host_object, &mut env.mem);
     autorelease(env, enumerator)
+}
+
+fn remove_retained_item(env: &mut Environment, this: id, index: NSUInteger) {
+    let before: NSUInteger = env.objc.borrow::<ArrayHostObject>(this).array.len().try_into().unwrap();
+    let object = env.objc.borrow_mut::<ArrayHostObject>(this).array.remove(index as usize);
+    env.diagnostic_array_event("remove", this.to_bits(), index, object.to_bits(), before, before - 1);
+    release(env, object)
+}
+
+pub(super) fn split_fields(env: &mut Environment, objects: Vec<id>) -> id {
+    let array: id = msg_class![env; _touchHLE_SplitFields alloc];
+    env.objc.borrow_mut::<ArrayHostObject>(array).array = objects;
+    array
 }
 
 fn mutable_copy_inner(env: &mut Environment, arr: id) -> id {
@@ -1657,6 +1782,31 @@ mod tests {
     }
 
     #[test]
+    fn phase28_array_range_replace_can_grow_from_self_and_shrink() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let a: id = msg_class![env; NSObject new];
+        let b: id = msg_class![env; NSObject new];
+        let items = vec![retain(env, a), retain(env, b)];
+        let dest = mutable_from_vec(env, items);
+        let r = NSRange { location: 1, length: 1 };
+        () = msg![env; dest replaceObjectsInRange:r withObjectsFromArray:dest];
+        for (i, object) in [a, a, b].into_iter().enumerate() {
+            let actual: id = msg![env; dest objectAtIndex:(i as NSUInteger)];
+            assert_eq!(actual, object);
+        }
+        let empty = from_vec(env, vec![]);
+        let r = NSRange { location: 0, length: 2 };
+        () = msg![env; dest replaceObjectsInRange:r withObjectsFromArray:empty];
+        let count: NSUInteger = msg![env; dest count];
+        assert_eq!(count, 1);
+        assert_eq!(env.objc.get_refcount(a).get(), 1);
+        assert_eq!(env.objc.get_refcount(b).get(), 2);
+        for item in [dest, empty, a, b] { release(env, item); }
+    }
+
+    #[test]
     fn phase28_set_array_snapshots_owned_source_and_preserves_order() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let a: id = msg_class![env; NSObject new];
@@ -1719,6 +1869,7 @@ mod tests {
         assert_eq!(env.objc.get_refcount(expected[0]).get(), 2);
         release(env, result);
     }
+
 
     #[test]
     fn phase18_mutable_slice_snapshot_and_ownership() {

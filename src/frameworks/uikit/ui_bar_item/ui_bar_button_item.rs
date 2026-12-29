@@ -29,6 +29,8 @@ pub const UIBarButtonSystemItemCancel: UIBarButtonSystemItem = 1;
 pub const UIBarButtonSystemItemFlexibleSpace: UIBarButtonSystemItem = 5;
 pub const UIBarButtonSystemItemFixedSpace: UIBarButtonSystemItem = 6;
 
+pub const UIBarButtonSystemItemRefresh: UIBarButtonSystemItem = 13;
+
 pub struct UIBarButtonItemHostObject {
     superclass: UIBarItemHostObject,
     pub style: UIBarButtonItemStyle,
@@ -306,6 +308,13 @@ pub const CLASSES: ClassExports = objc_classes! {
             (title, label, UIBarButtonItemStylePlain)
         }
 
+        UIBarButtonSystemItemRefresh => {
+            // Only the internal view needs a caption. Keep the guest's
+            // system item untitled. The label works without a symbol font.
+            let caption = get_static_str(env, "Refresh");
+            (nil, make_label(env, caption), UIBarButtonItemStylePlain)
+        }
+
         UIBarButtonSystemItemFlexibleSpace
         | UIBarButtonSystemItemFixedSpace => {
             (nil, nil, UIBarButtonItemStylePlain)
@@ -336,7 +345,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     if target != nil {
         retain(env, target);
     }
-    retain(env, custom_view);
+    if system_item == UIBarButtonSystemItemRefresh {
+        // The allocated control belongs to this item. The control itself
+        // retains the label via addSubview:.
+        release(env, label);
+    } else {
+        retain(env, custom_view);
+    }
 
     msg_super![env; this init]
 }
@@ -502,6 +517,43 @@ mod tests {
         assert_eq!(stored_action, action);
         release(env, target);
         release(env, item);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
+    fn phase28_refresh_item_has_action_and_visible_internal_caption() {
+        let mut env = crate::Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let target: id = msg_class![env; NSObject new];
+        let action = env
+            .objc
+            .register_host_selector("refresh:".to_owned(), &mut env.mem);
+        let item: id = msg_class![env; UIBarButtonItem alloc];
+        let item: id = msg![env; item initWithBarButtonSystemItem:13_i32
+                                           target:target
+                                           action:action];
+        let title: id = msg![env; item title];
+        let style: UIBarButtonItemStyle = msg![env; item style];
+        assert_eq!(title, nil);
+        let host = env.objc.borrow::<UIBarButtonItemHostObject>(item);
+        assert_eq!(host.system_item, Some(UIBarButtonSystemItemRefresh));
+        assert_eq!(host.target, target);
+        assert_eq!(host.action, Some(action));
+        let view = host.custom_view;
+        let label = host.label;
+        let parent: id = msg![env; label superview];
+        assert_eq!(parent, view);
+        let caption: id = msg![env; label text];
+        assert_eq!(to_rust_string(env, caption), "Refresh");
+        let size: CGSize = msg![env; item sizeThatFits:(CGSize { width: 320.0, height: 44.0 })];
+        let w = size.width;
+        assert!(w > 30.0 && w < 140.0);
+        assert_eq!(style, UIBarButtonItemStylePlain);
+        release(env, item);
+        release(env, target);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);
     }

@@ -669,6 +669,56 @@ mod tests {
     }
 
     #[test]
+    fn phase28_transaction_completion_waits_for_last_animation_and_runs_once() {
+        use crate::objc::{id, msg, msg_class, release, nil};
+        use crate::frameworks::core_animation::ca_transaction::drain_completions;
+        with_guest_test(|env| {
+            let pool: id = msg_class![env; NSAutoreleasePool new];
+            let view: id = msg_class![env; UIView new];
+            let layer: id = msg![env; view layer];
+            let out = env.mem.alloc_and_write(0u32);
+            let descriptor = env.mem.alloc(8).cast::<u32>();
+            env.mem.write(descriptor, 0);
+            env.mem.write(descriptor + 1, 24);
+            let invoke = env.mem.alloc(20).cast::<u32>();
+            for (i, ins) in [0xe5902014u32, 0xe5921000, 0xe2811001, 0xe5821000, 0xe12fff1e].into_iter().enumerate() {
+                env.mem.write(invoke + i as u32, ins);
+            }
+            let completion = env.mem.alloc(24).cast::<BlockLiteral>();
+            env.mem.write(completion, BlockLiteral {
+                _isa: MutVoidPtr::null(), _flags: 0, _reserved: 0,
+                invoke: GuestFunction::from_addr_with_thumb_bit(invoke.to_bits()),
+                _descriptor: descriptor.cast_void(),
+            });
+            env.mem.write(completion.cast::<u32>() + 5, out.to_bits());
+            let block: id = completion.cast();
+            let animation: id = msg_class![env; CABasicAnimation new];
+            () = msg_class![env; CATransaction begin];
+            () = msg_class![env; CATransaction setCompletionBlock:block];
+            let saved: id = msg_class![env; CATransaction completionBlock];
+            assert_ne!(saved, nil);
+            () = msg![env; layer addAnimation:animation forKey:nil];
+            () = msg![env; layer addAnimation:animation forKey:nil];
+            () = msg_class![env; CATransaction commit];
+            drain_completions(env);
+            assert_eq!(env.mem.read(out), 0);
+            () = msg![env; layer removeAllAnimations];
+            drain_completions(env);
+            drain_completions(env);
+            assert_eq!(env.mem.read(out), 1);
+            () = msg_class![env; CATransaction begin];
+            () = msg_class![env; CATransaction setCompletionBlock:block];
+            () = msg_class![env; CATransaction setCompletionBlock:nil];
+            () = msg_class![env; CATransaction commit];
+            drain_completions(env);
+            assert_eq!(env.mem.read(out), 1);
+            release(env, animation);
+            release(env, view);
+            release(env, pool);
+        });
+    }
+
+    #[test]
     fn phase28_animation_block_lifetime_and_cancellation() {
         use crate::objc::{id, msg, msg_class, release, SEL};
         use crate::frameworks::uikit::ui_view::complete_animations;

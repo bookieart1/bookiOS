@@ -371,11 +371,21 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)absoluteURL {
-    // FIXME: don't assume URL is already absolute
-    let &NSURLHostObject::OtherURL { .. } = env.objc.borrow(this) else {
-        unimplemented!(); // TODO
+    // File URLs capture their base when created. Never resolve against the host.
+    let (base, path, directory) = match env.objc.borrow(this) {
+        NSURLHostObject::OtherURL { .. } => return this,
+        NSURLHostObject::FileURL { ns_string, working_directory, directory, .. } =>
+            (working_directory.as_str().to_owned(), *ns_string, *directory),
     };
-    this
+    let path = to_rust_string(env, path);
+    if path.starts_with('/') {
+        return this;
+    }
+    let resolved = format!("{}/{}", base.trim_end_matches('/'), path);
+    let value = from_rust_string(env, resolved);
+    let file: id = msg_class![env; NSURL fileURLWithPath:value isDirectory:directory];
+    release(env, value);
+    file
 }
 
 - (bool)getFileSystemRepresentation:(MutPtr<u8>)buffer
@@ -810,6 +820,13 @@ mod tests {
             env.objc.borrow(normalized) else { panic!() };
         assert!(*directory);
         assert_eq!(working_directory.as_str(), "/saved");
+        let resolved: id = msg![env; normalized absoluteURL];
+        let same: id = msg![env; resolved absoluteURL];
+        assert_eq!(same, resolved);
+        let spelling = super::url_string(env, resolved);
+        assert_eq!(to_rust_string(env, spelling), "file:///saved/x%20y/");
+        let original = super::url_string(env, normalized);
+        assert_eq!(to_rust_string(env, original), "x%20y/");
         () = msg![env; pool drain];
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);

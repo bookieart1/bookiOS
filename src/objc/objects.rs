@@ -76,6 +76,7 @@ pub(super) struct HostObjectEntry {
 #[derive(Copy, Clone, Debug)]
 struct ZeroRefcountOrigin {
     inside_dealloc: bool,
+    returned: Option<(Class, Class, u32, u32)>,
     thread: ThreadId,
     pc: u32,
     lr: u32,
@@ -392,6 +393,7 @@ impl super::ObjC {
 
     /// Get a reference to a host object and downcast it. Panics if there is
     /// no such object, or if downcasting fails.
+    #[track_caller]
     pub fn borrow_mut<T: AnyHostObject + 'static>(&mut self, object: id) -> &mut T {
         // Rust's borrow checker struggles with loops like this which descend
         // through a data structure with a mutable borrow. The unsafe code is
@@ -473,6 +475,79 @@ impl super::ObjC {
         })
     }
 
+    // A paired guest allocator and finalizer can park a plain guest object
+    // instead of releasing its storage. Never infer this from retain/release.
+    // Revalidate both implementations and the entire member lifecycle at checkout.
+    fn pool_methods(&self, object: id, cls: Class, mem: &Mem) -> Option<(Class, Class, u32, u32)> {
+        let entry = self.objects.get(&object)?;
+        if cls == nil || entry.static_lifetime || entry.refcount.is_some()
+            || entry.zero_refcount_origin.is_none() || self.member_dtors.contains_key(&object)
+            || !entry.host_object.as_any().is::<TrivialHostObject>()
+            || Self::try_read_isa(object, mem) != Some(cls) {
+            return None;
+        }
+        let alloc = self.lookup_selector("allocWithZone:")?;
+        let finish = self.lookup_selector("dealloc")?;
+        let ctor = self.lookup_selector(".cxx_construct");
+        let dtor = self.lookup_selector(".cxx_destruct");
+        let mut owner = cls;
+        let mut pair = None;
+        while owner != nil {
+            let class = self.borrow::<ClassHostObject>(owner);
+            if [ctor,dtor].into_iter().flatten().any(|key| class.methods.contains_key(&key)) {
+                return None;
+            }
+            if pair.is_none() {
+                let meta = self.borrow::<ClassHostObject>(Self::read_isa(owner, mem));
+                if class.methods.contains_key(&finish) || meta.methods.contains_key(&alloc) {
+                    let alloc_method = meta.methods.get(&alloc)?;
+                    let finish_method = class.methods.get(&finish)?;
+                    if alloc_method.types != "@12@0:4^{_NSZone=}8" || finish_method.types != "v8@0:4" {
+                        return None;
+                    }
+                    let super::IMP::Guest(a) = &alloc_method.imp else { return None };
+                    let super::IMP::Guest(d) = &finish_method.imp else { return None };
+                    let a = a.addr_with_thumb_bit();
+                    let d = d.addr_with_thumb_bit();
+                    if a < 4096 || d < 4096 { return None; }
+                    pair = Some((cls,owner,a,d));
+                }
+            }
+            owner = class.superclass;
+        }
+        pair
+    }
+
+    pub(crate) fn note_returned_dealloc(&mut self, object: id, cls: Class, mem: &Mem) -> bool {
+        let Some(pair) = self.pool_methods(object, cls, mem) else { return false };
+        let entry = self.objects.get_mut(&object).unwrap();
+        let origin = entry.zero_refcount_origin.as_mut().unwrap();
+        if origin.returned.is_some() { return false; }
+        origin.returned = Some(pair);
+        true
+    }
+
+    pub(crate) fn pool_checkout(&mut self, object: id, cls: Class, mem: &mut Mem,
+                                thread: ThreadId, allow: bool) -> bool {
+        let Some(entry) = self.objects.get(&object) else { return false };
+        let Some(origin) = entry.zero_refcount_origin else { return false };
+        if origin.thread != thread || origin.returned.is_none()
+            || origin.returned != self.pool_methods(object, cls, mem) {
+            return false;
+        }
+        if !allow {
+            return true;
+        }
+        let entry = self.objects.get_mut(&object).unwrap();
+        entry.zero_refcount_origin = None;
+        entry.refcount = NonZeroU32::new(1);
+        let size = self.borrow::<ClassHostObject>(cls).instance_size;
+        if let Some(history) = &mut mem.object_history {
+            history.allocated(object.to_bits(), cls.to_bits(), size);
+        }
+        true
+    }
+
     /// Increase the refcount of a reference-counted object. Do not call this
     /// directly unless you're implementing `release` on `NSObject`. That method
     /// may be overridden.
@@ -533,6 +608,7 @@ impl super::ObjC {
             entry.refcount = None;
             entry.zero_refcount_origin = Some(ZeroRefcountOrigin {
                 inside_dealloc: false,
+                returned: None,
                 thread: current_thread,
                 pc,
                 lr,
@@ -585,6 +661,55 @@ pub(super) fn object_getClass(env: &mut Environment, obj: id) -> Class {
     } else {
         super::ObjC::read_isa(obj, &env.mem)
     }
+}
+
+#[test]
+fn phase28_pool_needs_completed_custom_dealloc_and_same_class_allocator() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let cls = env.objc.get_known_class("UIResponder", &mut env.mem);
+    let other = env.objc.get_known_class("NSObject", &mut env.mem);
+    let meta = super::ObjC::read_isa(cls, &env.mem);
+    let alloc = env.objc.register_host_selector("allocWithZone:".into(), &mut env.mem);
+    let finish = env.objc.register_host_selector("dealloc".into(), &mut env.mem);
+    let obj = env.objc.alloc_object(cls, Box::new(TrivialHostObject), &mut env.mem);
+    let thread = env.current_thread;
+    assert!(!env.objc.note_returned_dealloc(obj, cls, &env.mem));
+    assert!(env.objc.decrement_refcount(obj, thread, 0, 0));
+    assert!(!env.objc.note_returned_dealloc(obj, cls, &env.mem));
+    let method = |address, types: &str| super::methods::Method {
+        types: types.to_owned(),
+        imp: super::IMP::Guest(crate::abi::GuestFunction::from_addr_with_thumb_bit(address)),
+    };
+    let zone = "@12@0:4^{_NSZone=}8";
+    env.objc.borrow_mut::<ClassHostObject>(meta).methods.insert(alloc, method(0x5000,zone));
+    assert!(!env.objc.note_returned_dealloc(obj, cls, &env.mem));
+    env.objc.borrow_mut::<ClassHostObject>(cls).methods.insert(finish, method(0x6000,"@8@0:4"));
+    assert!(!env.objc.note_returned_dealloc(obj, cls, &env.mem));
+    env.objc.borrow_mut::<ClassHostObject>(cls).methods.insert(finish, method(0x6000,"v8@0:4"));
+    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread,true));
+    assert!(env.objc.note_returned_dealloc(obj, cls, &env.mem));
+    assert!(!env.objc.note_returned_dealloc(obj, cls, &env.mem));
+    assert!(!env.objc.pool_checkout(obj,other,&mut env.mem,thread,true));
+    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread + 1,true));
+    assert!(!env.objc.pool_checkout(cls,meta,&mut env.mem,thread,true));
+    env.objc.member_dtors.insert(obj,Vec::new());
+    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread,true));
+    env.objc.member_dtors.remove(&obj);
+    let ctor = env.objc.register_host_selector(".cxx_construct".into(), &mut env.mem);
+    env.objc.borrow_mut::<ClassHostObject>(cls).methods.insert(ctor,method(0x7000,"@8@0:4"));
+    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread,true));
+    env.objc.borrow_mut::<ClassHostObject>(cls).methods.remove(&ctor);
+    env.objc.borrow_mut::<ClassHostObject>(meta).methods.insert(alloc,method(0x8000,zone));
+    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread,true));
+    env.objc.borrow_mut::<ClassHostObject>(meta).methods.insert(alloc,method(0x5000,zone));
+    assert!(env.objc.pool_checkout(obj,cls,&mut env.mem,thread,false));
+    assert_eq!(env.objc.refcount_for_diagnostics(obj), None);
+    assert!(env.objc.pool_checkout(obj,cls,&mut env.mem,thread,true));
+    assert_eq!(env.objc.get_refcount(obj).get(),1);
+    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread,true));
+    assert!(env.objc.decrement_refcount(obj,thread,0,0));
+    env.objc.dealloc_object(obj,&mut env.mem);
+    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread,true));
 }
 
 #[test]

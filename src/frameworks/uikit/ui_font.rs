@@ -681,6 +681,7 @@ pub fn draw_at_point(
 
     let (kind, size) = font_properties(env, font);
 
+    let top_left = env.framework_state.uikit.ui_graphics.image_contexts.last() == Some(&context);
     let font = get_font(&mut env.framework_state.uikit.ui_font, kind, text);
 
     let width_and_line_break_mode =
@@ -689,6 +690,9 @@ pub fn draw_at_point(
     let (width, height) = font.calculate_text_size(size, text, width_and_line_break_mode);
 
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
+    if top_left {
+        drawer.use_top_left_rows();
+    }
     let fill_color = drawer.rgb_fill_color();
     let oversample = drawer.transform_scale();
 
@@ -735,9 +739,13 @@ pub fn draw_in_rect(
 
     let (kind, size) = font_properties(env, font);
 
+    let top_left = env.framework_state.uikit.ui_graphics.image_contexts.last() == Some(&context);
     let font = get_font(&mut env.framework_state.uikit.ui_font, kind, text);
 
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
+    if top_left {
+        drawer.use_top_left_rows();
+    }
     let fill_color = drawer.rgb_fill_color();
     let oversample = drawer.transform_scale();
 

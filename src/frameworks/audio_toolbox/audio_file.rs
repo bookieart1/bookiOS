@@ -116,7 +116,7 @@ pub fn AudioFileOpenURL(
     }
 
     let path = to_rust_path(env, in_file_ref);
-    let audio_file = match audio::AudioFile::open_for_reading(path, &env.fs) {
+    let audio_file = match audio::AudioFile::open_for_packets(path.as_ref(), &env.fs) {
         Ok(audio_file) => audio_file,
         Err(error) => {
             log!(
@@ -187,41 +187,13 @@ pub fn AudioFileOpenWithCallbacks(
     // TODO: We're just reading in the whole file at once and parsing it here,
     // this should change when streaming parsing is implemented.
     let size: i64 = getsize_callback.call_from_host(env, (client_data,));
-    let size: u32 = size.try_into().unwrap();
-
-    assert!(
-        size != 0,
-        "0 byte size of file for AudioFileOpenWithCallbacks(), likely bad!"
-    );
-
-    let data_ptr: MutPtr<u8> = env.mem.alloc(size).cast();
-    let bytes_read_ptr: MutPtr<u32> = env.mem.alloc(guest_size_of::<u32>()).cast();
-
-    env.mem.write(bytes_read_ptr, 0);
-    log_dbg!(
-        "AudioFileOpenWithCallbacks() calling read: {:?}",
-        (client_data, 0_i64, size, data_ptr, bytes_read_ptr)
-    );
-    let status: OSStatus =
-        read_callback.call_from_host(env, (client_data, 0_i64, size, data_ptr, bytes_read_ptr));
-    if status != 0 {
-        log!(
-            "AudioFileOpenWithCallbacks() failed read, returning {}",
-            fourcc(&status.to_le_bytes())
-        );
-
-        return status;
-    }
-
-    assert!(
-        env.mem.read(bytes_read_ptr) == size,
-        "Bytes read != size for AudioFileOpenWithCallbacks(), likely bad!"
-    );
-
-    let data_vec = env
-        .mem
-        .bytes_at(data_ptr, env.mem.read(bytes_read_ptr))
-        .to_vec();
+    let Ok(size) = u32::try_from(size) else { return kAudioFileBadPropertySizeError };
+    let data_vec = match read_callback_data(env, size, |env, pos, len, data, count| {
+        read_callback.call_from_host(env, (client_data, pos, len, data, count))
+    }) {
+        Ok(bytes) => bytes,
+        Err(status) => return status,
+    };
 
     let Ok(guest_audio_file) = guest_audio_file_read_from_vec(env, data_vec) else {
         log!("Warning: AudioFileOpenWithCallbacks() failed parse");
@@ -236,6 +208,62 @@ pub fn AudioFileOpenWithCallbacks(
     );
 
     0 // success
+}
+
+// The client owns neither temporary pointer. Copy each successful read
+// before releasing scratch space, including when parsing later fails.
+fn read_callback_data(
+    env: &mut Environment,
+    size: u32,
+    mut read: impl FnMut(&mut Environment, i64, u32, MutPtr<u8>, MutPtr<u32>) -> OSStatus,
+) -> Result<Vec<u8>, OSStatus> {
+    if size == 0 { return Err(kAudioFileUnsupportedFileTypeError); }
+    let data = env.mem.alloc(size).cast::<u8>();
+    let count = env.mem.alloc_and_write(0u32);
+    let mut pos = 0;
+    let result = loop {
+        let remaining = size - pos;
+        env.mem.write(count, 0);
+        let status = read(env, i64::from(pos), remaining, data + pos, count);
+        if status != 0 { break Err(status); }
+        let n = env.mem.read(count);
+        if n == 0 { break Err(eofErr); }
+        if n > remaining { break Err(kAudioFileBadPropertySizeError); }
+        pos += n;
+        if pos == size { break Ok(env.mem.bytes_at(data, size).to_vec()); }
+    };
+    env.mem.free(count.cast());
+    env.mem.free(data.cast());
+    result
+}
+
+#[test]
+fn phase28_callback_file_reads_short_buffers_errors_and_releases_storage() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let bytes = b"sound";
+    let mut positions = Vec::new();
+    let result = read_callback_data(env, 5, |env, pos, len, data, count| {
+        positions.push(pos);
+        let n = len.min(2);
+        env.mem.bytes_at_mut(data, n).copy_from_slice(&bytes[pos as usize..][..n as usize]);
+        env.mem.write(count, n);
+        0
+    });
+    assert_eq!(result.unwrap(), bytes);
+    assert_eq!(positions, [0, 2, 4]);
+    let mut addresses = std::collections::HashSet::new();
+    for i in 0..32 {
+        let (status, actual, expected) = [(0, 0, eofErr), (0, 6, kAudioFileBadPropertySizeError),
+            (-43, 1, -43)][i % 3];
+        let result = read_callback_data(env, 5, |env, _, _, data, count| {
+            addresses.insert((data.to_bits(), count.to_bits()));
+            env.mem.write(count, actual);
+            status
+        });
+        assert_eq!(result, Err(expected));
+    }
+    assert!(addresses.len() < 32);
+    assert!(read_callback_data(env, 0, |_,_,_,_,_| unreachable!()).is_err());
 }
 
 /// The size of a property, or [None] if it's not supported. Unsupported
@@ -439,10 +467,10 @@ pub fn AudioFileReadBytes(
     let bytes_to_read = env.mem.read(io_num_bytes);
     let buffer_slice = env.mem.bytes_at_mut(out_buffer.cast(), bytes_to_read);
 
-    let bytes_read = host_object
-        .audio_file
-        .read_bytes(in_starting_byte.try_into().unwrap(), buffer_slice)
-        .unwrap(); // TODO: handle seek error?
+    let Ok(bytes_read) = host_object.audio_file.read_bytes(in_starting_byte as u64, buffer_slice) else {
+        env.mem.write(io_num_bytes, 0);
+        return kAudioFileUnspecifiedError;
+    };
     env.mem.write(io_num_bytes, bytes_read.try_into().unwrap());
 
     if bytes_read < bytes_to_read as usize {
@@ -484,10 +512,11 @@ fn read_compressed_packets(
     let total: u32 = packets.iter().map(|&(_, size)| size).sum();
     if let Some(&(first_offset, _)) = packets.first() {
         let buffer = env.mem.bytes_at_mut(out_buffer.cast(), total);
-        host_object
-            .audio_file
-            .read_bytes(first_offset, buffer)
-            .unwrap();
+        if host_object.audio_file.read_bytes(first_offset, buffer) != Ok(total as usize) {
+            env.mem.write(io_num_bytes, 0);
+            env.mem.write(io_num_packets, 0);
+            return kAudioFileUnspecifiedError;
+        }
     }
 
     let descriptions: MutPtr<AudioStreamPacketDescription> = out_packet_descriptions.cast();
@@ -542,6 +571,19 @@ fn AudioFileReadPacketData(
         );
     }
 
+    // The newer API takes a byte capacity as well as the packet count.
+    // Never write part of a fixed-size packet to fill the remainder.
+    return_if_null!(io_num_bytes);
+    return_if_null!(io_num_packets);
+    let capacity = env.mem.read(io_num_bytes);
+    let requested = env.mem.read(io_num_packets);
+    let packet_size = host_object.audio_file.packet_size_fixed();
+    let count = requested.min(capacity / packet_size);
+    env.mem.write(io_num_packets, count);
+    if count == 0 {
+        env.mem.write(io_num_bytes, 0);
+        return 0;
+    }
     AudioFileReadPackets(
         env,
         in_audio_file,
@@ -669,7 +711,7 @@ pub(crate) fn guest_audio_file_read_from_vec(
     env: &mut Environment,
     data_vec: Vec<u8>,
 ) -> Result<AudioFileID, audio::AudioFileOpenError> {
-    let audio_file = audio::AudioFile::read_from_vec(data_vec)?;
+    let audio_file = audio::AudioFile::from_packet_source(data_vec)?;
     let guest_audio_file = env.mem.alloc_and_write(OpaqueAudioFileID { _filler: 0 });
 
     let host_object = AudioFileHostObject { audio_file };
@@ -707,4 +749,33 @@ fn phase28_wav_and_adts_hints_do_not_create_handles_for_missing_data() {
     env.mem.free(out.cast());
     env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
     env.mem.free(stack);
+}
+
+#[test]
+fn phase28_audio_packet_capacity_limits_whole_stereo_frames() {
+    use crate::mem::Ptr;
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let mut bytes = b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x22\x56\0\0\x88\x58\x01\0\x04\0\x10\0data\x08\0\0\0".to_vec();
+    bytes.extend_from_slice(&[1,2,3,4,5,6,7,8]);
+    let file = guest_audio_file_read_from_vec(env, bytes).unwrap();
+    let capacity = env.mem.alloc_and_write(0u32);
+    let packets = env.mem.alloc_and_write(0u32);
+    let dst = env.mem.alloc(8);
+    for limit in [5u32, 3, 0, 4, 7, 8] {
+        env.mem.write(capacity, limit);
+        env.mem.write(packets, 2);
+        env.mem.bytes_at_mut(dst.cast(), 8).fill(99);
+        let result = AudioFileReadPacketData(env, file, false, capacity, Ptr::null(), 0, packets, dst);
+        let n = limit / 4 * 4;
+        assert_eq!(result, 0);
+        assert_eq!(env.mem.read(capacity), n);
+        assert_eq!(env.mem.read(packets), n / 4);
+        let data = env.mem.bytes_at(dst.cast(), 8);
+        assert_eq!(&data[..n as usize], &[1,2,3,4,5,6,7,8][..n as usize]);
+        assert!(data[n as usize..].iter().all(|&b| b == 99));
+    }
+    assert_eq!(AudioFileClose(env, file), 0);
+    env.mem.free(dst);
+    env.mem.free(capacity.cast());
+    env.mem.free(packets.cast());
 }

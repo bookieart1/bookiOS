@@ -951,6 +951,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
     let path = ns_string::to_rust_string(env, path);
+    // Windows-only comparison for legacy callers editing an element
+    // after reopening a saved dictionary. No change to array copies or defaults.
     let tmp = deserialize_plist_from_file(
         env,
         GuestPath::new(&path),

@@ -34,6 +34,8 @@ struct NSKeyedArchiverHostObject {
     current_key: Option<Uid>,
     /// map of id => Uid
     already_archived: HashMap<id, Uid>,
+    // Conditional edges must never cause their target to be traversed.
+    conditional: HashMap<id, Vec<(Option<Uid>, String)>>,
 }
 impl HostObject for NSKeyedArchiverHostObject {}
 
@@ -59,7 +61,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         encoded_data: nil,
         output_data: nil,
         current_key: None,
-        already_archived
+        already_archived,
+        conditional: HashMap::new(),
     }), &mut env.mem)
 }
 
@@ -96,6 +99,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     };
     release(env, old_output_data);
     this
+}
+
+- (())encodeConditionalObject:(id)object
+                       forKey:(id)key {
+    let key = normalize_key(env, key);
+    let host = env.objc.borrow_mut::<NSKeyedArchiverHostObject>(this);
+    let uid = match host.already_archived.get(&object) {
+        Some(uid) => *uid,
+        None => {
+            host.conditional.entry(object).or_default().push((host.current_key, key.clone()));
+            Uid::new(0)
+        }
+    };
+    let scope = get_value_to_encode_for_current_key(env, this);
+    assert!(!scope.contains_key(&key));
+    scope.insert(key, Value::Uid(uid));
 }
 
 - (())encodeObject:(id)object // NSCoding *
@@ -166,7 +185,12 @@ pub const CLASSES: ClassExports = objc_classes! {
            length:(NSUInteger)length
            forKey:(id)key { // NSString *
     let key = normalize_key(env, key);
-    let data = env.mem.bytes_at(bytes.cast(), length).to_vec();
+    // Empty NSData may expose a null bytes pointer.
+    let data = if length == 0 {
+        Vec::new()
+    } else {
+        env.mem.bytes_at(bytes.cast(), length).to_vec()
+    };
     let scope = get_value_to_encode_for_current_key(env, this);
     assert!(!scope.contains_key(&key));
     scope.insert(key, Value::Data(data));
@@ -280,6 +304,16 @@ pub fn encode_object(env: &mut Environment, archiver: id, object: id) -> Uid {
         // Publish identity before encodeWithCoder: can walk back to this
         // object. Back edges are UID references, never new definitions.
         host_object.already_archived.insert(object, new_uid);
+        if let Some(refs) = host_object.conditional.remove(&object) {
+            for (owner, key) in refs {
+                let scope = match owner {
+                    None => host_object.plist.get_mut("$top").unwrap(),
+                    Some(owner) => &mut host_object.plist.get_mut("$objects").unwrap()
+                        .as_array_mut().unwrap()[owner.get() as usize],
+                };
+                scope.as_dictionary_mut().unwrap().insert(key, Value::Uid(new_uid));
+            }
+        }
         if object == class {
             // If the class selector returns itself, we're encoding a Class
             let mut classname = None;
@@ -348,6 +382,55 @@ fn encode_object_for_key(env: &mut Environment, archiver: id, object: id, normal
 mod tests {
     use super::*;
     use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
+
+    #[test]
+    fn phase28_keyed_conditional_references_follow_only_unconditional_owners() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let archiver: id = msg_class![env; NSKeyedArchiver new];
+        let early = get_static_str(env, "before");
+        let late = get_static_str(env, "after");
+        let owner = get_static_str(env, "owner");
+        let missing = get_static_str(env, "missing");
+        let source: id = msg_class![env; NSMutableArray new];
+        let orphan: id = msg_class![env; NSObject new];
+        () = msg![env; archiver encodeConditionalObject:orphan forKey:missing];
+        () = msg![env; archiver encodeConditionalObject:source forKey:early];
+        () = msg![env; archiver encodeObject:source forKey:owner];
+        () = msg![env; archiver encodeConditionalObject:source forKey:late];
+        let data: id = msg![env; archiver encodedData];
+        let reader: id = msg_class![env; NSKeyedUnarchiver alloc];
+        let reader: id = msg![env; reader initForReadingWithData:data];
+        let actual: id = msg![env; reader decodeObjectForKey:owner];
+        assert_ne!(actual, nil);
+        for key in [early, late, missing] {
+            let edge: id = msg![env; reader decodeObjectForKey:key];
+            assert_eq!(edge, if key == missing { nil } else { actual });
+        }
+        for obj in [reader, archiver, orphan, source, pool] {
+            release(env, obj);
+        }
+        env.mem.free(stack);
+    }
+
+    #[test]
+    fn phase28_empty_data_archives_without_reading_a_null_pointer() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let source: id = msg_class![env; NSMutableData new];
+        let data: id = msg_class![env; NSKeyedArchiver archivedDataWithRootObject:source];
+        let copy: id = msg_class![env; NSKeyedUnarchiver unarchiveObjectWithData:data];
+        assert_ne!(copy, nil);
+        let size: NSUInteger = msg![env; copy length];
+        assert_eq!(size, 0);
+        release(env, source);
+        release(env, pool);
+        env.mem.free(stack);
+    }
 
     #[test]
     fn phase24_keyed_archive_back_reference_preserves_identity() {

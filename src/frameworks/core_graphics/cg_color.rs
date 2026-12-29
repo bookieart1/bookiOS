@@ -145,6 +145,12 @@ fn CGColorCreate(
     from_rgba(env, (r, g, b, a))
 }
 
+fn CGColorCreateCopyWithAlpha(env: &mut Environment, color: CGColorRef, alpha: CGFloat) -> CGColorRef {
+    if color.is_null() { return color; }
+    let (r, g, b, _) = to_rgba(&env.objc, color);
+    from_rgba(env, (r, g, b, alpha))
+}
+
 fn CGColorCreateGenericRGB(
     env: &mut Environment,
     r: CGFloat,
@@ -178,6 +184,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGColorRetain(_)),
     export_c_func!(CGColorRelease(_)),
     export_c_func!(CGColorCreate(_, _)),
+    export_c_func!(CGColorCreateCopyWithAlpha(_, _)),
     export_c_func!(CGColorCreateGenericRGB(_, _, _, _)),
     export_c_func!(CGColorEqualToColor(_, _)),
     export_c_func!(CGColorGetColorSpace(_)),
@@ -243,6 +250,21 @@ mod tests {
     use crate::frameworks::core_graphics::cg_color_space::{
         kCGColorSpaceModelRGB, CGColorSpaceGetModel,
     };
+
+    #[test]
+    fn phase28_color_copy_replaces_alpha_and_owns_components() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let source = from_rgba(env, (0.125, 0.25, 0.5, 0.75));
+        let copy = CGColorCreateCopyWithAlpha(env, source, 0.25);
+        let components = CGColorGetComponents(env, copy);
+        assert_ne!(components, CGColorGetComponents(env, source));
+        assert_eq!(to_rgba(&env.objc, source).3, 0.75);
+        CGColorRelease(env, source);
+        assert_eq!(to_rgba(&env.objc, copy), (0.125, 0.25, 0.5, 0.25));
+        assert_eq!(env.mem.read(components + 3), 0.25);
+        CGColorRelease(env, copy);
+        assert!(CGColorCreateCopyWithAlpha(env, Ptr::null(), 0.5).is_null());
+    }
 
     #[test]
     fn color_space_getter_returns_a_stable_borrowed_rgb_space() {

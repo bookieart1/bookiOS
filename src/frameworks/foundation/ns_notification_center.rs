@@ -209,6 +209,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())postNotificationName:(NSNotificationName)name
                     object:(id)object
                   userInfo:(id)user_info { // NSDictionary*
+    if object != nil && env.objc.inside_final_release(object, env.current_thread) {
+        return super::ns_notification::post_from_finalizer(env, this, name, object, user_info);
+    }
     let notification: id = msg_class![env; NSNotification alloc];
     let notification: id = msg![env; notification initWithName:name
                                                         object:object

@@ -29,7 +29,7 @@ pub(super) struct State {
     // Non-owning. The outer drawLayer call already pushed this context.
     #[cfg(windows)]
     pub(super) view_context: Option<CGContextRef>,
-    image_contexts: Vec<CGContextRef>,
+    pub(super) image_contexts: Vec<CGContextRef>,
     focused_context_events: u8,
 }
 
@@ -393,7 +393,24 @@ fn phase28_fit_width_measure_draw_and_clip() {
                 first.get_or_insert(i / 96);
             }
         }
-        rows.push(first.expect("ink"));
+        let expected = data.to_vec();
+        let first_row = first.expect("ink");
+        if adjustment == 2 {
+            assert!(first_row < 12, "top-aligned text must begin near the top");
+        }
+        rows.push(first_row);
+        UIGraphicsEndImageContext(env);
+        UIGraphicsBeginImageContext(env, CGSize { width: 96.0, height: 48.0 });
+        let ctx = UIGraphicsGetCurrentContext(env);
+        crate::frameworks::core_graphics::cg_context::CGContextSetRGBFillColor(
+            env, ctx, 1.0, 1.0, 1.0, 1.0,
+        );
+        let fixed: CGSize = msg![env; label drawAtPoint:point forWidth:width withFont:font
+            fontSize:12.0f32 lineBreakMode:mode baselineAdjustment:adjustment];
+        assert_eq!((fixed.width, fixed.height), (drawn.width, drawn.height));
+        let image = UIGraphicsGetImageFromCurrentImageContext(env);
+        let cg: id = msg![env; image CGImage];
+        assert!(borrow_image(&env.objc, cg).pixels() == expected.as_slice());
         UIGraphicsEndImageContext(env);
     }
     assert!(rows[0] != rows[2] && rows[1] != rows[2]);

@@ -615,6 +615,8 @@ fn phase26c_guest_cpp_members_are_local_ordered_and_optional() {
         let witness = env.mem.alloc_and_write(0u32);
         install_member_fixture(env, root, witness, 1, false);
         install_member_fixture(env, child, witness, 2, false);
+        assert!(env.options.objc_cxx_members);
+        env.options.objc_cxx_members = false;
         let off: id = msg![env; child alloc];
         release(env, off);
         assert_eq!(env.mem.read(witness), 0);
@@ -649,6 +651,8 @@ fn phase28_controller_cpp_members_are_local_ordered_and_optional() {
         let witness = env.mem.alloc_and_write(0u32);
         install_member_fixture(env, root, witness, 1, false);
         install_member_fixture(env, child, witness, 2, false);
+        assert!(env.options.objc_cxx_members);
+        env.options.objc_cxx_members = false;
         let off: id = msg![env; child alloc];
         release(env, off);
         assert_eq!(env.mem.read(witness), 0);
@@ -764,6 +768,8 @@ fn phase26e_view_member_order_and_disabled_path() {
         let witness = env.mem.alloc_and_write(0u32);
         install_member_fixture(env, root, witness, 1, false);
         install_member_fixture(env, scroll, witness, 2, false);
+        assert!(env.options.objc_cxx_members);
+        env.options.objc_cxx_members = false;
         let off: id = msg![env; scroll new];
         release(env, off);
         assert_eq!(env.mem.read(witness), 0);

@@ -413,6 +413,13 @@ pub const CLASSES: ClassExports = objc_classes! {
         .options
         .user_defaults_compatibility_profile
         .rfq_snapshot_and_mutable_reload();
+    // Explicit null is not nil (removal), nor a persistable value. In the
+    // legacy profile reject this write before KVO or mutation. Never convert
+    // a null to a string or silently discard members of nested collections.
+    if rfq_profile && super::ns_null::is_null(env, object) {
+        log!("NSUserDefaults declined a top-level NSNull value");
+        return;
+    }
     let stored_object = if rfq_profile {
         deep_immutable_property_list_snapshot(env, object)
     } else {
@@ -1531,6 +1538,7 @@ mod tests {
     }
 }
 
+
 #[cfg(test)]
 #[test]
 fn phase28_defaults_value_survives_replacement_only_through_pool_drain() {
@@ -1559,4 +1567,31 @@ fn phase28_defaults_value_survives_replacement_only_through_pool_drain() {
     assert!(env.objc.get_host_object(value).is_none());
     release(env, defaults);
     release(env, outer);
+}
+
+
+#[test]
+fn phase28_old_linked_null_defaults_write_preserves_prior_value() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    env.bundle.set_fake_identity_for_test();
+    env.options.user_defaults_compatibility_profile =
+        crate::options::UserDefaultsCompatibilityProfile::Rfq10B500OldLinkedV1;
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let defaults: id = msg_class![env; NSUserDefaults alloc];
+    let dict: id = msg_class![env; NSMutableDictionary new];
+    env.objc.borrow_mut::<NSUserDefaultsHostObject>(defaults).app_domain_dict = dict;
+    let key = ns_string::get_static_str(env, "flag");
+    let null: id = msg_class![env; NSNull null];
+    () = msg![env; defaults setObject:null forKey:key];
+    let empty: id = msg![env; dict objectForKey:key];
+    assert_eq!(empty, nil);
+    let value = ns_string::get_static_str(env, "existing");
+    () = msg![env; dict setObject:value forKey:key];
+    () = msg![env; defaults setObject:null forKey:key];
+    let after: id = msg![env; dict objectForKey:key];
+    assert_eq!(after, value);
+    release(env, defaults);
+    release(env, pool);
 }

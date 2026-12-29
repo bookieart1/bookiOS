@@ -13,6 +13,7 @@ mod media_playlist;
 mod media_query;
 mod movie_player;
 mod music_player;
+mod volume_view;
 
 pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     path: "/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer",
@@ -20,6 +21,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     class_exports: &[
         movie_player::CLASSES,
         music_player::CLASSES,
+        volume_view::CLASSES,
         media_entity::CLASSES,
         media_item_collection::CLASSES,
         media_library::CLASSES,

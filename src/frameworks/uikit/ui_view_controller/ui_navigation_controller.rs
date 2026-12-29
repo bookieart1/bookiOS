@@ -185,9 +185,10 @@ struct UINavigationControllerHostObject {
     navigation_bar: id,
     /// Retained by this controller in addition to its parent bar.
     back_control: id,
-    /// Whether the controller's navigation bar is hidden. The navigation bar
-    /// itself is not rendered yet, but callers can still observe and update the
-    /// public property consistently.
+    // Retained by bar while mounted, explicitly by nav across stack changes.
+    mounted_left: id,
+    defer_root: bool,
+    /// Whether the controller's navigation bar is hidden.
     navigation_bar_hidden: bool,
 }
 impl_HostObject_with_superclass!(UINavigationControllerHostObject);
@@ -209,9 +210,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     // Older UIKit nib archives store the navigation bar and controller stack
     // beside the UIViewController's optional UIView. Reconstruct that public
     // state instead of treating a missing UIView as an empty controller.
+    // Visibility belongs to the controller, independently of UIHidden on
+    // the bar. Restore it before decoding children can mount the first view.
+    let hidden_key = get_static_str(env, "UINavigationBarHidden");
+    if msg![env; coder containsValueForKey:hidden_key] {
+        let hidden: bool = msg![env; coder decodeBoolForKey:hidden_key];
+        env.objc.borrow_mut::<UINavigationControllerHostObject>(this).navigation_bar_hidden = hidden;
+        if env.options.display_trace {
+            log!("restored navigation bar hidden={hidden} from controller archive");
+        }
+    }
     let navigation_bar_key = get_static_str(env, "UINavigationBar");
     let navigation_bar: id = msg![env; coder decodeObjectForKey:navigation_bar_key];
     if navigation_bar != nil {
+        crate::frameworks::uikit::ui_view::ui_navigation_bar::mark_managed(env, navigation_bar);
         retain(env, navigation_bar);
         let old = env
             .objc
@@ -240,6 +252,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initWithRootViewController:(id)root_vc { // UIViewController *
+    // Retain stack and item state, but allow the caller to finish
+    // configuring its navigation item before the root view loads.
+    let host = env.objc.borrow_mut::<UINavigationControllerHostObject>(this);
+    host.defer_root = host.superclass.view == nil && host.navigation_stack.is_empty();
     () = msg![env; this pushViewController:root_vc animated:false];
     this
 }
@@ -257,6 +273,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     if button != nil {
         () = msg![env; button removeFromSuperview];
         release(env, button);
+    }
+    let left = env.objc.borrow::<UINavigationControllerHostObject>(this).mounted_left;
+    if left != nil {
+        () = msg![env; left removeFromSuperview];
+        release(env, left);
     }
     release(env, navigation_bar);
     msg_super![env; this dealloc]
@@ -284,39 +305,21 @@ pub const CLASSES: ClassExports = objc_classes! {
     let navigation_item: id = msg![env; view_controller navigationItem];
     () = msg![env; navigation_bar pushNavigationItem:navigation_item animated:false];
 
-    // UIKit has loaded the destination view (and therefore delivered its
-    // one-time viewDidLoad) before telling the navigation delegate that the
-    // controller is about to be shown. Older applications use that ordering
-    // to prepare appearance state from outlets populated in viewDidLoad.
-    let vc_view: id = msg![env; view_controller view];
+    let host = env.objc.borrow_mut::<UINavigationControllerHostObject>(this);
+    if host.defer_root && host.navigation_stack.len() == 1 { return; }
+    host.defer_root = false;
+    show_top(env, this, view_controller);
+}
 
-    let delegate = env.objc.borrow::<UINavigationControllerHostObject>(this).delegate;
-    let sel: SEL = env
-        .objc
-        .register_host_selector(
-            "navigationController:willShowViewController:animated:".to_string(),
-            &mut env.mem
-        );
-    let responds: bool = msg![env; delegate respondsToSelector:sel];
-    if responds {
-        () = msg![env; delegate navigationController:this willShowViewController:view_controller animated:false];
+- (id)view {
+    let view: id = msg_super![env; this view];
+    let host = env.objc.borrow_mut::<UINavigationControllerHostObject>(this);
+    if std::mem::take(&mut host.defer_root) {
+        if let Some(top) = host.navigation_stack.last().copied() {
+            show_top(env, this, top);
+        }
     }
-    let self_view: id = msg![env; this view];
-    // TODO: animations
-    () = msg![env; view_controller viewWillAppear:false];
-    () = msg![env; self_view addSubview:vc_view];
-    refresh_back_control(env, this);
-    () = msg![env; view_controller viewDidAppear:false];
-    let sel: SEL = env
-        .objc
-        .register_host_selector(
-            "navigationController:didShowViewController:animated:".to_string(),
-            &mut env.mem
-        );
-    let responds: bool  = msg![env; delegate respondsToSelector:sel];
-    if responds {
-        () = msg![env; delegate navigationController:this didShowViewController:view_controller animated:false];
-    }
+    view
 }
 
 // Pre-iOS 6 rotation policy belongs to the visible content. The superclass
@@ -424,6 +427,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let bar: id = msg_class![env; UINavigationBar alloc];
     let frame = CGRect::default();
     let bar: id = msg![env; bar initWithFrame:frame];
+    crate::frameworks::uikit::ui_view::ui_navigation_bar::mark_managed(env, bar);
     env.objc
         .borrow_mut::<UINavigationControllerHostObject>(this)
         .navigation_bar = bar;
@@ -494,9 +498,70 @@ fn pop_controllers(env: &mut crate::Environment, nav: id, animated: bool, root: 
     popped
 }
 
-// Optional until more archived navigation controllers are exercised. Mount
-// the real bar only when UIKit supplies the default Back item. No replacement
-// for a custom left item, no interception of a title screen or hidden bar.
+// Reconcile navigation controls after a presentation changes the container.
+pub(super) fn refresh_presented_nav(env: &mut crate::Environment, controller: id) {
+    if env.options.navigation_back_control &&
+        env.objc.get_host_object(controller)
+            .is_some_and(|o| o.as_any().is::<UINavigationControllerHostObject>()) {
+        refresh_back_control(env, controller);
+    }
+}
+
+fn show_top(env: &mut crate::Environment, this: id, view_controller: id) {
+    // UIKit has loaded the destination view (and therefore delivered its
+    // one-time viewDidLoad) before telling the navigation delegate that the
+    // controller is about to be shown. Older applications use that ordering
+    // to prepare appearance state from outlets populated in viewDidLoad.
+    let vc_view: id = msg![env; view_controller view];
+
+    let delegate = env.objc.borrow::<UINavigationControllerHostObject>(this).delegate;
+    let sel: SEL = env
+        .objc
+        .register_host_selector(
+            "navigationController:willShowViewController:animated:".to_string(),
+            &mut env.mem
+        );
+    let responds: bool = msg![env; delegate respondsToSelector:sel];
+    if responds {
+        () = msg![env; delegate navigationController:this willShowViewController:view_controller animated:false];
+    }
+    let self_view: id = msg![env; this view];
+    // A controller can position children using its own bounds in
+    // viewWillAppear, before it reveals the bar. Supply the container
+    // size first and let refresh_back_control apply the final inset.
+    if env.options.resize_flexible_views && env.options.navigation_back_control
+        && env.objc.borrow::<UINavigationControllerHostObject>(this).navigation_stack.len() > 1
+        && !env.objc.borrow::<super::UIViewControllerHostObject>(view_controller).archived_full_screen
+    {
+        let bounds: CGRect = msg![env; self_view bounds];
+        let frame: CGRect = msg![env; vc_view frame];
+        if frame.origin == bounds.origin && bounds.size.width > 0.0 && bounds.size.height > 44.0
+            && frame.size.width > bounds.size.width && frame.size.height > bounds.size.height
+        {
+            let transform: crate::frameworks::core_graphics::cg_affine_transform::CGAffineTransform = msg![env; vc_view transform];
+            if transform.is_identity() {
+                env.objc.borrow_mut::<super::UIViewControllerHostObject>(view_controller).navigation_inset = true;
+                () = msg![env; vc_view setFrame:bounds];
+            }
+        }
+    }
+    // TODO: animations
+    () = msg![env; view_controller viewWillAppear:false];
+    () = msg![env; self_view addSubview:vc_view];
+    refresh_back_control(env, this);
+    () = msg![env; view_controller viewDidAppear:false];
+    let sel: SEL = env
+        .objc
+        .register_host_selector(
+            "navigationController:didShowViewController:animated:".to_string(),
+            &mut env.mem
+        );
+    let responds: bool  = msg![env; delegate respondsToSelector:sel];
+    if responds {
+        () = msg![env; delegate navigationController:this didShowViewController:view_controller animated:false];
+    }
+}
+
 fn refresh_back_control(env: &mut crate::Environment, nav: id) {
     use crate::frameworks::core_graphics::{CGPoint, CGSize};
     use crate::frameworks::uikit::ui_view::ui_control::UIControlEventTouchUpInside;
@@ -507,9 +572,54 @@ fn refresh_back_control(env: &mut crate::Environment, nav: id) {
     let bar = host.navigation_bar;
     let container = host.superclass.view;
     let mut button = host.back_control;
-    let visible = !host.navigation_bar_hidden && host.navigation_stack.len() > 1;
+    let previous_left = host.mounted_left;
+    let bar_visible = !host.navigation_bar_hidden;
+    let visible = bar_visible && host.navigation_stack.len() > 1;
+    let top = host.navigation_stack.last().copied();
     if bar == nil || container == nil {
         return;
+    }
+    // A controller archived on a larger canvas can exceed the container in
+    // both axes. Lay its root out below the opaque bar, leaving fixed-size
+    // artwork and controls in their original content coordinates.
+    if env.options.resize_flexible_views {
+        if let Some(top) = top {
+            let controller = env.objc.borrow::<super::UIViewControllerHostObject>(top);
+            let view = controller.view;
+            let full_screen = controller.archived_full_screen;
+            let inset = controller.navigation_inset;
+            let owner: id = msg![env; view superview];
+            if view != nil && owner == container {
+                let transform: crate::frameworks::core_graphics::cg_affine_transform::CGAffineTransform = msg![env; view transform];
+                let child: CGRect = msg![env; view frame];
+                let bounds: CGRect = msg![env; container bounds];
+                let delta = bounds.size.height - child.size.height;
+                if inset && !bar_visible && transform.is_identity() {
+                    if child.origin.y == bounds.origin.y + 44.0 && delta == 44.0 && child.size.width == bounds.size.width {
+                        () = msg![env; view setFrame:bounds];
+                    }
+                } else if visible && !full_screen && transform.is_identity() && child.origin == bounds.origin
+                    && bounds.size.width > 0.0 && bounds.size.height > 44.0
+                    && ((child.size.width > bounds.size.width && child.size.height > bounds.size.height)
+                        || (inset && child == bounds))
+                {
+                    let translucent: bool = msg![env; bar isTranslucent];
+                    let style: i32 = msg![env; bar barStyle];
+                    if !translucent && style != crate::frameworks::uikit::ui_view::ui_toolbar::UIBarStyleBlackTranslucent {
+                        let mut content = bounds;
+                        content.origin.y += 44.0;
+                        content.size.height -= 44.0;
+                        env.objc.borrow_mut::<super::UIViewControllerHostObject>(top).navigation_inset = true;
+                        () = msg![env; view setFrame:content];
+                    }
+                } else if !bar_visible && transform.is_identity() && child.origin == bounds.origin
+                    && bounds.size.width > 0.0 && child.size.width == bounds.size.width
+                    && child.size.height > 0.0 && (delta == 20.0 || delta == 44.0) {
+                    log_dbg!("Fitting navigation content {view:?} {child:?} to {bounds:?}");
+                    () = msg![env; view setFrame:bounds];
+                }
+            }
+        }
     }
     let parent: id = msg![env; bar superview];
     if parent != nil && parent != container {
@@ -519,8 +629,26 @@ fn refresh_back_control(env: &mut crate::Environment, nav: id) {
     let previous: id = msg![env; bar backItem];
     let left: id = msg![env; item leftBarButtonItem];
     let hidden: bool = msg![env; item hidesBackButton];
-    if !visible || hidden || left != nil || previous == nil || item == nil {
-        if button != nil && parent == container {
+    // Only synthesize placement for a standard title item, never
+    // repurpose an arbitrary guest-supplied custom view.
+    let (left_control, label) = if left != nil && bar_visible {
+        let host = env.objc.get_host_object(left)
+            .and_then(|o| o.as_any().downcast_ref::<crate::frameworks::uikit::ui_bar_item::ui_bar_button_item::UIBarButtonItemHostObject>());
+        host.filter(|h| h.label != nil).map(|h| (h.custom_view, h.label)).unwrap_or((nil, nil))
+    } else {
+        (nil, nil)
+    };
+    if previous_left != nil && previous_left != left_control {
+        env.objc.borrow_mut::<UINavigationControllerHostObject>(nav).mounted_left = nil;
+        () = msg![env; previous_left removeFromSuperview];
+        release(env, previous_left);
+    }
+    let show_back = visible && !hidden && left == nil && previous != nil && item != nil;
+    if button != nil {
+        () = msg![env; button setHidden:(!show_back)];
+    }
+    if !show_back && left_control == nil {
+        if (button != nil || previous_left != nil) && parent == container {
             () = msg![env; bar removeFromSuperview];
         }
         return;
@@ -535,18 +663,39 @@ fn refresh_back_control(env: &mut crate::Environment, nav: id) {
     };
     () = msg![env; bar setFrame:frame];
     () = msg![env; bar setHidden:false];
-    if button == nil {
+    if left_control != nil {
         let tint: id = msg![env; bar tintColor];
         let color = if tint == nil { msg_class![env; UIColor darkGrayColor] } else { tint };
         () = msg![env; bar setBackgroundColor:color];
+        let size = CGSize { width: 80.0, height: 38.0 };
+        let item_frame = CGRect { origin: CGPoint { x: 4.0, y: 3.0 }, size };
+        let text_frame = CGRect { origin: CGPoint::default(), size };
+        () = msg![env; left_control setFrame:item_frame];
+        () = msg![env; label setFrame:text_frame];
+        if previous_left != left_control {
+            retain(env, left_control);
+            env.objc.borrow_mut::<UINavigationControllerHostObject>(nav).mounted_left = left_control;
+            () = msg![env; bar addSubview:left_control];
+        }
+        if parent == container {
+            () = msg![env; container bringSubviewToFront:bar];
+        } else {
+            () = msg![env; container addSubview:bar];
+        }
+        return;
+    }
+    crate::frameworks::uikit::ui_view::ui_navigation_bar::style_managed_bar(env, bar);
+    if button == nil {
         let button_frame = CGRect {
             origin: CGPoint { x: 4.0, y: 3.0 },
             size: CGSize { width: 90.0, height: 38.0 },
         };
         button = msg_class![env; UIButton alloc];
         button = msg![env; button initWithFrame:button_frame];
-        let blue: id = msg_class![env; UIColor blueColor];
-        () = msg![env; button setBackgroundColor:blue];
+        let style: i32 = msg![env; bar barStyle];
+        crate::frameworks::uikit::ui_view::ui_toolbar::navigation_button(env, button, style);
+        let font: id = msg_class![env; UIFont boldSystemFontOfSize:14.0f32];
+        () = msg![env; button setFont:font];
         let action = env.objc.register_host_selector("_touchHLE_navigationBack:".into(), &mut env.mem);
         () = msg![env; button addTarget:nav action:action forControlEvents:UIControlEventTouchUpInside];
         env.objc.borrow_mut::<UINavigationControllerHostObject>(nav).back_control = button;
@@ -567,10 +716,39 @@ fn refresh_back_control(env: &mut crate::Environment, nav: id) {
 }
 
 #[test]
+fn phase28_navigation_root_waits_for_first_view_access() {
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let nav: id = msg_class![env; UINavigationController alloc];
+    let root: id = msg_class![env; UIViewController new];
+    let nav: id = msg![env; nav initWithRootViewController:root];
+    let top: id = msg![env; nav topViewController];
+    assert_eq!(top, root);
+    let loaded: bool = msg![env; root isViewLoaded];
+    assert!(!loaded);
+    let container: id = msg_class![env; UIView new];
+    () = msg![env; nav setView:container];
+    let child: id = msg_class![env; UIView new];
+    () = msg![env; root setView:child];
+    for _ in 0..2 {
+        let current: id = msg![env; nav view];
+        let parent: id = msg![env; child superview];
+        assert_eq!((current, parent), (container, container));
+        assert!(!env.objc.borrow::<UINavigationControllerHostObject>(nav).defer_root);
+    }
+    for value in [child, container, root, nav, pool] { release(env, value); }
+    env.mem.free(stack);
+}
+
+#[test]
 fn phase26b_navigation_back_control_obeys_stack_and_hidden_items() {
     use crate::frameworks::core_graphics::{CGPoint, CGSize};
     use crate::frameworks::uikit::ui_view::ui_control::UIControlEventTouchUpInside;
     let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    assert!(env.options.navigation_back_control);
+    env.options.navigation_back_control = false;
     let stack = env.mem.alloc(0x10000);
     env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
     let pool: id = msg_class![env; NSAutoreleasePool new];
@@ -614,6 +792,38 @@ fn phase26b_navigation_back_control_obeys_stack_and_hidden_items() {
     }
     let button = env.objc.borrow::<UINavigationControllerHostObject>(nav).back_control;
     assert_ne!(button, nil);
+    let view: id = msg![env; child view];
+    let unchanged: CGRect = msg![env; view frame];
+    assert_eq!(unchanged, frame);
+    let oversized = CGRect { size: CGSize { width: 800.0, height: 600.0 }, ..frame };
+    () = msg![env; view setFrame:oversized];
+    () = msg![env; bar setTranslucent:true];
+    refresh_back_control(env, nav);
+    let untouched: CGRect = msg![env; view frame];
+    assert_eq!(untouched, oversized);
+    () = msg![env; bar setTranslucent:false];
+    refresh_back_control(env, nav);
+    let fitted: CGRect = msg![env; view frame];
+    assert_eq!((fitted.origin.y, fitted.size.width, fitted.size.height), (44.0, 480.0, 276.0));
+    () = msg![env; nav setNavigationBarHidden:true];
+    let hidden_frame: CGRect = msg![env; view frame];
+    assert_eq!(hidden_frame, frame);
+    () = msg![env; nav setNavigationBarHidden:false];
+    let shown_frame: CGRect = msg![env; view frame];
+    assert_eq!(shown_frame, fitted);
+    for v in [bar, button] {
+        let layer: id = msg![env; v layer];
+        let contents: id = msg![env; layer contents];
+        assert_ne!(contents, nil);
+    }
+    let tint: id = msg_class![env; UIColor redColor];
+    () = msg![env; bar setTintColor:tint];
+    let layer: id = msg![env; bar layer];
+    let contents: id = msg![env; layer contents];
+    assert_eq!(contents, nil);
+    () = msg![env; bar setTintColor:nil];
+    let contents: id = msg![env; layer contents];
+    assert_ne!(contents, nil);
     () = msg![env; button sendActionsForControlEvents:UIControlEventTouchUpInside];
     let parent: id = msg![env; bar superview];
     let top: id = msg![env; nav topViewController];

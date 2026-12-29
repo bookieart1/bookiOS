@@ -288,6 +288,15 @@ fn strtod(env: &mut Environment, nptr: ConstPtr<u8>, endptr: MutPtr<MutPtr<u8>>)
     res
 }
 
+fn wcstof(env: &mut Environment, nptr: ConstPtr<wchar_t>, endptr: MutPtr<MutPtr<wchar_t>>) -> f32 {
+    let value = wcstod(env, nptr, endptr);
+    let result = value as f32;
+    if value.is_finite() && value != 0.0 && (result.is_infinite() || result == 0.0) {
+        set_errno(env, super::errno::ERANGE);
+    }
+    result
+}
+
 fn wcstod(env: &mut Environment, nptr: ConstPtr<wchar_t>, endptr: MutPtr<MutPtr<wchar_t>>) -> f64 {
     set_errno(env, 0);
     let wide = env.mem.wcstr_at(nptr);
@@ -872,28 +881,79 @@ fn wcstol(
     endptr: MutPtr<MutPtr<wchar_t>>,
     base: i32,
 ) -> i32 {
-    // TODO: support other locales
-    let ctype_locale = setlocale(env, LC_CTYPE, Ptr::null());
-    assert_eq!(env.mem.read(ctype_locale), b'C');
+    if !endptr.is_null() {
+        env.mem.write(endptr, nptr.cast_mut());
+    }
+    if base != 0 && !(2..=36).contains(&base) {
+        set_errno(env, EINVAL);
+        return 0;
+    }
 
-    let w_string = env.mem.wcstr_at(nptr);
-    assert!(w_string.is_ascii()); // TODO
+    // C locale. Stop at the first non-digit without converting the remaining
+    // wide string to UTF-8. All offsets below count wchar_t elements.
+    let at = |i| u32::try_from(env.mem.read(nptr + i)).ok().and_then(char::from_u32);
+    let mut i = 0u32;
+    while matches!(at(i), Some(' ' | '\t'..='\r')) {
+        i += 1;
+    }
+    let negative = at(i) == Some('-');
+    if negative || at(i) == Some('+') {
+        i += 1;
+    }
+    let mut radix = base as u32;
+    if at(i) == Some('0') {
+        if matches!(radix, 0 | 16) && matches!(at(i + 1), Some('x' | 'X'))
+            && at(i + 2).is_some_and(|ch| ch.is_ascii_hexdigit())
+        {
+            radix = 16;
+            i += 2;
+        } else if radix == 0 {
+            radix = 8;
+        }
+    } else if radix == 0 {
+        radix = 10;
+    }
+    let start = i;
+    let mut value = 0i64;
+    while let Some(digit) = at(i).and_then(|ch| ch.to_digit(radix)) {
+        value = value.saturating_mul(radix as i64).saturating_add(digit as i64);
+        i += 1;
+    }
+    if i == start {
+        return 0;
+    }
+    if !endptr.is_null() {
+        env.mem.write(endptr, (nptr + i).cast_mut());
+    }
+    if negative {
+        value = -value;
+    }
+    i32::try_from(value).unwrap_or_else(|_| {
+        set_errno(env, super::errno::ERANGE);
+        if negative { i32::MIN } else { i32::MAX }
+    })
+}
 
-    assert!(endptr.is_null()); // TODO
-
-    let c_string = env.mem.alloc_and_write_cstr(w_string.as_bytes());
-    // TODO: use str_to_int_inner_generic() instead
-    let (res, _) = strtol_inner(env, c_string.cast_const(), base as u32).unwrap();
-    env.mem.free(c_string.cast());
-    log_dbg!(
-        "wcstol({:?} ({:?}), {:?}, {}) -> {}",
-        nptr,
-        w_string,
-        endptr,
-        base,
-        res
-    );
-    res
+#[test]
+fn phase28_wide_integer_no_digits_prefix_and_range() {
+    let env = &mut Environment::new_fake_for_test();
+    let end = env.mem.alloc_and_write(MutPtr::<wchar_t>::null());
+    for (input, base, expected, consumed, range) in [
+        ("", 10, 0, 0, false), ("  -?", 10, 0, 0, false),
+        ("0x!", 0, 0, 1, false), (" -0X12\u{e9}", 0, -18, 6, false),
+        ("-2147483648", 10, i32::MIN, 11, false),
+        ("21474836480.", 10, i32::MAX, 11, true),
+    ] {
+        let data = env.mem.alloc(64).cast::<wchar_t>();
+        for (i, ch) in input.chars().chain(std::iter::once('\0')).enumerate() {
+            env.mem.write(data + i as u32, ch as wchar_t);
+        }
+        set_errno(env, 0);
+        assert_eq!(wcstol(env, data.cast_const(), end, base), expected);
+        assert_eq!(env.mem.read(end), data + consumed);
+        assert_eq!(super::errno::get_errno(env) == super::errno::ERANGE, range);
+        env.mem.free(data.cast());
+    }
 }
 
 fn realpath(
@@ -1046,6 +1106,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(atof(_)),
     export_c_func!(strtod(_, _)),
     export_c_func!(wcstod(_, _)),
+    export_c_func!(wcstof(_, _)),
     export_c_func!(strtod_l(_, _, _)),
     export_c_func!(srand(_)),
     export_c_func!(sranddev()),
@@ -1086,6 +1147,21 @@ pub const FUNCTIONS: FunctionExports = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_wide_float_keeps_wide_end_position() {
+        assert!(FUNCTIONS.iter().any(|(name, _)| *name == "_wcstof"));
+        let env = &mut Environment::new_fake_for_test();
+        let input: MutPtr<wchar_t> = env.mem.alloc(64).cast();
+        let end = env.mem.alloc_and_write(MutPtr::<wchar_t>::null());
+        for (s, value, offset) in [(" -2.5x", -2.5f32, 5), ("xyz", 0.0, 0)] {
+            for (i, ch) in s.chars().chain(std::iter::once('\0')).enumerate() {
+                env.mem.write(input + i as u32, ch as wchar_t);
+            }
+            assert_eq!(wcstof(env, input.cast_const(), end), value);
+            assert_eq!(env.mem.read(end), input + offset);
+        }
+    }
 
     #[test]
     fn development_255_wide_string_double_conversion_is_exported() {

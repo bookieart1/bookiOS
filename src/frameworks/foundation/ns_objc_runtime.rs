@@ -96,6 +96,11 @@ fn objc_retainAutoreleaseReturnValue(env: &mut Environment, object: id) -> id {
     autorelease(env, object)
 }
 
+fn objc_retainAutorelease(env: &mut Environment, object: id) -> id {
+    let object = retain(env, object);
+    autorelease(env, object)
+}
+
 fn objc_release(env: &mut Environment, object: id) {
     release(env, object)
 }
@@ -159,6 +164,25 @@ mod tests {
     }
 
     #[test]
+    fn phase28_retain_autorelease_balances_at_pool_drain() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let after_pool = env.objc.live_object_count();
+        let object: id = msg_class![env; NSObject new];
+
+        assert!(FUNCTIONS.iter().any(|(n, _)| *n == "_objc_retainAutorelease"));
+        assert_eq!(objc_retainAutorelease(env, crate::objc::nil), crate::objc::nil);
+        let returned = objc_retainAutorelease(env, object);
+        assert_eq!(returned, object);
+        assert_eq!(env.objc.get_refcount(object).get(), 2);
+
+        release(env, object);
+        () = msg![env; pool drain];
+        assert_eq!(env.objc.live_object_count(), after_pool - 1);
+    }
+
+    #[test]
     fn development_255_osmos_retain_autorelease_return_value_balances_at_pool_drain() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let env = &mut env;
@@ -184,6 +208,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(NSStringFromProtocol(_)),
     export_c_func!(objc_retainAutoreleasedReturnValue(_)),
     export_c_func!(objc_retainAutoreleaseReturnValue(_)),
+    export_c_func!(objc_retainAutorelease(_)),
     export_c_func!(objc_release(_)),
     export_c_func!(objc_autoreleaseReturnValue(_)),
     export_c_func!(objc_retain(_)),

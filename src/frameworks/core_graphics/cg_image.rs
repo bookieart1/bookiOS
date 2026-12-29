@@ -311,6 +311,9 @@ fn CGImageGetColorSpace(env: &mut Environment, _image: CGImageRef) -> CGColorSpa
 }
 
 pub fn CGImageGetWidth(env: &mut Environment, image: CGImageRef) -> GuestUSize {
+    if image.is_null() {
+        return 0;
+    }
     let (width, _height) = env
         .objc
         .borrow::<CGImageHostObject>(image)
@@ -319,6 +322,9 @@ pub fn CGImageGetWidth(env: &mut Environment, image: CGImageRef) -> GuestUSize {
     width
 }
 pub fn CGImageGetHeight(env: &mut Environment, image: CGImageRef) -> GuestUSize {
+    if image.is_null() {
+        return 0;
+    }
     let (_width, height) = env
         .objc
         .borrow::<CGImageHostObject>(image)
@@ -330,6 +336,9 @@ fn CGImageGetBitsPerPixel(_env: &mut Environment, _image: CGImageRef) -> GuestUS
     32
 }
 fn CGImageGetBytesPerRow(env: &mut Environment, image: CGImageRef) -> GuestUSize {
+    if image.is_null() {
+        return 0;
+    }
     let (width, _height) = env
         .objc
         .borrow::<CGImageHostObject>(image)
@@ -421,6 +430,19 @@ pub const FUNCTIONS: FunctionExports = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_absent_image_has_no_extent_or_stride() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        assert_eq!(CGImageGetWidth(env, nil), 0);
+        assert_eq!(CGImageGetHeight(env, nil), 0);
+        assert_eq!(CGImageGetBytesPerRow(env, nil), 0);
+        let image = from_image(env, Image::from_pixel_vec(vec![0; 24], (2, 3)));
+        assert_eq!(CGImageGetWidth(env, image), 2);
+        assert_eq!(CGImageGetHeight(env, image), 3);
+        assert_eq!(CGImageGetBytesPerRow(env, image), 8);
+        CGImageRelease(env, image);
+    }
 
     #[test]
     fn phase26_gray_mask_scales_and_outlives_inputs() {

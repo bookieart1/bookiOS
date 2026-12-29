@@ -25,11 +25,14 @@ use crate::Environment;
 
 pub mod ui_navigation_controller;
 pub mod ui_table_view_controller;
+pub mod ui_tab_bar_controller;
 
 #[derive(Default)]
 pub(crate) struct UIViewControllerHostObject {
     #[cfg(windows)]
     launch_checked: bool,
+    decoded_view_pending: bool,
+    pub(super) navigation_inset: bool,
     pub(super) archived_full_screen: bool,
     /// The root view.
     /// `UIView*`
@@ -46,6 +49,7 @@ pub(crate) struct UIViewControllerHostObject {
     title: id,
     /// Lazily-created UINavigationItem, retained for the controller lifetime.
     navigation_item: id,
+    tab_item: id,
     /// The UINavigationController containing this controller. Weak.
     navigation_controller: id,
     /// The view controller this one presents modally, retained.
@@ -65,6 +69,22 @@ impl HostObject for UIViewControllerHostObject {}
 pub(crate) fn claim_first_mount(env: &mut Environment, controller: id) -> bool {
     let host = env.objc.borrow_mut::<UIViewControllerHostObject>(controller);
     !std::mem::replace(&mut host.launch_checked, true)
+}
+
+// Only controllers decoded with an inline root view skip the lazy load
+// path. Wait until outlets are connected and every object has awakened.
+pub(super) fn finish_decoded_view(env: &mut Environment, controller: id) {
+    if !env.objc.get_host_object(controller)
+        .is_some_and(|obj| obj.as_any().is::<UIViewControllerHostObject>()) {
+        return;
+    }
+    let host = env.objc.borrow_mut::<UIViewControllerHostObject>(controller);
+    if std::mem::take(&mut host.decoded_view_pending) && host.view != nil {
+        if env.options.display_trace {
+            log!("embedded28 viewDidLoad {controller:?}");
+        }
+        () = msg![env; controller viewDidLoad];
+    }
 }
 
 type UIModalTransitionStyle = NSInteger;
@@ -116,6 +136,14 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     }
 
+    let key = get_static_str(env, "UITabBarItem");
+    if msg![env; coder containsValueForKey:key] {
+        let item: id = msg![env; coder decodeObjectForKey:key];
+        retain(env,item);
+        let old = std::mem::replace(&mut env.objc.borrow_mut::<UIViewControllerHostObject>(this).tab_item,item);
+        release(env,old);
+    }
+
     // A detached controller archive can name a view resource unrelated to
     // the class name. Preserve it for lazy loading through get_nib_name.
     let name_key = get_static_str(env, "UINibName");
@@ -142,6 +170,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 
     () = msg![env; this setView:view];
+    if view != nil {
+        let host = env.objc.borrow_mut::<UIViewControllerHostObject>(this);
+        host.decoded_view_pending = host.view == view;
+    }
 
     this
 }
@@ -153,6 +185,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         bundle,
         title,
         navigation_item,
+        tab_item,
         modal_view_controller,
         covered_view,
         ..
@@ -176,6 +209,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, bundle);
     release(env, title);
     release(env, navigation_item);
+    release(env, tab_item);
 
     if env.options.objc_cxx_members {
         crate::objc::destroy_object_members(env, this);
@@ -231,6 +265,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setView:(id)new_view { // UIView*
     let host_obj = env.objc.borrow_mut::<UIViewControllerHostObject>(this);
     if host_obj.view == new_view { return; }
+    host_obj.decoded_view_pending = false;
+    host_obj.navigation_inset = false;
     let old_view = std::mem::replace(&mut host_obj.view, new_view);
     if old_view != nil {
         set_view_controller(env, old_view, nil);
@@ -305,6 +341,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (id)title {
     env.objc.borrow::<UIViewControllerHostObject>(this).title
+}
+- (id)tabBarItem {
+    env.objc.borrow::<UIViewControllerHostObject>(this).tab_item
+}
+- (())setTabBarItem:(id)item {
+    retain(env,item);
+    let old=std::mem::replace(&mut env.objc.borrow_mut::<UIViewControllerHostObject>(this).tab_item,item);
+    release(env,old);
 }
 - (id)navigationItem {
     let existing = env
@@ -404,6 +448,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         () = msg![env; modal_view setFrame:frame];
         () = msg![env; window addSubview:modal_view];
     }
+    ui_navigation_controller::refresh_presented_nav(env, modal);
     () = msg![env; modal viewDidAppear:animated];
     () = msg![env; this viewDidDisappear:animated];
 }
@@ -471,8 +516,36 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     release(env, this);
 }
+// Diagnostic controller presentation. Delegate playback to the existing
+// player, including its preload, autoplay and playback limitations.
+- (())presentMoviePlayerViewControllerAnimated:(id)movie {
+    let current: id = msg![env; this modalViewController];
+    if movie == nil || current != nil { return; }
+    let cls: Class = msg_class![env; MPMoviePlayerViewController class];
+    let valid: bool = msg![env; movie isKindOfClass:cls];
+    if !valid { return; }
+    let player: id = msg![env; movie moviePlayer];
+    if player == nil { return; }
+    retain(env, player);
+    () = msg![env; this presentModalViewController:movie animated:true];
+    let presented: id = msg![env; this modalViewController];
+    if presented == movie {
+        () = msg![env; player prepareToPlay];
+    }
+    release(env, player);
+}
 - (())dismissMoviePlayerViewControllerAnimated {
-    log!("TODO: [(UIViewController*){:?} dismissMoviePlayerViewControllerAnimated]", this); // TODO
+    let movie: id = msg![env; this modalViewController];
+    if movie == nil { return; }
+    let cls: Class = msg_class![env; MPMoviePlayerViewController class];
+    let valid: bool = msg![env; movie isKindOfClass:cls];
+    if !valid { return; }
+    let player: id = msg![env; movie moviePlayer];
+    () = msg![env; player stop];
+    let presented: id = msg![env; this modalViewController];
+    if presented == movie {
+        () = msg![env; this dismissModalViewControllerAnimated:true];
+    }
 }
 
 - (bool)shouldAutorotateToInterfaceOrientation:(UIInterfaceOrientation)interface_orientation {
@@ -789,4 +862,30 @@ fn phase28_unload_only_detaches_empty_window_wrapper_in_trial() {
         env.cpu.regs_mut()[crate::cpu::Cpu::SP]=0;
         env.mem.free(stack);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn phase28_embedded_callback_is_once_and_excludes_programmatic_views() {
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let controller: id = msg_class![env; PhaseEightReplacingController new];
+    let initial: id = msg_class![env; UIView new];
+    () = msg![env; controller setView:initial];
+    finish_decoded_view(env, initial);
+    finish_decoded_view(env, controller);
+    let current: id = msg![env; controller view];
+    assert_eq!(current, initial);
+    env.objc.borrow_mut::<UIViewControllerHostObject>(controller).decoded_view_pending = true;
+    finish_decoded_view(env, controller);
+    let swapped: id = msg![env; controller view];
+    assert_ne!(swapped, initial);
+    finish_decoded_view(env, controller);
+    let end: id = msg![env; controller view];
+    assert_eq!(end, swapped);
+    release(env, initial);
+    release(env, controller);
+    release(env, pool);
 }

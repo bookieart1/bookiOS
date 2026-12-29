@@ -15,6 +15,60 @@ use crate::frameworks::uikit::ui_font::{
     UITextAlignmentLeft, UITextAlignmentRight,
 };
 
+fn measure_label(env: &mut crate::Environment, this: id, size: CGSize, number_of_lines: NSInteger) -> CGSize {
+    let text: id = msg![env; this text];
+    if text == nil {
+        return CGSize { width: 0.0, height: 0.0 };
+    }
+    let font: id = msg![env; this font];
+
+    let mut calculated_size: CGSize = if number_of_lines == 1 {
+        msg![env; text sizeWithFont:font]
+    } else {
+        msg![env; text sizeWithFont:font
+                  constrainedToSize:size
+                      lineBreakMode:(env.objc.borrow::<UILabelHostObject>(this).line_break_mode)]
+    };
+
+    if number_of_lines > 0 {
+        let line_height: CGFloat = msg![env; font lineHeight];
+        let max_height = (number_of_lines as CGFloat) * line_height;
+        if calculated_size.height > max_height {
+            calculated_size.height = max_height;
+        }
+    }
+
+    calculated_size
+}
+
+fn aligned_text_rect(bounds: CGRect, measured: CGSize, alignment: UITextAlignment) -> CGRect {
+    let width = measured.width.min(bounds.size.width).max(0.0);
+    let height = measured.height.min(bounds.size.height).max(0.0);
+    let factor = match alignment {
+        UITextAlignmentCenter => 0.5,
+        UITextAlignmentRight => 1.0,
+        _ => 0.0,
+    };
+    CGRect {
+        origin: CGPoint {
+            x: bounds.origin.x + (bounds.size.width - width) * factor,
+            y: bounds.origin.y + (bounds.size.height - height) * 0.5,
+        },
+        size: CGSize { width, height },
+    }
+}
+
+#[test]
+fn phase28_label_rect_preserves_origin_and_limits() {
+    let bounds = CGRect { origin: CGPoint { x: 3.0, y: 7.0 }, size: CGSize { width: 60.0, height: 30.0 } };
+    for (alignment, x) in [(UITextAlignmentLeft, 3.0), (UITextAlignmentCenter, 23.0), (UITextAlignmentRight, 43.0)] {
+        let rect = aligned_text_rect(bounds, CGSize { width: 20.0, height: 10.0 }, alignment);
+        assert_eq!((rect.origin.x, rect.origin.y), (x, 17.0));
+    }
+    let rect = aligned_text_rect(bounds, CGSize { width: 90.0, height: 40.0 }, UITextAlignmentRight);
+    assert_eq!((rect.size.width, rect.size.height), (60.0, 30.0));
+}
+
 #[cfg(test)]
 mod development_255_tests {
     use super::*;
@@ -33,7 +87,14 @@ mod development_255_tests {
             label.insert("$class".into(), Value::Uid(Uid::new(2)));
             if let Some(lines) = requested {
                 label.insert("UINumberOfLines".into(), Value::from(lines));
+                label.insert("UIClipsToBounds".into(), Value::from(lines == 0));
+                label.insert("UIFont".into(), Value::Uid(Uid::new(3)));
             }
+            let mut font = Dictionary::new();
+            font.insert("$class".into(), Value::Uid(Uid::new(4)));
+            font.insert("UIFontPointSize".into(), Value::from(10.0f64));
+            let mut font_class = Dictionary::new();
+            font_class.insert("$classname".into(), Value::from("UIFont"));
             let mut class = Dictionary::new();
             class.insert("$classname".into(), Value::from("UILabel"));
             let mut top = Dictionary::new();
@@ -43,7 +104,8 @@ mod development_255_tests {
             archive.insert("$version".into(), Value::from(100000u32));
             archive.insert("$top".into(), Value::Dictionary(top));
             archive.insert("$objects".into(), Value::Array(vec![
-                Value::from("$null"), Value::Dictionary(label), Value::Dictionary(class)
+                Value::from("$null"), Value::Dictionary(label), Value::Dictionary(class),
+                Value::Dictionary(font), Value::Dictionary(font_class)
             ]));
             let mut bytes = vec![];
             Value::Dictionary(archive).to_writer_binary(&mut bytes).unwrap();
@@ -56,6 +118,11 @@ mod development_255_tests {
             let result: id = msg_class![env; NSKeyedUnarchiver unarchiveObjectWithData:data];
             let rows: NSInteger = msg![env; result numberOfLines];
             assert_eq!(rows, expected);
+            let clip: bool = msg![env; result clipsToBounds];
+            assert_eq!(clip, requested == Some(0));
+            let font: id = msg![env; result font];
+            let size: CGFloat = msg![env; font pointSize];
+            assert_eq!(size, if requested.is_some() { 10.0 } else { 17.0 });
         }
         crate::objc::release(env, pool);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
@@ -192,8 +259,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithCoder:(id)coder {
     let this: id = msg_super![env; this initWithCoder:coder];
 
-    // TODO: Decode other property values from the coder
-    () = msg![env; this setFont:nil];
+    // setFont: retains the decoded font or supplies the default for nil.
+    let font_key = get_static_str(env, "UIFont");
+    let font: id = msg![env; coder decodeObjectForKey:font_key];
+    () = msg![env; this setFont:font];
 
     // An omitted count means one line. An explicit zero means unlimited.
     // Keep programmatic labels and the archive's single-line default intact.
@@ -300,31 +369,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<UILabelHostObject>(this).font
 }
 
+- (CGRect)textRectForBounds:(CGRect)bounds limitedToNumberOfLines:(NSInteger)number_of_lines {
+    let calculated_size = measure_label(env, this, bounds.size, number_of_lines);
+    let alignment = env.objc.borrow::<UILabelHostObject>(this).text_alignment;
+    aligned_text_rect(bounds, calculated_size, alignment)
+}
+
 - (CGSize)sizeThatFits:(CGSize)size {
-    let text: id = msg![env; this text];
-    if text == nil {
-        return CGSize { width: 0.0, height: 0.0 };
-    }
-    let font: id = msg![env; this font];
-    let number_of_lines = env.objc.borrow::<UILabelHostObject>(this).number_of_lines;
-
-    let mut calculated_size: CGSize = if number_of_lines == 1 {
-        msg![env; text sizeWithFont:font]
-    } else {
-        msg![env; text sizeWithFont:font
-                  constrainedToSize:size
-                      lineBreakMode:(env.objc.borrow::<UILabelHostObject>(this).line_break_mode)]
-    };
-
-    if number_of_lines > 0 {
-        let line_height: CGFloat = msg![env; font lineHeight];
-        let max_height = (number_of_lines as CGFloat) * line_height;
-        if calculated_size.height > max_height {
-            calculated_size.height = max_height;
-        }
-    }
-
-    calculated_size
+    let lines = env.objc.borrow::<UILabelHostObject>(this).number_of_lines;
+    measure_label(env, this, size, lines)
 }
 
 - (())setFont:(id)new_font { // UIFont*

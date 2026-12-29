@@ -299,6 +299,48 @@ fn ExtAudioFileSetProperty(
     0 // success
 }
 
+// ioNumberFrames is an upper bound. Validate the destination against what
+// remains in the decoded source, including a short final read.
+fn pcm_read_span(request: u32, remaining: u64, src: u32, dst: u32, capacity: u32) -> Option<u32> {
+    if src == 0 || dst == 0 { return None; }
+    let frames = u64::from(request).min(remaining / u64::from(src)) as u32;
+    if frames.checked_mul(dst)? > capacity {
+        // Some legacy PCM readers pass the buffer byte count in both fields.
+        // Only accept an aligned identity read in that case. Return a short
+        // read, so the cursor advances by exactly the bytes delivered.
+        if request == capacity && src == dst && capacity % dst == 0 {
+            return Some(capacity);
+        }
+        return None;
+    }
+    frames.checked_mul(src)
+}
+
+#[test]
+fn phase29_extended_audio_stream_chunks() {
+    let mut remaining = 32780;
+    for expected in [16384, 16384, 12, 0] {
+        let bytes = pcm_read_span(16384, remaining, 4, 4, 16384).unwrap();
+        assert_eq!(bytes, expected);
+        remaining -= u64::from(bytes);
+    }
+    assert_eq!(pcm_read_span(16384, 32768, 4, 4, 16380), None);
+    assert_eq!(pcm_read_span(16385, 32768, 4, 4, 16385), None);
+    assert_eq!(pcm_read_span(16384, 32768, 1, 2, 16384), None);
+    assert_eq!(pcm_read_span(1, 4, 4, 4, 0), None);
+}
+
+#[test]
+fn phase29_extended_audio_read_span() {
+    assert_eq!(pcm_read_span(40064, 40064, 2, 2, 40064), Some(40064));
+    assert_eq!(pcm_read_span(40064, 40064, 2, 2, 40063), None);
+    assert_eq!(pcm_read_span(8, 3, 1, 2, 6), Some(3));
+    assert_eq!(pcm_read_span(8, 3, 1, 2, 5), None);
+    assert_eq!(pcm_read_span(8, 0, 2, 2, 0), Some(0));
+    assert_eq!(pcm_read_span(2, 99, 4, 4, 8), Some(8));
+    assert_eq!(pcm_read_span(u32::MAX, u64::MAX, 4, 4, u32::MAX), None);
+}
+
 fn ExtAudioFileRead(
     env: &mut Environment,
     in_ext_audio_file: ExtAudioFileRef,
@@ -327,24 +369,27 @@ fn ExtAudioFileRead(
     let conversion = host_object.conversion;
     let guest_audio_file = host_object.guest_audio_file;
     let current_bytes_read = host_object.current_bytes_read;
-    let source_format = AudioStreamBasicDescription::from_audio_description(
-        env.framework_state
+    let source = &env.framework_state
             .audio_toolbox
             .audio_file
             .audio_files
             .get(&guest_audio_file)
             .unwrap()
-            .audio_file
-            .audio_description(),
-    );
-    let source_bytes_requested = number_frames
-        .checked_mul(source_format.bytes_per_frame)
-        .unwrap();
-    let destination_bytes_requested = number_frames
-        .checked_mul(client_format.bytes_per_frame)
-        .unwrap();
-    if audio_buffer_list.buffers[0].data_byte_size < destination_bytes_requested {
+            .audio_file;
+    let source_format = AudioStreamBasicDescription::from_audio_description(source.audio_description());
+    let Ok(offset) = u64::try_from(current_bytes_read) else { return paramErr };
+    let capacity = audio_buffer_list.buffers[0].data_byte_size;
+    let Some(source_bytes_requested) = pcm_read_span(
+        number_frames, source.byte_count().saturating_sub(offset),
+        source_format.bytes_per_frame, client_format.bytes_per_frame, capacity,
+    ) else {
         return paramErr;
+    };
+    if source_bytes_requested == 0 {
+        env.mem.write(io_number_frames, 0);
+        audio_buffer_list.buffers[0].data_byte_size = 0;
+        env.mem.write(io_data, audio_buffer_list);
+        return 0;
     }
     let source_buffer = if conversion == ClientConversion::Identity {
         audio_buffer_list.buffers[0].data
@@ -362,7 +407,7 @@ fn ExtAudioFileRead(
     );
     let number_of_bytes_read = env.mem.read(number_of_bytes_ptr);
     env.mem.free(number_of_bytes_ptr.cast());
-    if res != 0 {
+    if res != 0 && !(res == eofErr && number_of_bytes_read > 0) {
         if conversion != ClientConversion::Identity {
             env.mem.free(source_buffer);
         }

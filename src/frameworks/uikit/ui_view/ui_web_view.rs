@@ -69,6 +69,27 @@ pub const CLASSES: ClassExports = objc_classes! {
     log!("TODO: [(UIWebView*) {:?} loadRequest:{:?} ({})]", this, request, url_string);
 }
 
+// Local HTML follows the same offline path as loadHTMLString:. Never
+// synthesize a successful navigation for data we cannot render.
+- (())loadData:(id)data MIMEType:(id)mime textEncodingName:(id)encoding baseURL:(id)base {
+    use crate::frameworks::foundation::{ns_data, ns_string};
+    if data == nil || mime == nil { return; }
+    let is_html = to_rust_string(env, mime).eq_ignore_ascii_case("text/html");
+    let utf8 = encoding == nil || matches!(
+        to_rust_string(env, encoding).to_ascii_lowercase().as_str(), "utf8" | "utf-8"
+    );
+    if is_html && utf8 {
+        if let Ok(text) = std::str::from_utf8(ns_data::to_rust_slice(env, data)) {
+            let owned = text.to_owned();
+            let html = ns_string::from_rust_string(env, owned);
+            () = msg![env; this loadHTMLString:html baseURL:base];
+            release(env, html);
+            return;
+        }
+    }
+    log!("UIWebView loadData: unsupported local content or encoding");
+}
+
 - (())loadHTMLString:(id)html baseURL:(id)base_url { // NSString*, NSURL*
     // UIWebView is intentionally still a no-renderer implementation: touchHLE
     // does not embed WebKit, so it cannot build a DOM, run JavaScript, or claim
@@ -125,9 +146,32 @@ fn add_scroll_view(env: &mut Environment, web_view: id) {
     release(env, scroll_view);
 }
 
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_web_data_accepts_offline_html_without_claiming_navigation() {
+        use crate::frameworks::foundation::ns_string::get_static_str;
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let view: id = msg_class![env; UIWebView alloc];
+        let view: id = msg![env; view initWithFrame:(CGRect::default())];
+        let data: id = msg_class![env; NSMutableData new];
+        let mime = get_static_str(env, "text/html");
+        let encoding = get_static_str(env, "UTF-8");
+        () = msg![env; view loadData:data MIMEType:mime textEncodingName:encoding baseURL:nil];
+        let loading: bool = msg![env; view isLoading];
+        assert!(!loading);
+        release(env, data);
+        release(env, view);
+        release(env, pool);
+        env.mem.free(stack);
+    }
 
     #[test]
     fn phase28_web_detector_mask_is_per_view_without_loading() {

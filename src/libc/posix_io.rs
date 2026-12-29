@@ -28,12 +28,15 @@ pub struct State {
     /// File descriptors _other than stdin, stdout, and stderr_
     files: Vec<Option<PosixFileHostObject>>,
     file_creation_mask: mode_t,
+    // Completed requests live until aio_return consumes their result.
+    completed_reads: std::collections::HashMap<u32, (i32, GuestISize)>,
 }
 impl Default for State {
     fn default() -> Self {
         Self {
             files: Vec::new(),
             file_creation_mask: 0o022,
+            completed_reads: Default::default(),
         }
     }
 }
@@ -365,6 +368,73 @@ pub fn read(
                 res,
             );
             res
+        }
+    }
+}
+
+/// Darwin ARM32 aiocb, 4-byte alignment. Support polled regular file reads
+/// by completing them inline, without retaining the guest buffer or spawning
+/// a host thread. Signal and thread notifications require separate delivery.
+fn aio_read(env: &mut Environment, cb: ConstVoidPtr) -> i32 {
+    let fail = |env: &mut Environment, code| {
+        set_errno(env, code);
+        -1
+    };
+    let Some(bytes) = env.mem.get_bytes_fallible(cb, 28) else {
+        return fail(env, EFAULT);
+    };
+    let field = |i: usize| u32::from_le_bytes(bytes[i..i+4].try_into().unwrap());
+    let fd = field(0) as i32;
+    let offset = i64::from_le_bytes(bytes[4..12].try_into().unwrap());
+    let buffer = MutVoidPtr::from_bits(field(12));
+    let count = field(16);
+    if field(24) != 0 || offset < 0 || count > i32::MAX as u32 {
+        return fail(env, EINVAL);
+    }
+    let key = cb.to_bits();
+    let state = &mut env.libc_state.posix_io;
+    if state.completed_reads.contains_key(&key) {
+        return fail(env, EINVAL);
+    }
+    if state.completed_reads.len() >= 1024 {
+        return fail(env, super::errno::EAGAIN);
+    }
+    if fd < NORMAL_FILENO_BASE {
+        return fail(env, EBADF);
+    }
+    let Some(file) = state.file_for_fd(fd) else {
+        return fail(env, EBADF);
+    };
+    if file.status_flags & O_ACCMODE == O_WRONLY {
+        return fail(env, EBADF);
+    }
+    if !file.file.is_seekable() {
+        return fail(env, ESPIPE);
+    }
+    let eof = file.reached_eof;
+    if count != 0 && env.mem.get_bytes_fallible(buffer.cast_const(), count).is_none() {
+        return fail(env, EFAULT);
+    }
+    let old_errno = super::errno::get_errno(env);
+    let result = if count == 0 { 0 } else { pread(env, fd, buffer, count, offset) };
+    let code = if result < 0 { super::errno::get_errno(env) } else { 0 };
+    set_errno(env, old_errno);
+    let state = &mut env.libc_state.posix_io;
+    state.file_for_fd(fd).unwrap().reached_eof = eof;
+    state.completed_reads.insert(key, (code, result));
+    0
+}
+
+fn aio_error(env: &mut Environment, cb: ConstVoidPtr) -> i32 {
+    env.libc_state.posix_io.completed_reads.get(&cb.to_bits()).map_or(EINVAL, |r| r.0)
+}
+
+fn aio_return(env: &mut Environment, cb: ConstVoidPtr) -> GuestISize {
+    match env.libc_state.posix_io.completed_reads.remove(&cb.to_bits()) {
+        Some((0, count)) => count,
+        error => {
+            set_errno(env, error.map_or(EINVAL, |r| r.0));
+            -1
         }
     }
 }
@@ -1155,6 +1225,9 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(open(_, _, _)),
     export_c_func!(creat(_, _)),
     export_c_func!(read(_, _, _)),
+    export_c_func!(aio_read(_)),
+    export_c_func!(aio_error(_)),
+    export_c_func!(aio_return(_)),
     export_c_func!(pread(_, _, _, _)),
     export_c_func!(write(_, _, _)),
     export_c_func!(pwrite(_, _, _, _)),
@@ -1262,6 +1335,40 @@ fn validate_lock(env: &mut Environment, fd: FileDescriptor, lock: &flock) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_poll_read_preserves_cursor_and_consumes_result_once() {
+        let mut env = Environment::new_fake_for_test();
+        let mut file = std::env::current_exe().and_then(std::fs::File::open).unwrap();
+        let mut expected = [0u8; 4];
+        file.read_exact(&mut expected).unwrap();
+        env.libc_state.posix_io.files.push(Some(PosixFileHostObject {
+            file: GuestFile::File(file), needs_flush: false, reached_eof: false,
+            flags: 0, status_flags: O_RDONLY,
+        }));
+        let buf = env.mem.alloc(4);
+        let ptr = env.mem.alloc(48).cast::<u32>();
+        let cb = ptr.cast_const().cast();
+        for (i, value) in [3, 0, 0, buf.to_bits(), 4, 0, 0].into_iter().enumerate() {
+            env.mem.write(ptr + i as u32, value);
+        }
+        assert_eq!(aio_read(&mut env, cb), 0);
+        assert_eq!(aio_read(&mut env, cb), -1);
+        assert_eq!(aio_error(&mut env, cb), 0);
+        assert_eq!(aio_return(&mut env, cb), 4);
+        assert_eq!(env.mem.bytes_at(buf.cast(), 4), &expected);
+        assert_eq!(lseek(&mut env, 3, 0, SEEK_CUR), 4);
+        assert_eq!(aio_return(&mut env, cb), -1);
+        assert_eq!(aio_error(&mut env, cb), EINVAL);
+        env.mem.write(ptr + 6, 1u32);
+        assert_eq!(aio_read(&mut env, cb), -1);
+        env.mem.write(ptr + 6, 0u32);
+        env.mem.write(ptr + 1, u32::MAX);
+        assert_eq!(aio_read(&mut env, cb), 0);
+        assert_eq!(aio_return(&mut env, cb), 0);
+        assert_eq!(eof(&mut env, 3), 0);
+        assert_eq!(lseek(&mut env, 3, 0, SEEK_CUR), 4);
+    }
 
     fn guest_c_string(env: &mut Environment, value: &[u8]) -> ConstPtr<u8> {
         env.mem.alloc_and_write_cstr(value).cast_const()

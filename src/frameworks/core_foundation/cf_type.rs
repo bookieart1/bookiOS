@@ -8,9 +8,11 @@
 use super::{CFHashCode, CFIndex};
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::frameworks::foundation::NSUInteger;
-use crate::objc::{Class, ObjC};
+use crate::objc::ObjC;
 use crate::{msg, objc};
-use crate::{msg_class, Environment};
+use crate::Environment;
+#[cfg(test)]
+use crate::msg_class;
 
 pub type CFTypeRef = objc::id;
 pub type CFTypeID = u32;
@@ -80,14 +82,9 @@ pub fn CFEqual(env: &mut Environment, object1: CFTypeRef, object2: CFTypeRef) ->
     if object1 == object2 {
         return true;
     }
-    // TODO: other classes
-    let str_class: Class = msg_class![env; NSString class];
-    let object1_class: Class = msg![env; object1 class];
-    assert!(msg![env; object1_class isSubclassOfClass:str_class]);
-    let object2_class: Class = msg![env; object2 class];
-    assert!(msg![env; object2_class isSubclassOfClass:str_class]);
-    // TODO: use isEqual: once it is fixed
-    msg![env; object1 isEqualToString:object2]
+    // CFTypeRef is bridged to id here. Match CFHash by using the
+    // receiver's equality implementation, including for non-string keys.
+    msg![env; object1 isEqual:object2]
 }
 
 pub fn CFHash(env: &mut Environment, object: CFTypeRef) -> CFHashCode {
@@ -108,6 +105,22 @@ pub const FUNCTIONS: FunctionExports = &[
 mod tests {
     use super::*;
     use crate::objc::{id, msg, msg_class, nil, release};
+
+    #[test]
+    fn phase28_cf_equal_supports_distinct_types_and_string_values() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let object: id = msg_class![env; NSObject new];
+        let a = crate::frameworks::foundation::ns_string::get_static_str(env, "abc");
+        let b: id = msg_class![env; NSMutableString stringWithString:a];
+        assert!(CFEqual(env, object, object));
+        assert!(!CFEqual(env, object, a));
+        assert!(!CFEqual(env, a, object));
+        assert!(CFEqual(env, a, b));
+        assert!(CFEqual(env, b, a));
+        release(env, object);
+        release(env, pool);
+    }
 
     #[test]
     fn make_collectable_is_an_ownership_neutral_identity_operation() {

@@ -7,7 +7,7 @@
 
 use super::cg_affine_transform::{CGAffineTransform, CGAffineTransformIdentity};
 use super::cg_bitmap_context::{
-    draw_rect_with_line_cap, CGBitmapContextDrawer, CGBitmapContextGetHeight,
+    CGBitmapContextDrawer, CGBitmapContextGetHeight,
 };
 use super::cg_color::CGColorRef;
 use super::cg_color_space::{
@@ -142,6 +142,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     let font = host_obj.font;
     let path = host_obj.path;
+    let groups = std::mem::take(&mut env.objc.borrow_mut::<CGContextHostObject>(this).groups);
+    for group in groups {
+        if group.parent.data_is_owned {
+            env.mem.free(group.parent.data);
+        }
+    }
     super::cg_path::CGPathRelease(env, path);
     CGFontRelease(env, font);
 
@@ -161,6 +167,7 @@ pub(super) struct ClipPath {
     subpaths: Vec<Vec<CGPoint>>,
     bounds: CGRect,
     image: Option<ClipImage>,
+    even_odd: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -204,6 +211,7 @@ impl ClipPath {
         ClipPath {
             subpaths,
             image: None,
+            even_odd: false,
             bounds: CGRect {
                 origin: CGPoint { x: min_x, y: min_y },
                 size: CGSize {
@@ -216,6 +224,10 @@ impl ClipPath {
 
     /// Test the nonzero winding rule at a device-space point.
     pub(super) fn contains(&self, point: CGPoint) -> bool {
+        self.contains_rule(point, self.even_odd)
+    }
+
+    pub(super) fn contains_rule(&self, point: CGPoint, even_odd: bool) -> bool {
         if self.subpaths.is_empty()
             || point.x < self.bounds.origin.x
             || point.y < self.bounds.origin.y
@@ -246,11 +258,11 @@ impl ClipPath {
                 }
             }
         }
-        winding != 0
+        if even_odd { winding % 2 != 0 } else { winding != 0 }
     }
 }
 
-fn clip_path_from_elements(
+pub(super) fn clip_path_from_elements(
     elements: &[CGPathElement],
     transform: CGAffineTransform,
 ) -> Option<ClipPath> {
@@ -315,9 +327,12 @@ type ContextState = (
     bool,                                 // should antialias
     Option<Shadow>,
     CGFloat,                              // line width
+    CGFloat,                              // global opacity
 );
 
 pub(super) struct CGContextHostObject {
+    pub(super) groups: Vec<cg_bitmap_context::TransparencyGroup>,
+    pub(super) global_alpha: CGFloat,
     pub(super) shadow: Option<Shadow>,
     pub(super) subclass: CGContextSubclass,
     pub(super) rgb_fill_color: (CGFloat, CGFloat, CGFloat, CGFloat),
@@ -544,18 +559,14 @@ fn CGContextSetGrayFillColor(
 }
 
 fn CGContextSetGrayStrokeColor(
-    _env: &mut Environment,
+    env: &mut Environment,
     context: CGContextRef,
     gray: CGFloat,
     alpha: CGFloat,
 ) {
-    log!(
-        "TODO: CGContextSetGrayStrokeColor({:?}, {}, {})",
-        context,
-        gray,
-        alpha,
-    );
+    CGContextSetRGBStrokeColor(env, context, gray, gray, gray, alpha);
 }
+
 fn CGContextSetRGBStrokeColor(
     env: &mut Environment,
     context: CGContextRef,
@@ -598,49 +609,253 @@ pub fn CGContextFillRect(env: &mut Environment, context: CGContextRef, rect: CGR
 /// Fill the current path with the nonzero winding rule and then clear it.
 /// Path points are transformed to device space at draw time, matching the
 /// existing clipping and bitmap drawing machinery.
-fn CGContextFillPath(env: &mut Environment, context: CGContextRef) {
-    let (path, transform) = {
-        let host = env.objc.borrow::<CGContextHostObject>(context);
-        (host.path, host.transform)
+// Stroke each subpath as a union of consistently wound outline pieces.
+// Build in user space so nonuniform scales apply to the pen as well as the
+// centerline. Filling once prevents dark seams on translucent strokes.
+fn stroke_polygons(elements: &[CGPathElement], state: &CGContextHostObject) -> Vec<Vec<CGPoint>> {
+    let half = state.line_width * 0.5;
+    let mut shapes = Vec::new();
+    let mut push = |mut pts: Vec<CGPoint>| {
+        let area: f32 = pts
+            .iter()
+            .zip(pts.iter().cycle().skip(1))
+            .map(|(a, b)| a.x * b.y - a.y * b.x)
+            .sum();
+        if area == 0. || !area.is_finite() {
+            return;
+        }
+        if area < 0. {
+            pts.reverse();
+        }
+        shapes.push(pts);
     };
-    if path.is_null() {
+    let shift = |p: CGPoint, v: (f32, f32), d: f32| CGPoint {
+        x: p.x + v.0 * d,
+        y: p.y + v.1 * d,
+    };
+    let circle = |p: CGPoint| {
+        (0..32)
+            .map(|i| {
+                let (s, c) = (std::f32::consts::TAU * i as f32 / 32.).sin_cos();
+                shift(p, (c, s), half)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut draw = |points: &mut Vec<CGPoint>, closed: bool| {
+        if points.len() < 2 {
+            return;
+        }
+        points.dedup_by(|a, b| a.x == b.x && a.y == b.y);
+        if closed && points.len() > 1 {
+            let (a, b) = (points[0], points[points.len() - 1]);
+            if a.x == b.x && a.y == b.y {
+                points.pop();
+            }
+        }
+        let n = points.len();
+        if n < 2 {
+            if state.line_cap == kCGLineCapRound && !closed {
+                push(circle(points[0]));
+            }
+            return;
+        }
+        let count = if closed { n } else { n - 1 };
+        let mut normals = Vec::with_capacity(count);
+        for i in 0..count {
+            let (mut a, mut b) = (points[i], points[(i + 1) % n]);
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let len = dx.hypot(dy);
+            if !(len > 0. && len.is_finite()) {
+                return;
+            }
+            let unit = (dx / len, dy / len);
+            let normal = (-unit.1, unit.0);
+            normals.push(normal);
+            if !closed && state.line_cap == kCGLineCapSquare {
+                if i == 0 {
+                    a = shift(a, unit, -half);
+                }
+                if i + 1 == count {
+                    b = shift(b, unit, half);
+                }
+            }
+            push(vec![
+                shift(a, normal, half),
+                shift(a, normal, -half),
+                shift(b, normal, -half),
+                shift(b, normal, half),
+            ]);
+        }
+        if !closed && state.line_cap == kCGLineCapRound {
+            push(circle(points[0]));
+            push(circle(points[n - 1]));
+        }
+        for i in (if closed { 0 } else { 1 })..count {
+            let p = points[i];
+            let (a, b) = (normals[(i + count - 1) % count], normals[i]);
+            if state.line_join == kCGLineJoinRound {
+                push(circle(p));
+                continue;
+            }
+            let cross = a.0 * b.1 - a.1 * b.0;
+            if cross.abs() < 1e-6 {
+                continue;
+            }
+            let d = -half * cross.signum();
+            let mut wedge = vec![p, shift(p, a, d)];
+            let denom = 1. + a.0 * b.0 + a.1 * b.1;
+            if state.line_join == kCGLineJoinMiter
+                && denom > 0.
+                && 2. <= state.miter_limit * state.miter_limit * denom
+            {
+                wedge.push(shift(p, (a.0 + b.0, a.1 + b.1), d / denom));
+            }
+            wedge.push(shift(p, b, d));
+            push(wedge);
+        }
+    };
+    let mut points = Vec::new();
+    for elem in elements {
+        match elem.r#type {
+            kCGPathElementMoveToPoint => {
+                draw(&mut points, false);
+                points.clear();
+                points.push(elem.points[0]);
+            }
+            kCGPathElementAddLineToPoint => points.push(elem.points[0]),
+            kCGPathElementCloseSubpath => {
+                draw(&mut points, true);
+                points.truncate(1);
+            }
+            _ => unimplemented!("stroke of curved path element"),
+        }
+    }
+    draw(&mut points, false);
+    shapes
+}
+
+fn stroke_outline(elements: &[CGPathElement], state: &CGContextHostObject) -> ClipPath {
+    let mut shapes = stroke_polygons(elements, state);
+    for v in shapes.iter_mut().flatten() {
+        *v = state.transform.apply_to_point(*v);
+    }
+    ClipPath::from_subpaths(shapes)
+}
+
+// Retain the outline in user coordinates. The next fill or clip applies
+// the current transform, just as it does for a hand-built path.
+fn CGContextReplacePathWithStrokedPath(env: &mut Environment, context: CGContextRef) {
+    let state = env.objc.borrow::<CGContextHostObject>(context);
+    if state.path.is_null() {
         return;
     }
-    let elements = env
-        .objc
-        .borrow::<CGMutablePathHostObject>(path)
-        .path_elements
-        .clone();
-    let fill = clip_path_from_elements(&elements, transform);
+    let elements = &env.objc.borrow::<CGMutablePathHostObject>(state.path).path_elements;
+    let shapes = stroke_polygons(elements, state);
     CGContextBeginPath(env, context);
-    let Some(fill) = fill else {
-        return;
-    };
+    for polygon in shapes {
+        let Some((first, rest)) = polygon.split_first() else { continue };
+        CGContextMoveToPoint(env, context, first.x, first.y);
+        for v in rest {
+            CGContextAddLineToPoint(env, context, v.x, v.y);
+        }
+        CGContextClosePath(env, context);
+    }
+}
 
+// Immediate rectangle drawing must leave the caller's current path intact.
+fn CGContextStrokeRect(env: &mut Environment, context: CGContextRef, rect: CGRect) {
+    let saved = std::mem::replace(
+        &mut env.objc.borrow_mut::<CGContextHostObject>(context).path, CGMutablePathRef::null());
+    CGContextAddRect(env, context, rect);
+    CGContextStrokePath(env, context);
+    let scratch = std::mem::replace(
+        &mut env.objc.borrow_mut::<CGContextHostObject>(context).path, saved);
+    if !scratch.is_null() { CFRelease(env, scratch); }
+}
+
+fn CGContextStrokePath(env: &mut Environment, context: CGContextRef) {
+    CGContextDrawPath(env, context, 2);
+}
+
+fn CGContextStrokeLineSegments(
+    env: &mut Environment, context: CGContextRef, points: ConstPtr<CGPoint>, count: u32,
+) {
+    // Each pair is a separate subpath. Core Graphics clears the current path.
+    CGContextBeginPath(env, context);
+    for pair in 0..count / 2 {
+        let start = env.mem.read(points + pair * 2);
+        let end = env.mem.read(points + (pair * 2 + 1));
+        CGContextMoveToPoint(env, context, start.x, start.y);
+        CGContextAddLineToPoint(env, context, end.x, end.y);
+    }
+    if count >= 2 {
+        CGContextStrokePath(env, context);
+    }
+}
+
+fn CGContextEOFillPath(env: &mut Environment, context: CGContextRef) {
+    CGContextDrawPath(env, context, 1);
+}
+
+fn CGContextFillPath(env: &mut Environment, context: CGContextRef) {
+    CGContextDrawPath(env, context, 0);
+}
+
+fn CGContextDrawPath(env: &mut Environment, context: CGContextRef, mode: u32) {
+    let (paint_fill, even_odd, paint_stroke) = match mode {
+        0 => (true, false, false),
+        1 => (true, true, false),
+        2 => (false, false, true),
+        3 => (true, false, true),
+        4 => (true, true, true),
+        _ => panic!("unknown path drawing mode {mode}"),
+    };
+    let state = env.objc.borrow::<CGContextHostObject>(context);
+    if state.path.is_null() {
+        return;
+    }
+    let elements = &env
+        .objc
+        .borrow::<CGMutablePathHostObject>(state.path)
+        .path_elements;
+    let fill = if paint_fill {
+        clip_path_from_elements(elements, state.transform)
+    } else {
+        None
+    };
+    let outline = paint_stroke.then(|| stroke_outline(elements, state));
+    let stroke_color = state.rgb_stroke_color;
+    CGContextBeginPath(env, context);
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
-    let color = drawer.rgb_fill_color();
-    let min_x = fill.bounds.origin.x.floor().max(0.0) as i32;
-    let min_y = fill.bounds.origin.y.floor().max(0.0) as i32;
-    let max_x = (fill.bounds.origin.x + fill.bounds.size.width)
-        .ceil()
-        .min(drawer.width() as CGFloat) as i32;
-    let max_y = (fill.bounds.origin.y + fill.bounds.size.height)
-        .ceil()
-        .min(drawer.height() as CGFloat) as i32;
+    let foreground = drawer.rgb_fill_color();
+    let border = drawer.linear_color(stroke_color);
     drawer.paint(|drawer| {
-        for y in min_y..max_y {
-            for x in min_x..max_x {
-                let point = CGPoint {
-                    x: x as CGFloat + 0.5,
-                    y: y as CGFloat + 0.5,
-                };
-                if fill.contains(point) {
-                    drawer.put_pixel((x, y), color, true);
+        for (path, color, parity) in [(&fill, foreground, even_odd), (&outline, border, false)] {
+            let Some(path) = path else { continue };
+            let b = path.bounds;
+            let x0 = b.origin.x.floor().max(0.) as i32;
+            let y0 = b.origin.y.floor().max(0.) as i32;
+            let x1 = (b.origin.x + b.size.width)
+                .ceil()
+                .min(drawer.width() as f32) as i32;
+            let y1 = (b.origin.y + b.size.height)
+                .ceil()
+                .min(drawer.height() as f32) as i32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if path.contains_rule(
+                        CGPoint {
+                            x: x as f32 + 0.5,
+                            y: y as f32 + 0.5,
+                        },
+                        parity,
+                    ) {
+                        drawer.put_pixel((x, y), color, true);
+                    }
                 }
             }
         }
     });
-
 }
 
 pub fn CGContextClearRect(env: &mut Environment, context: CGContextRef, rect: CGRect) {
@@ -699,6 +914,14 @@ pub fn CGContextClipToRect(env: &mut Environment, context: CGContextRef, rect: C
 /// nonzero winding rule, then reset the current path. Open subpaths are closed
 /// implicitly by [ClipPath::contains].
 fn CGContextClip(env: &mut Environment, context: CGContextRef) {
+    clip_with_rule(env, context, false);
+}
+
+fn CGContextEOClip(env: &mut Environment, context: CGContextRef) {
+    clip_with_rule(env, context, true);
+}
+
+fn clip_with_rule(env: &mut Environment, context: CGContextRef, even_odd: bool) {
     let (path, transform) = {
         let host = env.objc.borrow::<CGContextHostObject>(context);
         (host.path, host.transform)
@@ -711,9 +934,10 @@ fn CGContextClip(env: &mut Environment, context: CGContextRef) {
         .borrow::<CGMutablePathHostObject>(path)
         .path_elements
         .clone();
-    let Some(clip) = clip_path_from_elements(&elements, transform) else {
+    let Some(mut clip) = clip_path_from_elements(&elements, transform) else {
         return;
     };
+    clip.even_odd = even_odd;
     env.objc.borrow_mut::<CGContextHostObject>(context).clip_paths.push(clip);
     CGContextBeginPath(env, context);
 }
@@ -820,6 +1044,9 @@ pub fn CGContextDrawImage(
     rect: CGRect,
     image: CGImageRef,
 ) {
+    if image.is_null() {
+        return;
+    }
     cg_bitmap_context::draw_image(env, context, rect, image);
 }
 
@@ -842,6 +1069,7 @@ pub fn CGContextSaveGState(env: &mut Environment, context: CGContextRef) {
         host_obj.should_antialias,
         host_obj.shadow,
         host_obj.line_width,
+        host_obj.global_alpha,
     ));
     CGFontRetain(env, env.objc.borrow::<CGContextHostObject>(context).font);
 }
@@ -871,6 +1099,7 @@ pub fn CGContextRestoreGState(env: &mut Environment, context: CGContextRef) {
     host_obj.should_antialias = state.13;
     host_obj.shadow = state.14;
     host_obj.line_width = state.15;
+    host_obj.global_alpha = state.16;
 }
 
 fn CGContextSetInterpolationQuality(
@@ -909,11 +1138,18 @@ fn CGContextSetShouldSmoothFonts(_env: &mut Environment, context: CGContextRef, 
     );
 }
 
-fn CGContextSetAlpha(_env: &mut Environment, context: CGContextRef, alpha: CGFloat) {
-    // Since 1.0 is the default value for alpha, we can just ignore it
-    if alpha != 1.0 {
-        log!("TODO: CGContextSetAlpha({:?}, {:?})", context, alpha);
+fn CGContextSetAlpha(env: &mut Environment, context: CGContextRef, alpha: CGFloat) {
+    if alpha.is_finite() {
+        env.objc.borrow_mut::<CGContextHostObject>(context).global_alpha = alpha.clamp(0.0, 1.0);
     }
+}
+
+fn CGContextBeginTransparencyLayer(env: &mut Environment, context: CGContextRef, _info: CFTypeRef) {
+    cg_bitmap_context::begin_group(env, context);
+}
+
+fn CGContextEndTransparencyLayer(env: &mut Environment, context: CGContextRef) {
+    cg_bitmap_context::end_group(env, context);
 }
 
 fn CGContextSetFont(env: &mut Environment, context: CGContextRef, font: CGFontRef) {
@@ -1035,6 +1271,217 @@ mod dev_246_graphics_state_tests {
     use crate::mem::Ptr;
 
     #[test]
+    fn phase28_path_drawing_geometry_preserves_fill_color_and_consumes_once() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.calloc(48 * 18);
+        let ctx = CGBitmapContextCreate(env, data, 48, 18, 8, 48, Ptr::null(), kCGImageAlphaOnly);
+        CGContextSetLineWidth(env, ctx, 2.);
+        CGContextSetLineCap(env, ctx, kCGLineCapRound);
+        CGContextSetGrayStrokeColor(env, ctx, 0.8, 0.5);
+        CGContextSetRGBFillColor(env, ctx, 0.1, 0.2, 0.4, 1.);
+        CGContextMoveToPoint(env, ctx, 4., 9.);
+        for (a, b, c, d) in [
+            (4., 4., 24., 4.),
+            (44., 4., 44., 9.),
+            (44., 14., 24., 14.),
+            (4., 14., 4., 9.),
+        ] {
+            CGContextAddArcToPoint(env, ctx, a, b, c, d, 2.);
+        }
+        CGContextClosePath(env, ctx);
+        CGContextDrawPath(env, ctx, 3);
+        let px = env.mem.bytes_at(data.cast(), 48 * 18);
+        assert_eq!(px[2 * 48 + 24], 0);
+        assert!((126..=129).contains(&px[3 * 48 + 24]));
+        assert!((126..=129).contains(&px[9 * 48 + 3]));
+        assert_eq!(px[3 * 48 + 3], 0);
+        assert_eq!(px[9 * 48 + 24], 255);
+        let state = env.objc.borrow::<CGContextHostObject>(ctx);
+        assert_eq!(state.rgb_fill_color, (0.1, 0.2, 0.4, 1.));
+        assert!(env
+            .objc
+            .borrow::<CGMutablePathHostObject>(state.path)
+            .path_elements
+            .is_empty());
+        CGContextStrokePath(env, ctx);
+        assert!((126..=129).contains(&env.mem.bytes_at(data.cast(), 48 * 18)[9 * 48 + 3]));
+        CGContextRelease(env, ctx);
+        env.mem.free(data);
+    }
+    #[test]
+    fn phase28_eo_clip_keeps_same_winding_hole_and_restores_state() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.calloc(16*16);
+        let ctx = CGBitmapContextCreate(env,data,16,16,8,16,Ptr::null(),kCGImageAlphaOnly);
+        for eo in [true,false] {
+            CGContextSaveGState(env,ctx);
+            for (x,w) in [(1.,14.),(5.,6.)] {
+                CGContextAddRect(env,ctx,CGRect { origin: CGPoint{x,y:x}, size: CGSize{width:w,height:w} });
+            }
+            if eo { CGContextEOClip(env,ctx); } else { CGContextClip(env,ctx); }
+            let state = env.objc.borrow::<CGContextHostObject>(ctx);
+            assert_eq!(state.clip_paths.len(),1);
+            let clip = &state.clip_paths[0];
+            assert_eq!(clip.coverage(CGPoint{x:8.,y:8.}),if eo {0.} else {1.});
+            assert_eq!(clip.coverage(CGPoint{x:3.,y:3.}),1.);
+            assert!(env.objc.borrow::<CGMutablePathHostObject>(state.path).path_elements.is_empty());
+            CGContextRestoreGState(env,ctx);
+        }
+        CGContextRelease(env,ctx);
+        env.mem.free(data);
+    }
+
+    #[test]
+    fn phase28_replaced_stroke_defers_paint_and_matches_nonzero_fill() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.calloc(24 * 24);
+        let ctx = CGBitmapContextCreate(env, data, 24, 24, 8, 24, Ptr::null(), kCGImageAlphaOnly);
+        CGContextSetRGBStrokeColor(env, ctx, 1., 1., 1., 1.);
+        CGContextSetRGBFillColor(env, ctx, 1., 1., 1., 1.);
+        CGContextScaleCTM(env, ctx, 2., 1.);
+        CGContextReplacePathWithStrokedPath(env, ctx);
+        let mut expected = Vec::new();
+        for replace in [false, true] {
+            CGContextSetLineWidth(env, ctx, 2.);
+            CGContextMoveToPoint(env, ctx, 2., 3.);
+            CGContextAddLineToPoint(env, ctx, 8., 3.);
+            CGContextAddLineToPoint(env, ctx, 8., 18.);
+            if replace {
+                CGContextReplacePathWithStrokedPath(env, ctx);
+                assert!(env.mem.bytes_at(data.cast(), 576).iter().all(|v| *v == 0));
+                CGContextSetLineWidth(env, ctx, 8.);
+                CGContextDrawPath(env, ctx, 0);
+                assert_eq!(env.mem.bytes_at(data.cast(), 576), expected.as_slice());
+            } else {
+                CGContextStrokePath(env, ctx);
+                expected = env.mem.bytes_at(data.cast(), 576).to_vec();
+                assert!(expected.contains(&255));
+                env.mem.bytes_at_mut(data.cast(), 576).fill(0);
+            }
+        }
+        CGContextRelease(env, ctx);
+        env.mem.free(data);
+    }
+
+    #[test]
+    fn phase28_independent_line_segments_clear_path_without_connectors() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.calloc(24 * 24);
+        let ctx = CGBitmapContextCreate(env, data, 24, 24, 8, 24, Ptr::null(), kCGImageAlphaOnly);
+        CGContextSetRGBStrokeColor(env, ctx, 1., 1., 1., 1.);
+        CGContextSetLineWidth(env, ctx, 2.);
+        CGContextMoveToPoint(env, ctx, 12., 0.);
+        CGContextAddLineToPoint(env, ctx, 12., 24.);
+        let points = env.mem.alloc(32).cast::<CGPoint>();
+        for (i, (x, y)) in [(4., 4.), (4., 20.), (20., 4.), (20., 20.)].into_iter().enumerate() {
+            env.mem.write(points + i as u32, CGPoint { x, y });
+        }
+        CGContextStrokeLineSegments(env, ctx, points.cast_const(), 4);
+        let path = writable_path(env, ctx);
+        assert!(env.objc.borrow::<CGMutablePathHostObject>(path).path_elements.is_empty());
+        let px = env.mem.bytes_at(data.cast(), 24 * 24);
+        assert_eq!((px[12*24+4], px[12*24+20], px[12*24+12]), (255, 255, 0));
+        env.mem.free(points.cast());
+        CGContextRelease(env, ctx);
+        env.mem.free(data);
+    }
+
+    #[test]
+    fn phase28_stroke_rect_preserves_pending_path_and_interior() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.calloc(24 * 24);
+        let ctx = CGBitmapContextCreate(env, data, 24, 24, 8, 24, Ptr::null(), kCGImageAlphaOnly);
+        CGContextSetRGBStrokeColor(env, ctx, 1., 1., 1., 1.);
+        CGContextSetLineWidth(env, ctx, 2.);
+        CGContextMoveToPoint(env,ctx,1.,1.);
+        let path = writable_path(env,ctx);
+        CGContextStrokeRect(env,ctx,CGRect {
+            origin: CGPoint { x: 5., y: 5. }, size: CGSize { width: 14., height: 14. }
+        });
+        assert_eq!(writable_path(env,ctx),path);
+        assert_eq!(env.objc.borrow::<CGMutablePathHostObject>(path).path_elements.len(),1);
+        let px = env.mem.bytes_at(data.cast(),24*24);
+        assert_eq!(px[12*24+5],255);
+        assert_eq!(px[12*24+12],0);
+        assert_eq!(px[12*24+1],0);
+        CGContextRelease(env,ctx);
+        env.mem.free(data);
+    }
+
+    #[test]
+    fn phase28_stroke_cap_join_and_alpha_at_the_corner() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.calloc(24 * 24);
+        let ctx = CGBitmapContextCreate(env, data, 24, 24, 8, 24, Ptr::null(), kCGImageAlphaOnly);
+        CGContextSetRGBStrokeColor(env, ctx, 1., 1., 1., 0.5);
+        CGContextSetLineWidth(env, ctx, 6.);
+        for (cap, join, limit, cap_axis, cap_corner, far_join) in [
+            (kCGLineCapButt, kCGLineJoinMiter, 10., false, false, true),
+            (kCGLineCapSquare, kCGLineJoinBevel, 10., true, true, false),
+            (kCGLineCapRound, kCGLineJoinRound, 10., true, false, false),
+            (kCGLineCapButt, kCGLineJoinMiter, 1., false, false, false),
+        ] {
+            env.mem.bytes_at_mut(data.cast(), 576).fill(0);
+            CGContextSetLineCap(env, ctx, cap);
+            CGContextSetLineJoin(env, ctx, join);
+            CGContextSetMiterLimit(env, ctx, limit);
+            CGContextMoveToPoint(env, ctx, 6., 6.);
+            CGContextAddLineToPoint(env, ctx, 16., 6.);
+            CGContextAddLineToPoint(env, ctx, 16., 16.);
+            CGContextStrokePath(env, ctx);
+            let pixels = env.mem.bytes_at(data.cast(), 576);
+            // Bitmap storage is top-down.
+            let a = |x: usize, y: usize| pixels[(23 - y) * 24 + x];
+            assert_eq!(a(3, 6) > 0, cap_axis);
+            assert_eq!(a(3, 3) > 0, cap_corner);
+            assert_eq!(a(18, 3) > 0, far_join);
+            assert!((126..=129).contains(&a(14, 7)));
+            assert_eq!(a(12, 9), 0);
+        }
+        CGContextRelease(env, ctx);
+        env.mem.free(data);
+    }
+    #[test]
+    fn phase28_rects_append_and_preserve_winding() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.calloc(16 * 16);
+        let ctx = CGBitmapContextCreate(env, data, 16, 16, 8, 16, Ptr::null(), kCGImageAlphaOnly);
+        CGContextSetRGBFillColor(env, ctx, 1., 1., 1., 1.);
+        let rect = |x,y,width,height| CGRect { origin: CGPoint{x,y}, size: CGSize{width,height} };
+        CGContextAddRect(env, ctx, rect(1.,1.,14.,14.));
+        CGContextAddRect(env, ctx, rect(11.,5.,-6.,6.));
+        CGContextDrawPath(env, ctx, 0);
+        let px = env.mem.bytes_at(data.cast(), 256);
+        assert_eq!((px[8*16], px[8*16+2], px[8*16+8]), (0,255,0));
+        CGContextRelease(env, ctx);
+        env.mem.free(data);
+    }
+
+    #[test]
+    fn phase28_path_even_odd_and_nonzero_distinguish_nested_subpaths() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.calloc(16 * 16);
+        let ctx = CGBitmapContextCreate(env, data, 16, 16, 8, 16, Ptr::null(), kCGImageAlphaOnly);
+        CGContextSetRGBFillColor(env, ctx, 1., 1., 1., 1.);
+        for mode in [1, 4, 0] {
+            env.mem.bytes_at_mut(data.cast(), 256).fill(0);
+            for (a, b) in [(1., 15.), (5., 11.)] {
+                CGContextMoveToPoint(env, ctx, a, a);
+                CGContextAddLineToPoint(env, ctx, b, a);
+                CGContextAddLineToPoint(env, ctx, b, b);
+                CGContextAddLineToPoint(env, ctx, a, b);
+                CGContextClosePath(env, ctx);
+            }
+            CGContextDrawPath(env, ctx, mode);
+            let px = env.mem.bytes_at(data.cast(), 256);
+            assert_eq!(px[8 * 16 + 3], 255);
+            assert_eq!(px[8 * 16 + 8], if mode == 0 { 255 } else { 0 });
+        }
+        CGContextRelease(env, ctx);
+        env.mem.free(data);
+    }
+
+    #[test]
     fn phase28_context_releases_consumed_and_final_paths() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let data = env.mem.calloc(64);
@@ -1056,33 +1503,6 @@ mod dev_246_graphics_state_tests {
         assert!(env.objc.get_host_object(last).is_some());
         CGContextRelease(env, ctx);
         assert!(env.objc.get_host_object(last).is_none());
-        env.mem.free(data);
-    }
-
-    #[test]
-    fn phase28_context_arcs_append_to_latest_subpath_and_transform_once() {
-        let env = &mut Environment::new_fake_for_test_with_thread();
-        let data = env.mem.calloc(16 * 8);
-        let ctx = CGBitmapContextCreate(env,data,16,8,8,16,Ptr::null(),kCGImageAlphaOnly);
-        CGContextTranslateCTM(env,ctx,4.,0.);
-        CGContextSetRGBFillColor(env,ctx,1.,1.,1.,1.);
-        CGContextMoveToPoint(env,ctx,0.,0.);
-        CGContextMoveToPoint(env,ctx,0.,4.);
-        CGContextAddArcToPoint(env,ctx,0.,8.,8.,8.,4.);
-        let path = env.objc.borrow::<CGContextHostObject>(ctx).path;
-        let current = super::super::cg_path::CGPathGetCurrentPoint(env,path);
-        assert!((current.x-4.).abs()<0.01 && (current.y-8.).abs()<0.01);
-        CGContextAddLineToPoint(env,ctx,8.,8.);
-        CGContextAddLineToPoint(env,ctx,8.,0.);
-        CGContextAddLineToPoint(env,ctx,0.,0.);
-        CGContextClosePath(env,ctx);
-        CGContextFillPath(env,ctx);
-        let bytes=env.mem.bytes_at(data.cast(),16*8);
-        assert_eq!(bytes[4],0);
-        assert!(bytes[9]>245 && bytes[4*16+5]>245);
-        assert_eq!(bytes[4*16+2],0);
-        assert_eq!(bytes[4*16+13],0);
-        CGContextRelease(env,ctx);
         env.mem.free(data);
     }
 
@@ -1118,6 +1538,116 @@ mod dev_246_graphics_state_tests {
         assert!(pixels.chunks(64).all(|row| row[..10].iter().all(|a| *a == 0)));
         CGContextRelease(env, ctx);
         env.mem.free(glyphs.cast());
+        env.mem.free(data);
+    }
+
+    #[test]
+    fn phase28_context_arcs_append_to_latest_subpath_and_transform_once() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.calloc(16 * 8);
+        let ctx = CGBitmapContextCreate(env,data,16,8,8,16,Ptr::null(),kCGImageAlphaOnly);
+        CGContextTranslateCTM(env,ctx,4.,0.);
+        CGContextSetRGBFillColor(env,ctx,1.,1.,1.,1.);
+        CGContextMoveToPoint(env,ctx,0.,0.);
+        CGContextMoveToPoint(env,ctx,0.,4.);
+        CGContextAddArcToPoint(env,ctx,0.,8.,8.,8.,4.);
+        let path = env.objc.borrow::<CGContextHostObject>(ctx).path;
+        let current = super::super::cg_path::CGPathGetCurrentPoint(env,path);
+        assert!((current.x-4.).abs()<0.01 && (current.y-8.).abs()<0.01);
+        CGContextAddLineToPoint(env,ctx,8.,8.);
+        CGContextAddLineToPoint(env,ctx,8.,0.);
+        CGContextAddLineToPoint(env,ctx,0.,0.);
+        CGContextClosePath(env,ctx);
+        CGContextFillPath(env,ctx);
+        let bytes=env.mem.bytes_at(data.cast(),16*8);
+        assert_eq!(bytes[4],0);
+        assert!(bytes[9]>245 && bytes[4*16+5]>245);
+        assert_eq!(bytes[4*16+2],0);
+        assert_eq!(bytes[4*16+13],0);
+        CGContextRelease(env,ctx);
+        env.mem.free(data);
+    }
+
+    #[test]
+    fn phase28_group_applies_alpha_once_restores_target_and_honors_padding() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.alloc(4);
+        env.mem.bytes_at_mut(data.cast(), 4).copy_from_slice(&[0, 0, 0, 123]);
+        let ctx = CGBitmapContextCreate(env, data, 3, 1, 8, 4, Ptr::null(), kCGImageAlphaOnly);
+        let area = |x| CGRect { origin: CGPoint { x, y: 0. }, size: CGSize { width: 2., height: 1. } };
+        CGContextSetRGBFillColor(env,ctx,1.,0.,0.,1.);
+        CGContextSetAlpha(env, ctx, 0.5);
+        CGContextSaveGState(env,ctx);
+        CGContextSetAlpha(env,ctx,0.1);
+        CGContextRestoreGState(env,ctx);
+        CGContextBeginTransparencyLayer(env,ctx,Ptr::null());
+        CGContextFillRect(env,ctx,area(0.));
+        CGContextBeginTransparencyLayer(env,ctx,Ptr::null());
+        CGContextFillRect(env,ctx,area(1.));
+        CGContextEndTransparencyLayer(env,ctx);
+        assert_eq!(env.mem.bytes_at(data.cast(),4),[0,0,0,123]);
+        CGContextEndTransparencyLayer(env,ctx);
+        assert_eq!(env.mem.bytes_at(data.cast(),4),[127,127,127,123]);
+        CGContextFillRect(env,ctx,area(0.));
+        assert_eq!(env.mem.bytes_at(data.cast(),4),[191,191,127,123]);
+        CGContextBeginTransparencyLayer(env,ctx,Ptr::null());
+        CGContextRelease(env,ctx);
+        assert_eq!(env.mem.bytes_at(data.cast(),4),[191,191,127,123]);
+        env.mem.free(data);
+    }
+
+    #[test]
+    fn phase28_group_opacity_respects_an_opaque_target_and_clip() {
+        use crate::frameworks::core_graphics::{
+            cg_color_space::{CGColorSpaceCreateDeviceRGB, CGColorSpaceRelease},
+            cg_image::kCGImageAlphaNoneSkipLast,
+        };
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.calloc(12);
+        let rgb = CGColorSpaceCreateDeviceRGB(env);
+        let ctx = CGBitmapContextCreate(env,data,2,1,8,12,rgb,kCGImageAlphaNoneSkipLast);
+        CGColorSpaceRelease(env,rgb);
+        let area = |w| CGRect { origin: CGPoint::default(), size: CGSize { width:w, height:1. } };
+        CGContextSetRGBFillColor(env,ctx,0.,0.,1.,1.);
+        CGContextFillRect(env,ctx,area(2.));
+        CGContextClipToRect(env,ctx,area(1.));
+        CGContextSetAlpha(env,ctx,0.5);
+        CGContextBeginTransparencyLayer(env,ctx,Ptr::null());
+        CGContextSetRGBFillColor(env,ctx,1.,0.,0.,1.);
+        CGContextFillRect(env,ctx,area(2.));
+        CGContextEndTransparencyLayer(env,ctx);
+        let row = env.mem.bytes_at(data.cast(),12);
+        assert!((175..=195).contains(&row[0]) && (175..=195).contains(&row[2]));
+        assert!(row[4] == 0 && row[6] >= 253);
+        assert_eq!(&row[8..], &[0;4]);
+        CGContextRelease(env,ctx);
+        env.mem.free(data);
+    }
+
+    #[test]
+    fn phase28_group_rgba_shadow_is_cast_once_by_overlapping_draws() {
+        use crate::frameworks::core_graphics::{
+            cg_color_space::{CGColorSpaceCreateDeviceRGB, CGColorSpaceRelease},
+            cg_image::kCGImageAlphaPremultipliedLast,
+        };
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let data = env.mem.calloc(16);
+        let rgb = CGColorSpaceCreateDeviceRGB(env);
+        let ctx = CGBitmapContextCreate(env,data,3,1,8,16,rgb,kCGImageAlphaPremultipliedLast);
+        CGColorSpaceRelease(env,rgb);
+        let area = CGRect { origin: CGPoint::default(), size: CGSize { width: 1., height: 1. } };
+        CGContextSetShadow(env,ctx,CGSize { width:1., height:0. },0.);
+        CGContextBeginTransparencyLayer(env,ctx,Ptr::null());
+        CGContextSetRGBFillColor(env,ctx,1.,0.,0.,1.);
+        CGContextFillRect(env,ctx,area);
+        CGContextSetRGBFillColor(env,ctx,0.,1.,0.,1.);
+        CGContextFillRect(env,ctx,area);
+        CGContextEndTransparencyLayer(env,ctx);
+        let row = env.mem.bytes_at(data.cast(),16);
+        assert!(row[1] >= 253 && row[3] == 255);
+        assert!((84..=86).contains(&row[7]));
+        assert_eq!(&row[8..], &[0;8]);
+        CGContextRelease(env,ctx);
         env.mem.free(data);
     }
 
@@ -1561,6 +2091,16 @@ fn CGContextAddArcToPoint(
     super::cg_path::CGPathAddArcToPoint(env, path, ConstPtr::null(), x1, y1, x2, y2, radius);
 }
 
+fn CGContextAddRect(env: &mut Environment, ctx: CGContextRef, rect: CGRect) {
+    let CGPoint { x, y } = rect.origin;
+    let CGSize { width, height } = rect.size;
+    CGContextMoveToPoint(env, ctx, x, y);
+    CGContextAddLineToPoint(env, ctx, x + width, y);
+    CGContextAddLineToPoint(env, ctx, x + width, y + height);
+    CGContextAddLineToPoint(env, ctx, x, y + height);
+    CGContextClosePath(env, ctx);
+}
+
 fn CGContextClosePath(env: &mut Environment, context: CGContextRef) {
     log_dbg!("CGContextClosePath({:?})", context);
     let path = env.objc.borrow::<CGContextHostObject>(context).path;
@@ -1579,111 +2119,15 @@ fn CGContextAddPath(env: &mut Environment, context: CGContextRef, path: CGMutabl
     log_dbg!("CGContextAddPath({:?}, {:?})", context, path);
     assert!(!path.is_null());
 
-    let elements = env
-        .objc
-        .borrow::<CGMutablePathHostObject>(path)
-        .path_elements
-        .clone();
     let mut current_path = env.objc.borrow::<CGContextHostObject>(context).path;
     if current_path.is_null() {
         current_path = CGPathCreateMutable(env);
         env.objc.borrow_mut::<CGContextHostObject>(context).path = current_path;
     }
-    env.objc
-        .borrow_mut::<CGMutablePathHostObject>(current_path)
-        .path_elements
-        .extend(elements);
+    super::cg_path::CGPathAddPath(env, current_path, crate::mem::ConstPtr::null(), path);
 }
 
-// NOTE: We might be able to replace the drawing functionality here
-//       with a 3rd party 2D graphics lib
-fn CGContextStrokePath(env: &mut Environment, context: CGContextRef) {
-    log_dbg!("CGContextStrokePath({:?})", context);
 
-    let line_cap = env.objc.borrow::<CGContextHostObject>(context).line_cap;
-    let line_width = env.objc.borrow::<CGContextHostObject>(context).line_width;
-    let line_size = CGSize {
-        width: line_width,
-        height: line_width,
-    };
-
-    let (r, g, b, a) = env
-        .objc
-        .borrow::<CGContextHostObject>(context)
-        .rgb_stroke_color;
-    CGContextSetRGBFillColor(env, context, r, g, b, a);
-
-    let host_obj = env.objc.borrow::<CGContextHostObject>(context).path;
-    let path_elements = &env
-        .objc
-        .borrow_mut::<CGMutablePathHostObject>(host_obj)
-        .path_elements
-        .clone();
-
-    let mut current_point = None;
-    let mut subpath_start = None;
-
-    for elem in path_elements {
-        if elem.r#type == kCGPathElementMoveToPoint {
-            current_point = elem.points.first().copied();
-            subpath_start = current_point;
-        } else {
-            let next_point = match elem.r#type {
-                kCGPathElementAddLineToPoint => elem.points.first().copied(),
-                kCGPathElementCloseSubpath => subpath_start,
-                _ => unimplemented!(),
-            };
-            let (Some(point_0), Some(point_1)) = (current_point, next_point) else {
-                continue;
-            };
-
-            draw_rect_with_line_cap(
-                env,
-                context,
-                line_cap,
-                CGRect {
-                    origin: point_0,
-                    size: line_size,
-                },
-            );
-
-            // Not sure if this is accurate
-            let step_limit = 25;
-
-            for step in 0..step_limit {
-                let t = step as f32 / step_limit as f32;
-                let bezier_curve_point = CGPoint {
-                    x: (1.0 - t) * point_0.x + t * point_1.x,
-                    y: (1.0 - t) * point_0.y + t * point_1.y,
-                };
-
-                draw_rect_with_line_cap(
-                    env,
-                    context,
-                    line_cap,
-                    CGRect {
-                        origin: bezier_curve_point,
-                        size: line_size,
-                    },
-                );
-            }
-
-            draw_rect_with_line_cap(
-                env,
-                context,
-                line_cap,
-                CGRect {
-                    origin: point_1,
-                    size: line_size,
-                },
-            );
-
-            current_point = Some(point_1);
-        }
-    }
-
-    CGContextBeginPath(env, context);
-}
 
 #[cfg(test)]
 mod clipping_tests {
@@ -1763,8 +2207,11 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGContextSetShadowWithColor(_, _, _, _)),
     export_c_func!(CGContextFillRect(_, _)),
     export_c_func!(CGContextFillPath(_)),
+    export_c_func!(CGContextEOFillPath(_)),
+    export_c_func!(CGContextDrawPath(_, _)),
     export_c_func!(CGContextClearRect(_, _)),
     export_c_func!(CGContextClip(_)),
+    export_c_func!(CGContextEOClip(_)),
     export_c_func!(CGContextClipToRect(_, _)),
     export_c_func!(CGContextClipToMask(_, _, _)),
     export_c_func!(CGContextConcatCTM(_, _)),
@@ -1782,6 +2229,8 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGContextSetShouldAntialias(_, _)),
     export_c_func!(CGContextSetShouldSmoothFonts(_, _)),
     export_c_func!(CGContextSetAlpha(_, _)),
+    export_c_func!(CGContextBeginTransparencyLayer(_, _)),
+    export_c_func!(CGContextEndTransparencyLayer(_)),
     export_c_func!(CGContextSetFont(_, _)),
     export_c_func!(CGContextSetFontSize(_, _)),
     export_c_func!(CGContextSetTextDrawingMode(_, _)),
@@ -1797,11 +2246,15 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGContextSetMiterLimit(_, _)),
     export_c_func!(CGContextSetRenderingIntent(_, _)),
     export_c_func!(CGContextSetLineWidth(_, _)),
+    export_c_func!(CGContextAddRect(_, _)),
     export_c_func!(CGContextMoveToPoint(_, _, _)),
     export_c_func!(CGContextAddLineToPoint(_, _, _)),
     export_c_func!(CGContextAddArcToPoint(_, _, _, _, _, _)),
     export_c_func!(CGContextClosePath(_)),
     export_c_func!(CGContextAddPath(_, _)),
     export_c_func!(CGContextStrokePath(_)),
+    export_c_func!(CGContextStrokeLineSegments(_, _, _)),
+    export_c_func!(CGContextReplacePathWithStrokedPath(_)),
+    export_c_func!(CGContextStrokeRect(_, _)),
     export_c_func!(CGContextFillEllipseInRect(_, _)),
 ];

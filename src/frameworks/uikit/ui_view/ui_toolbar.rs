@@ -314,6 +314,20 @@ fn draw_background(env: &mut Environment, this: id) {
     set_layer_image(env, this, canvas);
 }
 
+/// Share the classic bar palette with standard navigation controls.
+/// A one-pixel column stretches horizontally without changing the gradient.
+pub(super) fn navigation_background(env: &mut Environment, bar: id, style: UIBarStyle) -> id {
+    let canvas = background_canvas(1, 44, 1.0, style);
+    let image = cg_image::from_image(env, canvas.into_image());
+    let layer: id = msg![env; bar layer];
+    () = msg![env; layer setContents:image];
+    image
+}
+
+pub(crate) fn navigation_button(env: &mut Environment, button: id, style: UIBarStyle) {
+    draw_button(env, button, style, UIBarButtonItemStylePlain);
+}
+
 fn draw_button(env: &mut Environment, view: id, bar_style: UIBarStyle, item_style: NSInteger) {
     let Some((width, height, scale)) = size_to_draw(env, view) else {
         return;

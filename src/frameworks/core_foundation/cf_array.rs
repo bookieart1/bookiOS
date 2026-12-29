@@ -86,16 +86,31 @@ fn CFArrayCreateMutable(
     env: &mut Environment,
     allocator: CFAllocatorRef,
     capacity: CFIndex,
-    callbacks: ConstVoidPtr, // TODO, should be `const CFArrayCallBacks*`
+    callbacks: ConstVoidPtr,
 ) -> CFMutableArrayRef {
     assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default()); // unimplemented
     assert!(
         capacity >= 0,
         "CFArrayCreateMutable capacity must not be negative"
     );
-    assert!(callbacks.is_null()); // TODO: support retaining etc
+    let table = if callbacks.is_null() {
+        None
+    } else {
+        let table = env.mem.read(callbacks.cast::<CFArrayCallBacks>());
+        assert!(table.version == 0);
+        Some(table)
+    };
 
     let array: id = msg_class![env; _touchHLE_NSMutableArray_non_retaining new];
+    if let Some(table) = table {
+        let (copy, cleanup, equal) = (table.retain, table.release, table.equal);
+        ns_array::configure_cf_array(
+            env, array,
+            (!copy.to_ptr().is_null()).then_some((allocator, copy)),
+            (!cleanup.to_ptr().is_null()).then_some((allocator, cleanup)),
+            (!equal.to_ptr().is_null()).then_some(equal),
+        );
+    }
     ns_array::set_fixed_capacity(env, array, capacity.try_into().unwrap());
     array
 }
@@ -152,7 +167,12 @@ fn CFArraySetValueAtIndex(
 ) {
     let idx: NSUInteger = idx.try_into().unwrap();
     let value: id = value.cast().cast_mut();
-    msg![env; array replaceObjectAtIndex:idx withObject:value]
+    let count: NSUInteger = msg![env; array count];
+    if idx == count {
+        msg![env; array addObject:value]
+    } else {
+        msg![env; array replaceObjectAtIndex:idx withObject:value]
+    }
 }
 
 fn CFArrayRemoveValueAtIndex(env: &mut Environment, array: CFMutableArrayRef, idx: CFIndex) {
@@ -264,4 +284,64 @@ fn phase28_cfarray_null_callbacks_copy_opaque_slots() {
     let a = CFArrayCreate(env,kCFAllocatorDefault,ConstPtr::null(),0,ConstPtr::null());
     assert_eq!(CFArrayGetCount(env,a),0);
     crate::objc::release(env,a);
+}
+
+#[test]
+fn phase28_mutable_cfarray_copies_table_and_balances_guest_callbacks() {
+    fn with_guest_test(test: impl FnOnce(&mut Environment) + 'static) {
+        use corosensei::{Coroutine, CoroutineResult};
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        env.threads[0].stack = Some(stack.to_bits()..=stack.to_bits() + 0xffff);
+        let mut coroutine = Coroutine::new(move |yielder, mut env: Environment| {
+            env.with_yielder(yielder, move |env| test(env));
+            env
+        });
+        for _ in 0..10_000 {
+            match coroutine.resume(env) {
+                CoroutineResult::Return(_) => return,
+                CoroutineResult::Yield(next) => {
+                    assert!(matches!(
+                        next.threads[0].blocked_by,
+                        crate::environment::ThreadBlock::NotBlocked
+                    ));
+                    env = next;
+                }
+            }
+        }
+        panic!("dispatch guest fixture exceeded its yield budget");
+    }
+    with_guest_test(|env| {
+        use crate::objc::release;
+        // Increment the input word and return the following slot on retain.
+        // Increment that following slot on release. Raw words are not objects.
+        let code = env.mem.alloc(36).cast::<u32>();
+        for (i, word) in [
+            0xe5912000u32, 0xe2822001, 0xe5812000, 0xe2810004, 0xe12fff1e,
+            0xe5912000, 0xe2822001, 0xe5812000, 0xe12fff1e
+        ].into_iter().enumerate() {
+            env.mem.write(code + i as u32, word);
+        }
+        let table = env.mem.calloc(20).cast::<u32>();
+        env.mem.write(table + 1, code.to_bits());
+        env.mem.write(table + 2, (code + 5).to_bits());
+        let array = CFArrayCreateMutable(env, kCFAllocatorDefault, 2, table.cast_const().cast());
+        env.mem.free(table.cast());
+        let slots = env.mem.calloc(16).cast::<u32>();
+        let a = slots.cast_const().cast();
+        let b = (slots + 2).cast_const().cast();
+        CFArrayAppendValue(env, array, a);
+        assert_eq!(CFArrayGetValueAtIndex(env, array, 0).to_bits(), (slots + 1).to_bits());
+        CFArraySetValueAtIndex(env, array, 0, b);
+        assert_eq!(env.mem.read(slots + 1), 1);
+        CFArraySetValueAtIndex(env, array, 1, a);
+        CFArrayRemoveValueAtIndex(env, array, 0);
+        assert_eq!(env.mem.read(slots + 3), 1);
+        release(env, array);
+        assert_eq!(env.mem.read(slots), 2);
+        assert_eq!(env.mem.read(slots + 1), 2);
+        env.mem.free(slots.cast());
+        env.mem.free(code.cast());
+    });
 }

@@ -33,6 +33,8 @@ struct UITableViewCellHostObject {
     highlighted: bool,
     editing: bool,
     should_indent_while_editing: bool,
+    indentation_level: NSInteger,
+    indentation_width: CGFloat,
 }
 impl_HostObject_with_superclass!(UITableViewCellHostObject);
 
@@ -55,6 +57,8 @@ impl Default for UITableViewCellHostObject {
             highlighted: false,
             editing: false,
             should_indent_while_editing: true,
+            indentation_level: 0,
+            indentation_width: 10.0,
         }
     }
 }
@@ -84,18 +88,70 @@ fn init_common(env: &mut crate::Environment, this: id, reuse_identifier: id) -> 
     this
 }
 
-fn replace_retained_view(
-    env: &mut crate::Environment,
-    this: id,
-    new_view: id,
-    select: impl FnOnce(&mut UITableViewCellHostObject) -> &mut id,
-) {
-    retain(env, new_view);
+#[derive(Clone, Copy)]
+enum CellPart {
+    Background,
+    Selection,
+    Accessory,
+}
+
+fn refresh_selection(env: &mut crate::Environment, this: id) {
+    let host = env.objc.borrow::<UITableViewCellHostObject>(this);
+    let view = host.selected_background_view;
+    if view != nil && view != host.background_view {
+        let hidden = host.selection_style == 0 || !(host.selected || host.highlighted);
+        () = msg![env; view setHidden:hidden];
+    }
+}
+
+fn replace_retained_view(env: &mut crate::Environment, this: id, view: id, part: CellPart) {
+    if view == this {
+        return;
+    }
+    retain(env, view);
     let old = {
         let host = env.objc.borrow_mut::<UITableViewCellHostObject>(this);
-        std::mem::replace(select(host), new_view)
+        let slot = match part {
+            CellPart::Background => &mut host.background_view,
+            CellPart::Selection => &mut host.selected_background_view,
+            CellPart::Accessory => &mut host.accessory_view,
+        };
+        std::mem::replace(slot, view)
     };
+    let host = env.objc.borrow::<UITableViewCellHostObject>(this);
+    if old != nil && old != host.background_view && old != host.selected_background_view
+        && old != host.accessory_view && old != host.content_view
+    {
+        let parent: id = msg![env; old superview];
+        if parent == this {
+            () = msg![env; old removeFromSuperview];
+        }
+    }
     release(env, old);
+    // View callbacks can reenter the setter. Use the current slots after removal.
+    let host = env.objc.borrow::<UITableViewCellHostObject>(this);
+    let current = match part {
+        CellPart::Background => host.background_view,
+        CellPart::Selection => host.selected_background_view,
+        CellPart::Accessory => host.accessory_view,
+    };
+    if current != nil && current == view && current != host.content_view {
+        let bg = host.background_view;
+        let parent: id = msg![env; current superview];
+        if parent != this {
+            match part {
+                CellPart::Background => () = msg![env; this insertSubview:current atIndex:0i32],
+                CellPart::Selection => {
+                    let parent: id = msg![env; bg superview];
+                    let index = if parent == this { 1i32 } else { 0i32 };
+                    () = msg![env; this insertSubview:current atIndex:index];
+                }
+                CellPart::Accessory => () = msg![env; this addSubview:current],
+            }
+        }
+    }
+    refresh_selection(env, this);
+    () = msg![env; this setNeedsLayout];
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -145,6 +201,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         highlighted: _,
         editing: _,
         should_indent_while_editing: _,
+        indentation_level: _,
+        indentation_width: _,
     } = std::mem::take(env.objc.borrow_mut(this));
     // Preserve inherited ownership until the corresponding superclass dealloc.
     env.objc.borrow_mut::<UITableViewCellHostObject>(this).superclass = superclass;
@@ -202,19 +260,19 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<UITableViewCellHostObject>(this).accessory_view
 }
 - (())setAccessoryView:(id)view {
-    replace_retained_view(env, this, view, |host| &mut host.accessory_view);
+    replace_retained_view(env, this, view, CellPart::Accessory);
 }
 - (id)backgroundView {
     env.objc.borrow::<UITableViewCellHostObject>(this).background_view
 }
 - (())setBackgroundView:(id)view {
-    replace_retained_view(env, this, view, |host| &mut host.background_view);
+    replace_retained_view(env, this, view, CellPart::Background);
 }
 - (id)selectedBackgroundView {
     env.objc.borrow::<UITableViewCellHostObject>(this).selected_background_view
 }
 - (())setSelectedBackgroundView:(id)view {
-    replace_retained_view(env, this, view, |host| &mut host.selected_background_view);
+    replace_retained_view(env, this, view, CellPart::Selection);
 }
 
 - (UITableViewCellSelectionStyle)selectionStyle {
@@ -222,24 +280,50 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())setSelectionStyle:(UITableViewCellSelectionStyle)style {
     env.objc.borrow_mut::<UITableViewCellHostObject>(this).selection_style = style;
+    refresh_selection(env, this);
 }
 - (bool)isSelected {
     env.objc.borrow::<UITableViewCellHostObject>(this).selected
 }
+- (())setSelected:(bool)selected {
+    () = msg![env; this setSelected:selected animated:false];
+}
 - (())setSelected:(bool)selected animated:(bool)_animated {
     env.objc.borrow_mut::<UITableViewCellHostObject>(this).selected = selected;
+    refresh_selection(env, this);
 }
 - (bool)isHighlighted {
     env.objc.borrow::<UITableViewCellHostObject>(this).highlighted
 }
+- (())setHighlighted:(bool)highlighted {
+    () = msg![env; this setHighlighted:highlighted animated:false];
+}
 - (())setHighlighted:(bool)highlighted animated:(bool)_animated {
     env.objc.borrow_mut::<UITableViewCellHostObject>(this).highlighted = highlighted;
+    refresh_selection(env, this);
 }
 - (bool)isEditing {
     env.objc.borrow::<UITableViewCellHostObject>(this).editing
 }
+- (())setEditing:(bool)editing {
+    () = msg![env; this setEditing:editing animated:false];
+}
 - (())setEditing:(bool)editing animated:(bool)_animated {
     env.objc.borrow_mut::<UITableViewCellHostObject>(this).editing = editing;
+}
+- (NSInteger)indentationLevel {
+    env.objc.borrow::<UITableViewCellHostObject>(this).indentation_level
+}
+- (())setIndentationLevel:(NSInteger)level {
+    env.objc.borrow_mut::<UITableViewCellHostObject>(this).indentation_level = level.max(0);
+    () = msg![env; this setNeedsLayout];
+}
+- (CGFloat)indentationWidth {
+    env.objc.borrow::<UITableViewCellHostObject>(this).indentation_width
+}
+- (())setIndentationWidth:(CGFloat)width {
+    env.objc.borrow_mut::<UITableViewCellHostObject>(this).indentation_width = width.max(0.0);
+    () = msg![env; this setNeedsLayout];
 }
 - (bool)shouldIndentWhileEditing {
     env.objc.borrow::<UITableViewCellHostObject>(this).should_indent_while_editing
@@ -252,15 +336,28 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<UITableViewCellHostObject>(this).selected = false;
     env.objc.borrow_mut::<UITableViewCellHostObject>(this).highlighted = false;
     env.objc.borrow_mut::<UITableViewCellHostObject>(this).editing = false;
+    refresh_selection(env, this);
 }
 
 - (())layoutSubviews {
     let bounds: CGRect = msg![env; this bounds];
+    for selected in [false, true] {
+        let host = env.objc.borrow::<UITableViewCellHostObject>(this);
+        let view = if selected { host.selected_background_view } else { host.background_view };
+        if view != nil {
+            () = msg![env; view setFrame:bounds];
+        }
+    }
     let (content_view, text_label, detail_text_label, image_view, accessory_view) = {
         let host = env.objc.borrow::<UITableViewCellHostObject>(this);
         (host.content_view, host.text_label, host.detail_text_label, host.image_view, host.accessory_view)
     };
-    () = msg![env; content_view setFrame:bounds];
+    let host = env.objc.borrow::<UITableViewCellHostObject>(this);
+    let inset = (host.indentation_level as CGFloat * host.indentation_width).min(bounds.size.width.max(0.0));
+    let mut content = bounds;
+    content.origin.x += inset;
+    content.size.width -= inset;
+    () = msg![env; content_view setFrame:content];
     let image_width: CGFloat = 40.0;
     () = msg![env; image_view setFrame:(CGRect {
         origin: CGPoint { x: 4.0, y: 4.0 },
@@ -271,7 +368,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let label_frame = CGRect {
         origin: CGPoint { x: image_width, y: 0.0 },
         size: CGSize {
-            width: (bounds.size.width - image_width - accessory_width).max(0.0),
+            width: (content.size.width - image_width - accessory_width).max(0.0),
             height: if single_line { bounds.size.height } else { bounds.size.height / 2.0 },
         },
     };
@@ -297,6 +394,73 @@ mod tests {
     use super::*;
     use crate::frameworks::foundation::ns_string;
     use crate::Environment;
+
+    #[test]
+    fn phase28_cell_custom_views_follow_selection_replacement_and_reuse() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let cell: id = msg_class![env; UITableViewCell alloc];
+        let cell: id = msg![env; cell initWithStyle:0i32 reuseIdentifier:nil];
+        let bg: id = msg_class![env; UIView new];
+        let sel: id = msg_class![env; UIView new];
+        let icon: id = msg_class![env; UIView new];
+        () = msg![env; cell setSelectedBackgroundView:sel];
+        () = msg![env; cell setBackgroundView:bg];
+        () = msg![env; cell setAccessoryView:icon];
+        () = msg![env; cell setAccessoryView:icon];
+        () = msg![env; cell layoutIfNeeded];
+        let content: id = msg![env; cell contentView];
+        let children: id = msg![env; cell subviews];
+        let count: u32 = msg![env; children count];
+        assert_eq!(count, 4);
+        for (i, expected) in [bg, sel, content, icon].into_iter().enumerate() {
+            let child: id = msg![env; children objectAtIndex:(i as u32)];
+            assert_eq!(child, expected);
+        }
+        let frame: CGRect = msg![env; bg frame];
+        let width = frame.size.width;
+        assert_eq!(width, 320.0);
+        let hidden: bool = msg![env; sel isHidden];
+        assert!(hidden);
+        () = msg![env; cell setSelected:true];
+        let hidden: bool = msg![env; sel isHidden];
+        assert!(!hidden);
+        () = msg![env; cell setSelectionStyle:0i32];
+        let hidden: bool = msg![env; sel isHidden];
+        assert!(hidden);
+        () = msg![env; cell setSelectionStyle:1i32];
+        () = msg![env; cell setHighlighted:true];
+        () = msg![env; cell setSelected:false];
+        let hidden: bool = msg![env; sel isHidden];
+        assert!(!hidden);
+        () = msg![env; cell prepareForReuse];
+        let hidden: bool = msg![env; sel isHidden];
+        assert!(hidden);
+        () = msg![env; cell setAccessoryView:nil];
+        let parent: id = msg![env; icon superview];
+        assert_eq!(parent, nil);
+        for item in [bg, sel, icon, cell, pool] {
+            release(env, item);
+        }
+    }
+
+    #[test]
+    fn phase28_cell_indentation_defaults_and_round_trip() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let cell: id = msg_class![env; UITableViewCell new];
+        let level: NSInteger = msg![env; cell indentationLevel];
+        assert_eq!(level, 0);
+        () = msg![env; cell setIndentationLevel:2i32];
+        () = msg![env; cell setIndentationWidth:8.0f32];
+        let level: NSInteger = msg![env; cell indentationLevel];
+        let width: CGFloat = msg![env; cell indentationWidth];
+        assert_eq!((level,width), (2,8.0));
+        release(env, cell);
+    }
 
     #[test]
     fn should_indent_while_editing_defaults_true_and_round_trips() {

@@ -8,6 +8,8 @@
 use crate::dyld::{ConstantExports, HostConstant};
 use crate::frameworks::foundation::ns_string;
 use crate::mem::MutPtr;
+use crate::frameworks::audio_toolbox::audio_session;
+use crate::frameworks::core_audio_types::fourcc;
 use crate::objc::{id, objc_classes, ClassExports, TrivialHostObject};
 use crate::todo_objc_setter;
 
@@ -49,14 +51,21 @@ pub const CLASSES: ClassExports = objc_classes! {
     todo_objc_setter!(this, delegate);
 }
 
+- (id)category {
+    let code = audio_session::category(env);
+    let name = CATEGORIES.iter().find(|(_, value)| *value == code)
+        .map_or(AVAudioSessionCategorySoloAmbient, |(name, _)| *name);
+    ns_string::get_static_str(env, name)
+}
+
 - (bool)setCategory:(AVAudioSessionCategory)category
-              error:(MutPtr<id>)error { // NSError **
-    log!(
-        "TODO: [(AVAudioSession *){:?} setCategory:'{}' error:{:?}] -> true",
-        this,
-        ns_string::to_rust_string(env, category),
-        error
-    );
+              error:(MutPtr<id>)_error {
+    let text = ns_string::to_rust_string(env, category);
+    if let Some((_, code)) = CATEGORIES.iter().find(|(name, _)| *name == text) {
+        audio_session::set_category(env, *code);
+    } else {
+        log_once!("Unrecognized guest audio category");
+    }
     true
 }
 
@@ -84,6 +93,18 @@ const AVAudioSessionCategoryPlayback: &str = "AVAudioSessionCategoryPlayback";
 const AVAudioSessionCategoryRecord: &str = "AVAudioSessionCategoryRecord";
 const AVAudioSessionCategorySoloAmbient: &str = "AVAudioSessionCategorySoloAmbient";
 const AVAudioSessionCategoryAudioProcessing: &str = "AVAudioSessionCategoryAudioProcessing";
+
+// Both API families address the same guest session. These values never
+// change the host recording permissions or audio route.
+const CATEGORIES: &[(&str, u32)] = &[
+    (AVAudioSessionCategoryAmbient, fourcc(b"ambi")),
+    (AVAudioSessionCategorySoloAmbient, fourcc(b"solo")),
+    (AVAudioSessionCategoryPlayback, fourcc(b"medi")),
+    (AVAudioSessionCategoryRecord, fourcc(b"reca")),
+    (AVAudioSessionCategoryPlayAndRecord, fourcc(b"plar")),
+    (AVAudioSessionCategoryAudioProcessing, fourcc(b"proc")),
+
+];
 
 /// `AVAudioSessionCategory` constants
 pub const CONSTANTS: ConstantExports = &[

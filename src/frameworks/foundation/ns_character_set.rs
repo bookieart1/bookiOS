@@ -284,12 +284,31 @@ pub const CLASSES: ClassExports = objc_classes! {
     host_object.set.contains(&code_unit) ^ host_object.inverted
 }
 
+- (())formUnionWithCharacterSet:(id)other {
+    if this == other { return; }
+    // Store the complement for inverted sets, without enumerating all
+    // UTF-16 code units. Snapshot the argument before mutating the receiver.
+    let rhs = env.objc.borrow::<CharacterSetHostObject>(other);
+    let (mut b, inverted) = (rhs.set.clone(), rhs.inverted);
+    let a = env.objc.borrow_mut::<CharacterSetHostObject>(this);
+    match (a.inverted, inverted) {
+        (false, false) => a.set.extend(b),
+        (true, false) => a.set.retain(|c| !b.contains(c)),
+        (true, true) => a.set.retain(|c| b.contains(c)),
+        (false, true) => {
+            b.retain(|c| !a.set.contains(c));
+            a.set = b;
+            a.inverted = true;
+        }
+    }
+}
+
 - (())addCharactersInString:(id)string { // NSString *
-    assert!(!env.objc.borrow::<CharacterSetHostObject>(this).inverted); // TODO
     let length: NSUInteger = msg![env; string length];
     for i in 0..length {
         let c = msg![env; string characterAtIndex:i];
-        env.objc.borrow_mut::<CharacterSetHostObject>(this).set.insert(c);
+        let host = env.objc.borrow_mut::<CharacterSetHostObject>(this);
+        if host.inverted { host.set.remove(&c); } else { host.set.insert(c); }
     }
 }
 
@@ -316,4 +335,30 @@ mod tests {
         assert!(arabic_indic);
         assert!(!roman_numeral);
     }
+}
+
+
+#[test]
+fn phase28_character_union_preserves_membership_and_argument() {
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    for ia in [false, true] {
+        for ib in [false, true] {
+            let a: id = msg_class![env; NSMutableCharacterSet whitespaceCharacterSet];
+            let b: id = msg_class![env; NSCharacterSet newlineCharacterSet];
+            env.objc.borrow_mut::<CharacterSetHostObject>(a).inverted = ia;
+            env.objc.borrow_mut::<CharacterSetHostObject>(b).inverted = ib;
+            () = msg![env; a formUnionWithCharacterSet:b];
+            () = msg![env; a formUnionWithCharacterSet:a];
+            for c in [32u16, 10, 65, 0x2028, 0x3000] {
+                let whitespace = matches!(c, 32 | 0x3000);
+                let newline = matches!(c, 10 | 0x2028);
+                let member: bool = msg![env; a characterIsMember:c];
+                let original: bool = msg![env; b characterIsMember:c];
+                assert_eq!(member, (whitespace ^ ia) || (newline ^ ib));
+                assert_eq!(original, newline ^ ib);
+            }
+        }
+    }
+    crate::objc::release(env, pool);
 }

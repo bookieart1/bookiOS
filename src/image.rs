@@ -39,7 +39,8 @@ const PNG_MAGIC_NUMBER: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 impl Image {
     pub fn from_bytes(bytes: &[u8]) -> Result<Image, String> {
         if bytes.starts_with(b"MM\0*") || bytes.starts_with(b"II*\0") {
-            return tiff::decode(bytes).ok_or_else(|| "unsupported or invalid TIFF".to_owned());
+            let image = tiff::decode(bytes).ok_or_else(|| "unsupported or invalid TIFF".to_owned())?;
+            return Ok(image);
         }
 
         let len: c_int = bytes.len().try_into().unwrap();

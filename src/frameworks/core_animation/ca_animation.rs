@@ -155,6 +155,7 @@ mod constant_tests {
 }
 
 struct CAAnimationHostObject {
+    completion: Option<super::ca_transaction::Completion>,
     removed_on_completion: bool,
     timing_function: id, // CAMediaTimingFunction*
     delegate: id,        // CAAnimationDelegate*
@@ -183,6 +184,7 @@ impl Default for CAAnimationHostObject {
             fill_mode: kCAFillModeRemoved,
             started_at: None,
             stopped: false,
+            completion: None,
             other_values: HashMap::new(),
         }
     }
@@ -880,7 +882,20 @@ pub fn get_animation_start_time(
         .started_at
 }
 
+pub(super) fn attach_completion(env: &mut Environment, animation: id) {
+    if let Some(group) = super::ca_transaction::installed_completion(env) {
+        env.objc.borrow_mut::<CAAnimationHostObject>(animation).completion = Some(group);
+    }
+}
+
+pub(super) fn retire_completion(env: &mut Environment, animation: id) {
+    if let Some(group) = env.objc.borrow_mut::<CAAnimationHostObject>(animation).completion.take() {
+        super::ca_transaction::retire(env, group);
+    }
+}
+
 pub(super) fn interrupt_ui_group(env: &mut Environment, animation: id) {
+    retire_completion(env, animation);
     let state = env.objc.borrow::<CAAnimationHostObject>(animation);
     if !state.stopped && state.delegate != nil {
         let delegate = state.delegate;

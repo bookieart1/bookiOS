@@ -151,6 +151,54 @@ pub(super) fn send_actions(
     any
 }
 
+fn control_action_target(env: &mut Environment, this: id, action: SEL, target: id) -> id {
+    if target != nil {
+        target
+    } else {
+        let first = env.framework_state.uikit.ui_responder.first_responder;
+        let mut candidate: id = if first != nil {
+            first
+        } else {
+            msg![env; this nextResponder]
+        };
+        let mut found = nil;
+        // A malformed responder cycle must not hang the emulator. If a stale
+        // first responder no longer leads into the active hierarchy, UIKit can
+        // still resolve the action from the sending control's chain.
+        for start in [candidate, msg![env; this nextResponder]] {
+            candidate = start;
+            for _ in 0..64 {
+                if candidate == nil {
+                    break;
+                }
+                let responds: bool = msg![env; candidate respondsToSelector:action];
+                if responds {
+                    found = candidate;
+                    break;
+                }
+                candidate = msg![env; candidate nextResponder];
+            }
+            if found != nil {
+                break;
+            }
+        }
+        // A control can implement its own untargeted action. Preserve
+        // first-responder and ancestor precedence, then try the sender.
+        if found == nil && msg![env; this respondsToSelector:action] {
+            found = this;
+        }
+        if found == nil {
+            log!(
+                "UIControl could not resolve nil target for action {:?} ({:?})",
+                action,
+                action.as_str(&env.mem),
+            );
+            return nil;
+        }
+        found
+    }
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -246,6 +294,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<UIControlHostObject>(this).contentVerticalAlignment = contentVerticalAlignment;
 }
 
+// Highlight can also be set programmatically. Use the current tracked
+// contact and the control's own hit region instead of visual state.
+- (bool)isTouchInside {
+    let host = env.objc.borrow::<UIControlHostObject>(this);
+    let touch = host.tracked_touch;
+    if !host.tracking || touch == nil {
+        return false;
+    }
+    let position: CGPoint = msg![env; touch locationInView:this];
+    msg![env; this pointInside:position withEvent:nil]
+}
+
 - (bool)tracking {
     env.objc.borrow::<UIControlHostObject>(this).tracking
 }
@@ -330,31 +390,31 @@ pub const CLASSES: ClassExports = objc_classes! {
             if started { return; }
             end_button_pan(env,this,touches,event,true);
         } else {
-            let current: CGPoint = msg![env; touch locationInView:parent];
-            let delta = ((current.x-anchor.x).abs(),(current.y-anchor.y).abs());
-            let bounds: CGRect = msg![env; parent bounds];
-            let size: CGSize = msg![env; parent contentSize];
-            let eligible = (size.height>bounds.size.height && delta.1>delta.0 && delta.1>=10.)
-                || (size.width>bounds.size.width && delta.0>delta.1 && delta.0>=10.);
-            let enabled:bool = msg![env; parent isScrollEnabled];
-            let can_cancel:bool = msg![env; parent canCancelContentTouches];
-            let delays:bool = msg![env; parent delaysContentTouches];
-            if started || (eligible && enabled && can_cancel && delays) {
-                if !started {
-                    let host = env.objc.borrow_mut::<UIControlHostObject>(this);
-                    host.pan_started=true;
-                    host.tracking=false;
-                    ()=msg![env;this cancelTrackingWithEvent:event];
-                    ()=msg![env;this setHighlighted:false];
-                    send_actions(env,this,event,1<<8);
-                }
-                if env.objc.borrow::<UIControlHostObject>(this).tracked_touch==touch
-                    && scroll_parent(env,this)==Some(parent) {
-                    ()=msg![env;parent touchesMoved:touches withEvent:event];
-                }
-                return;
+        let current: CGPoint = msg![env; touch locationInView:parent];
+        let delta = ((current.x-anchor.x).abs(),(current.y-anchor.y).abs());
+        let bounds: CGRect = msg![env; parent bounds];
+        let size: CGSize = msg![env; parent contentSize];
+        let eligible = (size.height>bounds.size.height && delta.1>delta.0 && delta.1>=10.)
+            || (size.width>bounds.size.width && delta.0>delta.1 && delta.0>=10.);
+        let enabled:bool = msg![env; parent isScrollEnabled];
+        let can_cancel:bool = msg![env; parent canCancelContentTouches];
+        let delays:bool = msg![env; parent delaysContentTouches];
+        if started || (eligible && enabled && can_cancel && delays) {
+            if !started {
+                let host = env.objc.borrow_mut::<UIControlHostObject>(this);
+                host.pan_started=true;
+                host.tracking=false;
+                ()=msg![env;this cancelTrackingWithEvent:event];
+                ()=msg![env;this setHighlighted:false];
+                send_actions(env,this,event,1<<8);
             }
+            if env.objc.borrow::<UIControlHostObject>(this).tracked_touch==touch
+                && scroll_parent(env,this)==Some(parent) {
+                ()=msg![env;parent touchesMoved:touches withEvent:event];
+            }
+            return;
         }
+    }
     }
     if !msg![env; this continueTrackingWithTouch:touch withEvent:event] {
         end_button_pan(env,this,touches,event,true);
@@ -446,46 +506,8 @@ forControlEvents:(UIControlEvents)events {
 - (())sendAction:(SEL)action
               to:(id)target
         forEvent:(id)event { // UIEvent*
-    let target = if target != nil {
-        target
-    } else {
-        let first = env.framework_state.uikit.ui_responder.first_responder;
-        let mut candidate: id = if first != nil {
-            first
-        } else {
-            msg![env; this nextResponder]
-        };
-        let mut found = nil;
-        // A malformed responder cycle must not hang the emulator. If a stale
-        // first responder no longer leads into the active hierarchy, UIKit can
-        // still resolve the action from the sending control's chain.
-        for start in [candidate, msg![env; this nextResponder]] {
-            candidate = start;
-            for _ in 0..64 {
-                if candidate == nil {
-                    break;
-                }
-                let responds: bool = msg![env; candidate respondsToSelector:action];
-                if responds {
-                    found = candidate;
-                    break;
-                }
-                candidate = msg![env; candidate nextResponder];
-            }
-            if found != nil {
-                break;
-            }
-        }
-        if found == nil {
-            log!(
-                "UIControl could not resolve nil target for action {:?} ({:?})",
-                action,
-                action.as_str(&env.mem),
-            );
-            return;
-        }
-        found
-    };
+    let target = control_action_target(env, this, action, target);
+    if target == nil { return; }
 
     let sel_str = action.as_str(&env.mem);
     let colon_count = sel_str.bytes().filter(|&b| b == b':').count();
@@ -539,6 +561,44 @@ mod tests {
     use crate::{msg_class, Environment};
 
     #[test]
+    fn phase28_touch_inside_tracks_geometry_independently_of_highlight() {
+        use crate::frameworks::core_graphics::{CGRect,CGSize};
+        use crate::frameworks::uikit::ui_touch::UITouchHostObject;
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let win: id = msg_class![env; UIWindow new];
+        let c: id = msg_class![env; UIControl new];
+        let rect=CGRect{origin:CGPoint{x:10.,y:20.},size:CGSize{width:80.,height:40.}};
+        () = msg![env; c setFrame:rect];
+        () = msg![env; win addSubview:c];
+        () = msg![env; c setHighlighted:true];
+        let inside: bool = msg![env; c isTouchInside];
+        assert!(!inside);
+        let t: id = msg_class![env; UITouch new];
+        retain(env,win);
+        env.objc.borrow_mut::<UITouchHostObject>(t).window=win;
+        let host=env.objc.borrow_mut::<UIControlHostObject>(c);
+        host.tracking=true;
+        host.tracked_touch=t;
+        () = msg![env; c setHighlighted:false];
+        for (x,expected) in [(30.,true),(110.,false),(25.,true)] {
+            env.objc.borrow_mut::<UITouchHostObject>(t).location=CGPoint{x,y:30.};
+            let inside: bool = msg![env; c isTouchInside];
+            assert_eq!(inside,expected);
+        }
+        env.objc.borrow_mut::<UIControlHostObject>(c).tracking=false;
+        let inside: bool = msg![env; c isTouchInside];
+        assert!(!inside);
+        () = msg![env; c removeFromSuperview];
+        release(env,c);
+        release(env,win);
+        release(env,pool);
+    }
+
+    #[test]
     fn ui_control_alignment_defaults_and_round_trips() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let env = &mut env;
@@ -560,6 +620,30 @@ mod tests {
         assert_eq!(vertical, UIControlContentVerticalAlignmentCenter);
 
         release(env, control);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
+    fn phase28_untargeted_control_sender_fallback_and_ancestor_precedence() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let parent: id = msg_class![env; UIView new];
+        let button: id = msg_class![env; UIControl new];
+        () = msg![env; parent addSubview:button];
+        let clear = env.objc.register_host_selector("removeFromSuperview".to_owned(), &mut env.mem);
+        () = msg![env; button sendAction:clear to:nil forEvent:nil];
+        let ancestor: id = msg![env; button superview];
+        assert_eq!(ancestor, parent);
+        let action = env.objc.register_host_selector("cancelTrackingWithEvent:".to_owned(), &mut env.mem);
+        assert_eq!(control_action_target(env, button, action, nil), button);
+        assert_eq!(control_action_target(env, button, clear, nil), parent);
+        assert_eq!(control_action_target(env, button, clear, button), button);
+        release(env, button);
+        release(env, parent);
+        release(env, pool);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);
     }

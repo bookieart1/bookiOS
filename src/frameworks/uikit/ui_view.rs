@@ -418,8 +418,22 @@ fn init_common(env: &mut Environment, this: id) -> id {
     }
 
     env.framework_state.uikit.ui_view.views.push(this);
+    // Schedule custom drawing for first display, without calling an
+    // overridable view method on a partially initialized subclass.
+    if has_custom_drawing(env, this) {
+        () = msg![env; layer setNeedsDisplay];
+    }
 
     this
+}
+
+fn has_custom_drawing(env: &mut Environment, this: id) -> bool {
+    let class = ObjC::read_isa(this, &env.mem);
+    let base = env.objc.get_known_class("UIView", &mut env.mem);
+    ["drawRect:", "drawLayer:inContext:"].iter().any(|name| {
+        let sel = env.objc.lookup_selector(name).unwrap();
+        env.objc.class_overrides_method_of_superclass(class, sel, base)
+    })
 }
 
 /// The selector set for a UIView animation, or else `default` if the
@@ -815,7 +829,18 @@ pub const CLASSES: ClassExports = objc_classes! {
                 () = msg![env; animation_delegate setDidStopSelector:did_stop_selector];
             }
             let total_animation_count = animations.len() as u32;
-            () = msg![env; animation_delegate setTotalAnimationCount:total_animation_count];
+            // A no-op transform can leave a legacy UIView transaction with no
+            // CAAnimation to signal completion. Schedule one synthetic stop
+            // after commit, keeping the adapter alive through the run loop.
+            let stop_key = get_static_str(env, touchHLE_kCATransactionAnimationDidStopSelector);
+            let explicit_stop: id = msg_class![env; CATransaction valueForKey:stop_key];
+            let empty_stop = total_animation_count == 0 && explicit_stop != nil && did_stop_selector.is_some();
+            let expected = total_animation_count + u32::from(empty_stop);
+            () = msg![env; animation_delegate setTotalAnimationCount:expected];
+            if empty_stop {
+                let sel = env.objc.register_host_selector("_touchHLE_emptyStop:".to_string(), &mut env.mem);
+                () = msg![env; animation_delegate performSelector:sel withObject:nil afterDelay:0.0];
+            }
             animation_delegate
         };
         let delay: id = msg_class![env; CATransaction valueForKey:(get_static_str(env, touchHLE_kCATransactionAnimationDelay))];
@@ -921,6 +946,26 @@ pub const CLASSES: ClassExports = objc_classes! {
                 }
             }
         }
+    }
+
+    if env.options.resize_flexible_views {
+        let key = get_static_str(env, "UIAutoresizingMask");
+        if msg![env; coder containsValueForKey:key] {
+            let mask: NSInteger = msg![env; coder decodeIntegerForKey:key];
+            env.objc.borrow_mut::<UIViewHostObject>(this).autoresizing_mask = mask as NSUInteger & 63;
+        }
+        let key = get_static_str(env, "UIAutoresizeSubviews");
+        if msg![env; coder containsValueForKey:key] {
+            let enabled: bool = msg![env; coder decodeBoolForKey:key];
+            env.objc.borrow_mut::<UIViewHostObject>(this).autoresizes_subviews = enabled;
+        }
+    }
+
+    // An absent key leaves subclass defaults (e.g. scroll views) alone.
+    let clip_key = get_static_str(env, "UIClipsToBounds");
+    if msg![env; coder containsValueForKey:clip_key] {
+        let clip: bool = msg![env; coder decodeBoolForKey:clip_key];
+        () = msg![env; this setClipsToBounds:clip];
     }
 
     let key_ns_string = get_static_str(env, "UIHidden");
@@ -1468,20 +1513,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     // To avoid wasting space and time on unnecessary bitmaps and drawing,
     // let's optimize here by only marking the layer as needing display if
     // the UIView's subclass overrides drawRect: or drawLayer:inContext:.
-    let this_class = ObjC::read_isa(this, &env.mem);
-
-    let ui_view_class = env.objc.get_known_class("UIView", &mut env.mem);
-
-    let draw_layer_sel = env.objc.lookup_selector("drawLayer:inContext:").unwrap();
-    let draw_rect_sel = env.objc.lookup_selector("drawRect:").unwrap();
-
-    if env
-        .objc
-        .class_overrides_method_of_superclass(this_class, draw_rect_sel, ui_view_class)
-        || env
-            .objc
-            .class_overrides_method_of_superclass(this_class, draw_layer_sel, ui_view_class)
-    {
+    if has_custom_drawing(env, this) {
         let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
         msg![env; layer setNeedsDisplay]
     }
@@ -1827,6 +1859,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 // CAAnimationDelegate protocol implementation
+- (())_touchHLE_emptyStop:(id)_unused {
+    () = msg![env; this animationDidStop:nil finished:true];
+}
+
 - (())animationDidStart:(id)animation { // CAAnimation*
     let UIViewAnimationDelegateHostObject {
         started_animation_count,
@@ -1931,6 +1967,24 @@ mod tests {
     }
 
     #[test]
+    fn phase28_initial_drawing_only_for_drawing_views() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let plain: id = msg_class![env; UIView new];
+        let custom: id = msg_class![env; UIPageControl new];
+        for (view, expected) in [(plain, false), (custom, true)] {
+            let layer: id = msg![env; view layer];
+            let dirty: bool = msg![env; layer needsDisplay];
+            assert_eq!(dirty, expected);
+            release(env, view);
+        }
+        release(env, pool);
+        env.mem.free(stack);
+    }
+
+    #[test]
     fn phase24_view_scale_updates_its_own_backing_layer() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let stack = env.mem.alloc(0x10000);
@@ -1956,8 +2010,10 @@ mod tests {
 
 
     #[test]
-    fn phase26e_resize_mask_changes_children_only_on_opt_in_and_size_change() {
+    fn phase26e_resize_mask_defaults_on_and_respects_disabled_and_fixed_layouts() {
         let env = &mut Environment::new_fake_for_test_with_thread();
+        assert!(env.options.resize_flexible_views);
+        env.options.resize_flexible_views = false;
         let stack = env.mem.alloc(0x10000);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
         let pool: id = msg_class![env; NSAutoreleasePool new];

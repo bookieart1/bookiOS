@@ -5,6 +5,34 @@
  */
 //! `CAAnimation` and its subclasses
 use std::collections::HashMap;
+use std::rc::Rc;
+use crate::libc::dispatch::{CopiedBlock, copy_block_for_later, dispose_copied_block, invoke_block_synchronously};
+
+// Hold one copy across all installed animations. The last member to finish
+// or be removed queues the callback for the next main-loop snapshot.
+pub(super) type Completion = Rc<CopiedBlock>;
+
+pub(super) fn retire(env: &mut Environment, completion: Completion) {
+    if let Ok(block) = Rc::try_unwrap(completion) {
+        env.framework_state.core_animation.completed.push(block);
+    }
+}
+
+pub(crate) fn drain_completions(env: &mut Environment) {
+    for block in std::mem::take(&mut env.framework_state.core_animation.completed) {
+        invoke_block_synchronously(env, block.block());
+        dispose_copied_block(env, block);
+    }
+}
+
+pub(super) fn installed_completion(env: &mut Environment) -> Option<Completion> {
+    let state = ThreadLocalState::get(env);
+    if let Some(active) = state.installing.last() {
+        return active.clone();
+    }
+    ThreadLocalState::get_current_transaction(env).and_then(|t| t.completion.clone())
+}
+
 
 use crate::dyld::{ConstantExports, HostConstant};
 use crate::frameworks::core_animation::ca_media_timing_function::kCAMediaTimingFunctionDefault;
@@ -16,6 +44,7 @@ use crate::{msg, msg_class};
 
 #[derive(Default)]
 pub struct ThreadLocalState {
+    installing: Vec<Option<Completion>>,
     implicit_transaction: Option<Transaction>,
     explicit_transactions: Vec<Transaction>,
 }
@@ -98,6 +127,7 @@ impl ThreadLocalState {
 }
 
 pub struct Transaction {
+    completion: Option<Completion>,
     disable_actions: bool,
     begins_from_current_state: bool,
     animation_duration: CFTimeInterval,
@@ -112,6 +142,7 @@ impl Transaction {
             msg_class![env; CAMediaTimingFunction functionWithName:animation_timing_function_name];
         retain(env, animation_timing_function);
         Self {
+            completion: None,
             disable_actions: false,
             begins_from_current_state: false,
             animation_duration: 0.25,
@@ -146,12 +177,15 @@ impl Transaction {
             if !self.disable_actions {
                 () = msg![env; animation setDuration: (self.animation_duration)];
                 () = msg![env; animation setTimingFunction: (self.animation_timing_function)];
+                ThreadLocalState::get_mut(env).installing.push(self.completion.clone());
                 () = msg![env; layer addAnimation: animation forKey: nil];
+                ThreadLocalState::get_mut(env).installing.pop();
             }
             release(env, layer);
             release(env, animation);
         }
 
+        if let Some(group) = self.completion { retire(env, group); }
         for (_key, value) in self.data {
             release(env, value);
         }
@@ -189,6 +223,22 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 @implementation CATransaction: NSObject
 
++ (())setCompletionBlock:(id)block {
+    let copy = (block != nil).then(|| Rc::new(copy_block_for_later(env, block.cast())));
+    let t = ThreadLocalState::current_transaction_mut(env);
+    if let Some(previous) = std::mem::replace(&mut t.completion, copy) {
+        if let Ok(unused) = Rc::try_unwrap(previous) {
+            dispose_copied_block(env, unused);
+        }
+    }
+}
+
++ (id)completionBlock {
+    ThreadLocalState::get_current_transaction(env)
+        .and_then(|t| t.completion.as_ref())
+        .map_or(nil, |b| b.block().cast())
+}
+
 + (())setValue:(id)value forKey:(id)key {
     let key_string = to_rust_string(env, key);
     log_dbg!("[CATransaction setValue:{:?} forKey:{:?} ({})]", value, key, key_string);
@@ -208,7 +258,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             release(env, old_value);
         },
         kCATransactionCompletionBlock => {
-            unimplemented!();
+            () = msg![env; this setCompletionBlock:value];
         },
         _ => {
             let transaction = ThreadLocalState::current_transaction_mut(env);
@@ -233,7 +283,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             ThreadLocalState::current_transaction_mut(env).animation_timing_function
         },
         kCATransactionCompletionBlock => {
-            unimplemented!()
+            msg![env; this completionBlock]
         },
         _ => {
             ThreadLocalState::current_transaction_mut(env).data.get(&*key_string).cloned().unwrap_or(nil)

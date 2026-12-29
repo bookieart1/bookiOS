@@ -49,6 +49,14 @@ pub struct State {
     current_hardware_output_volume: f32,
     current_hardware_io_buffer_duration: f32,
 }
+pub(crate) fn category(env: &Environment) -> u32 {
+    env.framework_state.audio_toolbox.audio_session.audio_session_category
+}
+
+pub(crate) fn set_category(env: &mut Environment, category: u32) {
+    env.framework_state.audio_toolbox.audio_session.audio_session_category = category;
+}
+
 impl Default for State {
     fn default() -> Self {
         // TODO: Check values from a real device
@@ -177,6 +185,11 @@ fn AudioSessionSetProperty(
         log!("Warning: AudioSessionSetProperty() failed");
         return kAudioSessionBadPropertySizeError;
     }
+    if in_ID == kAudioSessionProperty_AudioCategory {
+        let value = env.mem.read(in_data.cast::<u32>());
+        set_category(env, value);
+        return 0;
+    }
     if in_ID == kAudioSessionProperty_PreferredHardwareSampleRate {
         env.framework_state
             .audio_toolbox
@@ -270,6 +283,32 @@ pub const FUNCTIONS: FunctionExports = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_category_shared_across_legacy_and_objc_calls() {
+        use crate::objc::{id, msg, msg_class};
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let session: id = msg_class![env; AVAudioSession sharedInstance];
+        let size = env.mem.alloc_and_write(4u32);
+        let value = env.mem.alloc_and_write(fourcc(b"ambi"));
+        let prop = kAudioSessionProperty_AudioCategory;
+        assert_eq!(category(env), fourcc(b"solo"));
+        assert_eq!(AudioSessionSetProperty(env, prop, 2, value.cast_const().cast()), kAudioSessionBadPropertySizeError);
+        assert_eq!(category(env), fourcc(b"solo"));
+        assert_eq!(AudioSessionSetProperty(env, prop, 4, value.cast_const().cast()), 0);
+        let name: id = msg![env; session category];
+        assert_eq!(ns_string::to_rust_string(env, name), "AVAudioSessionCategoryAmbient");
+        let playback = ns_string::get_static_str(env, "AVAudioSessionCategoryPlayback");
+        let error: MutPtr<id> = crate::mem::Ptr::null();
+        let ok: bool = msg![env; session setCategory:playback error:error];
+        assert!(ok);
+        assert_eq!(AudioSessionGetProperty(env, prop, size, value.cast()), 0);
+        assert_eq!(env.mem.read(value), fourcc(b"medi"));
+        assert_eq!(env.framework_state.audio_toolbox.audio_session.current_hardware_output_volume, 1.0);
+    }
 
     #[test]
     fn audio_input_available_uses_historical_uint32_shape() {

@@ -392,6 +392,15 @@ fn load_nib_file(env: &mut Environment, ui_nib: id, path: GuestPathBuf) -> Resul
         () = msg![env; next awakeFromNib];
     }
 
+    {
+        let enumerator: id = msg![env; objects objectEnumerator];
+        loop {
+            let next: id = msg![env; enumerator nextObject];
+            if next == nil { break; }
+            super::ui_view_controller::finish_decoded_view(env, next);
+        }
+    }
+
     // Make visible windows visible
     let visibles_key = get_static_str(env, "UINibVisibleWindowsKey");
     let visibles: id = msg![env; unarchiver decodeObjectForKey:visibles_key];

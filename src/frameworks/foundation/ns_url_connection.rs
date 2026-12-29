@@ -154,10 +154,17 @@ expectedContentLength:(NSInteger)expected_content_length
 @implementation NSURLConnection: NSObject
 
 + (bool)canHandleRequest:(id)request { // NSURLRequest *
-    // This is a preflight for whether a connection can actually be created and
-    // started. The current transport implements local files only, so report
-    // that boundary truthfully instead of claiming unavailable network I/O.
-    local_file_url_from_request(env, request).is_some()
+    // Protocol recognition is independent of reachability. The synchronous
+    // and scheduled web handlers still deliver the offline error (-1009).
+    if local_file_url_from_request(env, request).is_some() {
+        return true;
+    }
+    let address = url_string_from_request(env, request);
+    let supported = web_request_scheme(&address);
+    if env.options.display_trace && supported {
+        log!("NSURLConnection recognized web request, transport remains offline");
+    }
+    supported
 }
 
 + (id)allocWithZone:(NSZonePtr)_zone {
@@ -298,6 +305,13 @@ expectedContentLength:(NSInteger)expected_content_length
 @end
 
 };
+
+fn web_request_scheme(address: &str) -> bool {
+    let Some((scheme, rest)) = address.split_once("://") else { return false; };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !authority.is_empty() && !authority.chars().any(char::is_whitespace)
+}
 
 fn local_file_url_from_request(env: &mut Environment, request: id) -> Option<id> {
     if request == nil {
@@ -599,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_query_matches_available_local_file_transport() {
+    fn capability_query_recognizes_web_requests_even_when_offline() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let env = &mut env;
         // NSURLRequest's convenience factory delegates to an initializer with
@@ -616,7 +630,11 @@ mod tests {
         let string = ns_string::from_rust_string(env, "https://example.invalid/".to_owned());
         let network_url: id = msg_class![env; NSURL URLWithString:string];
         let network_request: id = msg_class![env; NSURLRequest requestWithURL:network_url];
-        assert!(!msg_class![env; NSURLConnection canHandleRequest:network_request]);
+        assert!(msg_class![env; NSURLConnection canHandleRequest:network_request]);
+        assert!(web_request_scheme("HtTp://example.invalid/a"));
+        for bad in ["", "custom://host", "http:///path", "https://?a", "http://a b"] {
+            assert!(!web_request_scheme(bad));
+        }
         assert!(!msg_class![env; NSURLConnection canHandleRequest:nil]);
 
         release(env, path);

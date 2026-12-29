@@ -143,21 +143,47 @@ fn CFStringConvertNSStringEncodingToEncoding(
 
 /// Returns Core Foundation's canonical IANA charset name for the encodings we
 /// currently support. Unknown encodings have no mapping and return NULL.
+const CHARSETS: &[(CFStringEncoding, &str)] = &[
+    (kCFStringEncodingMacRoman, "macintosh"),
+    (kCFStringEncodingASCII, "us-ascii"),
+    (kCFStringEncodingUTF8, "utf-8"),
+    (kCFStringEncodingUTF16, "utf-16"),
+    (kCFStringEncodingUTF16BE, "utf-16be"),
+    (kCFStringEncodingUTF16LE, "utf-16le"),
+    (kCFStringEncodingISOLatin1, "iso-8859-1"),
+    (kCFStringEncodingDOSKorean, "cp949"),
+    (kCFStringEncodingUTF32, "utf-32"),
+    (kCFStringEncodingUTF32BE, "utf-32be"),
+    (kCFStringEncodingUTF32LE, "utf-32le"),
+];
+
 fn iana_charset_name(encoding: CFStringEncoding) -> Option<&'static str> {
-    Some(match encoding {
-        kCFStringEncodingMacRoman => "macintosh",
-        kCFStringEncodingASCII => "us-ascii",
-        kCFStringEncodingUTF8 => "utf-8",
-        kCFStringEncodingUTF16 => "utf-16",
-        kCFStringEncodingUTF16BE => "utf-16be",
-        kCFStringEncodingUTF16LE => "utf-16le",
-        kCFStringEncodingISOLatin1 => "iso-8859-1",
-        kCFStringEncodingDOSKorean => "cp949",
-        kCFStringEncodingUTF32 => "utf-32",
-        kCFStringEncodingUTF32BE => "utf-32be",
-        kCFStringEncodingUTF32LE => "utf-32le",
-        _ => return None,
-    })
+    CHARSETS.iter().find(|&&(value, _)| value == encoding).map(|&(_, name)| name)
+}
+
+fn encoding_for_name(name: &str) -> CFStringEncoding {
+    match name.to_ascii_lowercase().as_str() {
+        "utf8" => kCFStringEncodingUTF8,
+        "ascii" => kCFStringEncodingASCII,
+        "latin1" | "iso8859-1" => kCFStringEncodingISOLatin1,
+        other => CHARSETS.iter().find(|&&(_, label)| label == other)
+            .map_or(u32::MAX, |&(value, _)| value),
+    }
+}
+
+fn CFStringConvertIANACharSetNameToEncoding(env: &mut Environment, name: CFStringRef) -> CFStringEncoding {
+    if name == nil { return u32::MAX; }
+    encoding_for_name(&ns_string::to_rust_string(env, name))
+}
+
+#[test]
+fn phase28_charset_names_round_trip_without_guessing_unknown_values() {
+    for &(value, name) in CHARSETS {
+        assert_eq!(iana_charset_name(value), Some(name));
+        assert_eq!(encoding_for_name(&name.to_ascii_uppercase()), value);
+    }
+    assert_eq!(encoding_for_name("UTF8"), kCFStringEncodingUTF8);
+    assert_eq!(encoding_for_name("unknown"), u32::MAX);
 }
 
 fn CFStringConvertEncodingToIANACharSetName(
@@ -185,7 +211,11 @@ fn CFStringCreateMutable(
     max_length: CFIndex,
 ) -> CFMutableStringRef {
     assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default()); // unimplemented
-    assert_eq!(max_length, 0);
+    // A positive limit is legal. Storage is grown lazily by the bridged
+    // string. As on CF, callers must keep mutations within their limit.
+    if max_length < 0 {
+        return nil;
+    }
     msg_class![env; NSMutableString new]
 }
 
@@ -196,7 +226,9 @@ fn CFStringCreateMutableCopy(
     the_string: CFStringRef,
 ) -> CFMutableStringRef {
     assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default()); // unimplemented
-    assert_eq!(max_length, 0);
+    if max_length < 0 || (max_length > 0 && CFStringGetLength(env, the_string) > max_length) {
+        return nil;
+    }
     msg![env; the_string mutableCopy]
 }
 
@@ -609,6 +641,13 @@ fn CFStringHasSuffix(env: &mut Environment, the_string: CFStringRef, suffix: CFS
     msg![env; the_string hasSuffix:suffix]
 }
 
+fn CFStringLowercase(env: &mut Environment, string: CFMutableStringRef, _locale: CFLocaleRef) {
+    // As with CFStringUppercase, use the bridged Unicode conversion.
+    // Locale-specific casing (e.g. Turkish I) is not yet implemented.
+    let lowercase: id = msg![env; string lowercaseString];
+    msg![env; string setString:lowercase]
+}
+
 fn CFStringUppercase(env: &mut Environment, string: CFStringRef, _locale: CFLocaleRef) {
     // TODO: account for locale
     let uppercase: id = msg![env; string uppercaseString];
@@ -682,6 +721,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFStringAppendFormat(_, _, _, _)),
     export_c_func!(CFStringConvertEncodingToNSStringEncoding(_)),
     export_c_func!(CFStringConvertEncodingToIANACharSetName(_)),
+    export_c_func!(CFStringConvertIANACharSetNameToEncoding(_)),
     export_c_func!(CFStringConvertNSStringEncodingToEncoding(_)),
     export_c_func!(CFStringCreateCopy(_, _)),
     export_c_func!(CFStringCreateMutable(_, _)),
@@ -709,6 +749,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFStringFind(_, _, _)),
     export_c_func!(CFStringFindWithOptions(_, _, _, _, _)),
     export_c_func!(CFStringHasSuffix(_, _)),
+    export_c_func!(CFStringLowercase(_, _)),
     export_c_func!(CFStringUppercase(_, _)),
     export_c_func!(CFStringCreateWithPascalString(_, _, _)),
     export_c_func!(CFStringGetPascalString(_, _, _, _)),
@@ -722,6 +763,38 @@ mod tests {
     use crate::frameworks::foundation::ns_string::{from_rust_string, to_rust_string};
     use crate::mem::Ptr;
     use crate::objc::{id, release};
+
+    #[test]
+    fn phase28_lowercase_updates_the_bridged_mutable_value() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let source = from_rust_string(env, "AB-C9-\u{c9}".to_owned());
+        let s = CFStringCreateMutableCopy(env, kCFAllocatorDefault, 40, source);
+        CFStringLowercase(env, s, nil);
+        assert_eq!(to_rust_string(env, s), "ab-c9-\u{e9}");
+        assert_eq!(to_rust_string(env, source), "AB-C9-\u{c9}");
+        release(env, s);
+        release(env, source);
+        release(env, pool);
+    }
+
+    #[test]
+    fn phase28_mutable_string_accepts_positive_limits_in_utf16_units() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let value = from_rust_string(env, "A\u{1f43b}".to_owned());
+        let s = CFStringCreateMutable(env, kCFAllocatorDefault, 40);
+        assert_eq!(CFStringGetLength(env, s), 0);
+        CFStringAppend(env, s, value);
+        let copy = CFStringCreateMutableCopy(env, kCFAllocatorDefault, 3, s);
+        assert_ne!(copy, s);
+        assert_eq!(CFStringCreateMutableCopy(env, kCFAllocatorDefault, 2, s), nil);
+        CFStringAppend(env, s, value);
+        assert_eq!(CFStringGetLength(env, copy), 3);
+        assert_eq!(CFStringGetLength(env, s), 6);
+        release(env, copy);
+        release(env, s);
+        release(env, value);
+    }
 
     #[test]
     fn phase28_utf32_range_counts_units_and_emits_complete_scalars() {

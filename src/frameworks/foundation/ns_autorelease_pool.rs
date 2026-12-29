@@ -127,6 +127,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
         let host_obj: &mut NSAutoreleasePoolHostObject = env.objc.borrow_mut(pool);
         let objects = std::mem::take(&mut host_obj.objects);
+        crate::objc::objc_removeAssociatedObjects(env, pool);
         env.objc.dealloc_object(pool, &mut env.mem);
         for object in objects {
             env.diagnostic_autorelease_pool_release(pool, object);
@@ -142,4 +143,31 @@ pub const CLASSES: ClassExports = objc_classes! {
 #[cfg(test)]
 pub(crate) fn phase1_depth(env: &mut Environment)->usize {
     ThreadLocalState::get(env).pool_stack.as_ref().map_or(0,Vec::len)
+}
+
+/// UIKit creates a temporary launch scope that guest code cannot see.
+/// A director may leave its own pool active until its first animation tick.
+/// Move only the synthetic scope to the top before draining it.
+pub(crate) fn drain_launch_scope(env: &mut Environment, pool: id) {
+    let pools = ThreadLocalState::get(env).pool_stack.as_mut().unwrap();
+    let index = pools.iter().rposition(|p| *p == pool).unwrap();
+    pools[index..].rotate_left(1);
+    release(env, pool);
+}
+
+#[cfg(test)]
+#[test]
+fn phase28_launch_preserves_guest_pools_but_explicit_drain_pops_children() {
+    use crate::objc::msg_class;
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let root: id = msg_class![env; NSAutoreleasePool new];
+    let launch: id = msg_class![env; NSAutoreleasePool new];
+    let guest: id = msg_class![env; NSAutoreleasePool new];
+    let child: id = msg_class![env; NSAutoreleasePool new];
+    drain_launch_scope(env, launch);
+    assert_eq!(ThreadLocalState::get(env).pool_stack.as_deref(), Some(&[root, guest, child][..]));
+    release(env, guest);
+    assert_eq!(phase1_depth(env), 1);
+    release(env, root);
+    assert_eq!(phase1_depth(env), 0);
 }

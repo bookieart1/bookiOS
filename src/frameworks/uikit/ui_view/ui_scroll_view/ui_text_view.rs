@@ -350,6 +350,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     };
 
+
     log_dbg!("UItextView text rendering in rect {:?}", rect);
     let _size: CGSize = msg![env; text drawInRect:rect
                                          withFont:font

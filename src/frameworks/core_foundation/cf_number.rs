@@ -161,7 +161,33 @@ fn CFBooleanGetValue(env: &mut Environment, boolean: CFBooleanRef) -> bool {
     msg![env; boolean boolValue]
 }
 
+fn nonfinite_ref(env: &mut Environment, value: f64) -> ConstVoidPtr {
+    let number = crate::frameworks::foundation::ns_value::nonfinite_number(env, value);
+    env.mem.alloc_and_write(number).cast_void().cast_const()
+}
+
+#[test]
+fn phase28_cf_number_constants_match_boxed_special_values() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let mut numbers = Vec::new();
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let addr = nonfinite_ref(env, value);
+        let expected: id = env.mem.read(addr.cast());
+        let n: id = msg_class![env; NSNumber alloc];
+        let boxed: id = msg![env; n initWithDouble:value];
+        assert_eq!(expected, boxed);
+        assert!(!numbers.contains(&boxed));
+        numbers.push(boxed);
+        crate::objc::release(env, boxed);
+        let actual: f64 = msg![env; expected doubleValue];
+        assert!(actual == value || (actual.is_nan() && value.is_nan()));
+    }
+}
+
 pub const CONSTANTS: ConstantExports = &[
+    ("_kCFNumberPositiveInfinity", HostConstant::Custom(|env| nonfinite_ref(env, f64::INFINITY))),
+    ("_kCFNumberNegativeInfinity", HostConstant::Custom(|env| nonfinite_ref(env, f64::NEG_INFINITY))),
+    ("_kCFNumberNaN", HostConstant::Custom(|env| nonfinite_ref(env, f64::NAN))),
     (
         "_kCFBooleanFalse",
         HostConstant::Custom(|env| {

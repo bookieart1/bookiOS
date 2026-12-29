@@ -551,6 +551,21 @@ pub const CLASSES: ClassExports = objc_classes! {
     old_host_obj.dict.release(env);
 }
 
+- (())intersectSet:(id)other {
+    if this == other { return; }
+    // Test membership against the operand, keeping the receiver's original
+    // representatives alive while removing non-members.
+    let snapshot: id = msg![env; this allObjects];
+    let n: NSUInteger = msg![env; snapshot count];
+    for index in 0..n {
+        let member: id = msg![env; snapshot objectAtIndex:index];
+        let keep: bool = msg![env; other containsObject:member];
+        if !keep {
+            () = msg![env; this removeObject:member];
+        }
+    }
+}
+
 - (())minusSet:(id)other {
     // Snapshot before mutation. The argument may alias the receiver.
     let snapshot: id = msg![env; other allObjects];
@@ -575,6 +590,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+pub(crate) fn is_foundation_set(env: &Environment, set: id) -> bool {
+    env.objc.get_host_object(set).is_some_and(|o| o.as_any().is::<SetHostObject>())
+}
+
+pub(crate) fn borrowed_members(env: &Environment, set: id) -> Vec<id> {
+    env.objc.borrow::<SetHostObject>(set).dict.iter_keys().collect()
+}
 
 /// An autoreleased snapshot owns its elements independently of the set.
 /// This is also used by enumeration and collection copying.
@@ -663,6 +686,33 @@ mod tests {
     use crate::frameworks::foundation::ns_string;
     use crate::mem::guest_size_of;
     use crate::objc::{release, Class};
+
+    #[test]
+    fn phase28_intersection_preserves_identity_and_operand() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let a: id = msg_class![env; NSMutableSet new];
+        let b: id = msg_class![env; NSMutableSet new];
+        let x = ns_string::from_rust_string(env, "same".into());
+        let y = ns_string::from_rust_string(env, "same".into());
+        let z = ns_string::get_static_str(env, "other");
+        () = msg![env; a addObject:x];
+        () = msg![env; a addObject:z];
+        () = msg![env; b addObject:y];
+        () = msg![env; a intersectSet:a];
+        let n: NSUInteger = msg![env; a count];
+        assert_eq!(n, 2);
+        () = msg![env; a intersectSet:b];
+        let n: NSUInteger = msg![env; a count];
+        let kept: id = msg![env; a member:y];
+        let original: id = msg![env; b member:x];
+        assert_eq!((n, kept, original), (1, x, y));
+        () = msg![env; b removeAllObjects];
+        () = msg![env; a intersectSet:b];
+        let n: NSUInteger = msg![env; a count];
+        assert_eq!(n, 0);
+        for obj in [a, b, x, y, pool] { release(env, obj); }
+    }
 
     #[test]
     fn phase18_set_self_removal_and_one_argument() {

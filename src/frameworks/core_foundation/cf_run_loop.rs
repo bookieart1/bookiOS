@@ -349,6 +349,20 @@ fn CFRunLoopRemoveTimer(
     remove_timer_mode(env, run_loop, timer, mode)
 }
 
+// Run-loop deadlines are compared as Unix seconds. A very long timeout
+// (often DBL_MAX) need never pass through NSDate or a platform Duration.
+fn run_loop_deadline(now: f64, seconds: f64) -> f64 {
+    now + seconds.max(0.0)
+}
+
+#[test]
+fn phase28_run_loop_extreme_timeout_keeps_fractional_waits() {
+    assert_eq!(run_loop_deadline(100.0, 0.125), 100.125);
+    assert_eq!(run_loop_deadline(100.0, -1.0), 100.0);
+    assert_eq!(run_loop_deadline(100.0, f64::NAN), 100.0);
+    assert_eq!(run_loop_deadline(1_800_000_000.0, f64::MAX), f64::MAX);
+}
+
 fn CFRunLoopRunInMode(
     env: &mut Environment,
     mode: CFRunLoopMode,
@@ -364,11 +378,17 @@ fn CFRunLoopRunInMode(
             || msg![env; mode isEqualToString:common_modes]
     );
     let current_run_loop = CFRunLoopGetCurrent(env);
-    if seconds == 0.0 {
+    if seconds <= 0.0 || seconds.is_nan() {
         run_with_timer_mode(env, current_run_loop, true, None, tracking);
     } else {
-        let limit_date: id = msg_class![env; NSDate dateWithTimeIntervalSinceNow:seconds];
-        let limit: f64 = msg![env; limit_date timeIntervalSince1970];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let limit = run_loop_deadline(now, seconds);
+        if seconds >= f64::MAX {
+            log_dbg!("CFRunLoopRunInMode long wait on thread {}", env.current_thread);
+        }
         run_with_timer_mode(env, current_run_loop, false, Some(limit), tracking);
     }
     1 // kCFRunLoopRunFinished

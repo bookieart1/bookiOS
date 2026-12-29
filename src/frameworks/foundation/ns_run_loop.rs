@@ -113,6 +113,8 @@ struct ObjectSelectorSource {
     target: id,
     selector: SEL,
     argument: id,
+    // None represents an unrepresentably distant deadline. The request
+    // remains retained and cancellable without ever becoming immediately due.
     due_by: Option<Instant>,
     order: NSUInteger,
     // Used for waitUntilDone:, (uses NULL if not waiting)
@@ -358,6 +360,12 @@ pub(crate) fn add_perform_request(
     )
 }
 
+fn selector_deadline(now: Instant, delay: Option<f64>) -> Option<Instant> {
+    let seconds = delay.unwrap_or(0.0);
+    if seconds <= 0.0 { return Some(now); }
+    now.checked_add(Duration::try_from_secs_f64(seconds).ok()?)
+}
+
 fn add_perform_request_with_order(
     env: &mut Environment,
     run_loop: id,
@@ -392,11 +400,7 @@ fn add_perform_request_with_order(
     let NSRunLoopHostObject {
         selector_objects, ..
     } = &mut env.objc.borrow_mut::<NSRunLoopHostObject>(run_loop);
-    let due_by = delay.map(|dur| {
-        Instant::now()
-            .checked_add(Duration::from_secs_f64(dur))
-            .unwrap()
-    });
+    let due_by = selector_deadline(Instant::now(), delay);
     let request = ObjectSelectorSource {
         target,
         selector,
@@ -645,6 +649,7 @@ pub(crate) fn run_with_timer_mode(
 
         // We want to process those only on the main run loop
         if is_main_run_loop {
+            crate::frameworks::core_animation::ca_transaction::drain_completions(env);
             uikit::ui_view::complete_animations(env);
             crate::frameworks::game_kit::complete_pending(env);
             let next_due = uikit::handle_events(env);
@@ -713,7 +718,7 @@ pub(crate) fn run_with_timer_mode(
             let to_run = selector_objects
                 .iter()
                 .enumerate()
-                .find(|(_, oss)| oss.due_by.is_none_or(|due_by| Instant::now() >= due_by))
+                .find(|(_, oss)| oss.due_by.is_some_and(|due_by| Instant::now() >= due_by))
                 .map(|(index, _)| index);
 
             match to_run {
@@ -729,7 +734,7 @@ pub(crate) fn run_with_timer_mode(
                     } = selector_objects.remove(index).unwrap();
                     log_dbg!("Running object selector request {target:?} {:?} {argument:?} on run loop {run_loop:?}", selector.as_str(env.mem.as_mut()));
                     let selector_name = selector.as_str(&env.mem).to_owned();
-                    env.diagnostic_selector_event(
+    env.diagnostic_selector_event(
                         "delivered",
                         run_loop,
                         target,
@@ -847,6 +852,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phase28_async_on_running_thread_uses_its_run_loop() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let run_loop: id = msg_class![env; NSRunLoop currentRunLoop];
+        let thread: id = msg_class![env; NSThread currentThread];
+        let target: id = msg_class![env; NSObject new];
+        let selector = env.objc.register_host_selector("description".to_owned(), &mut env.mem);
+        () = msg![env; target performSelector:selector onThread:thread withObject:nil waitUntilDone:false];
+        let queued = &env.objc.borrow::<NSRunLoopHostObject>(run_loop).selector_objects;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].target, target);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
     fn cancel_perform_selectors_with_target_removes_only_that_target() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let env = &mut env;
@@ -865,6 +887,25 @@ mod tests {
             .selector_objects;
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].target, second);
+    }
+
+    #[test]
+    fn phase28_distant_selector_is_pending_and_cancellable() {
+        let now = Instant::now();
+        assert_eq!(selector_deadline(now, None), Some(now));
+        assert_eq!(selector_deadline(now, Some(-1.0)), Some(now));
+        assert_eq!(selector_deadline(now, Some(0.25)), Some(now + Duration::from_millis(250)));
+        for huge in [f32::MAX as f64, f64::MAX, f64::INFINITY, f64::NAN] {
+            assert_eq!(selector_deadline(now, Some(huge)), None);
+        }
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let run_loop: id = msg_class![env; NSRunLoop currentRunLoop];
+        let target: id = msg_class![env; NSObject new];
+        let selector = env.objc.register_host_selector("description".to_owned(), &mut env.mem);
+        add_perform_request(env, run_loop, target, selector, nil, Some(f32::MAX as f64), false);
+        assert!(env.objc.borrow::<NSRunLoopHostObject>(run_loop).selector_objects[0].due_by.is_none());
+        () = msg![env; run_loop cancelPerformSelectorsWithTarget:target];
+        assert!(env.objc.borrow::<NSRunLoopHostObject>(run_loop).selector_objects.is_empty());
     }
 
     #[test]
@@ -953,3 +994,6 @@ mod tests {
         env.mem.free(stack);
     }
 }
+
+/// Windows diagnostic only. The single-object scheduling API does not
+/// define an extra argument. Compare an explicit zero with residual r3.

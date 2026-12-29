@@ -21,8 +21,25 @@ struct UINavigationItemHostObject {
     right_bar_button_item: id,
     back_bar_button_item: id,
     hides_back_button: bool,
+    visible_bars: Vec<id>, // Non-owning. Each bar retains its top item.
 }
 impl HostObject for UINavigationItemHostObject {}
+
+pub(crate) fn observe_bar(env: &mut crate::Environment, item: id, bar: id, visible: bool) {
+    if item == crate::objc::nil { return; }
+    let bars = &mut env.objc.borrow_mut::<UINavigationItemHostObject>(item).visible_bars;
+    bars.retain(|&b| b != bar);
+    if visible { bars.push(bar); }
+}
+
+fn invalidate_bars(env: &mut crate::Environment, item: id) {
+    let bars = env.objc.borrow::<UINavigationItemHostObject>(item).visible_bars.clone();
+    for &bar in &bars { retain(env, bar); }
+    for bar in bars {
+        () = msg![env; bar setNeedsLayout];
+        release(env, bar);
+    }
+}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -81,6 +98,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         &mut env.objc.borrow_mut::<UINavigationItemHostObject>(this).title_view,
         view,
     );
+    invalidate_bars(env, this);
     release(env, old);
 }
 
@@ -93,6 +111,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         &mut env.objc.borrow_mut::<UINavigationItemHostObject>(this).left_bar_button_item,
         item,
     );
+    invalidate_bars(env, this);
     release(env, old);
 }
 - (())setLeftBarButtonItem:(id)item animated:(bool)_animated {

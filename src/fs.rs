@@ -47,6 +47,8 @@ enum FileLocation {
     IpaFileRef(IpaFileRef),
     /// Name of a resource file bundled with touchHLE. Read only.
     ResourceFilePath(String),
+    // Process-local leaf link. Neither path is ever passed to a host API.
+    GuestLink { original: GuestPathBuf, resolved: GuestPathBuf },
 }
 
 #[derive(Debug)]
@@ -574,6 +576,7 @@ fn node_modified(node: &FsNode) -> Result<i64, ()> {
             // TODO: double check that when we support different timezones
             FileLocation::IpaFileRef(ipa_file_ref) => Ok(ipa_file_ref.get_last_modified().into()),
             FileLocation::Path(path) => host_modified(path),
+            FileLocation::GuestLink { .. } => Err(()),
             _ => unimplemented!(),
         },
         FsNode::Directory {
@@ -845,9 +848,58 @@ impl Fs {
         Some(node)
     }
 
-    /// Get the node at a given path, if it exists.
-    fn lookup_node(&self, path: &GuestPath) -> Option<&FsNode> {
+    fn raw_node(&self, path: &GuestPath) -> Option<&FsNode> {
         self.lookup_node_inner(&resolve_path(path, Some(&self.working_directory)))
+    }
+
+    pub fn create_guest_link(&mut self, path: &GuestPath, target: &GuestPath) -> Result<(), FsError> {
+        if matches!(path.as_str().rsplit('/').next(), Some("" | "." | ".."))
+            || target.as_str().is_empty()
+            || path.as_str().contains('\0') || target.as_str().contains('\0')
+        {
+            return Err(FsError::InvalidParentDir);
+        }
+        let mut parts = resolve_path(path, Some(&self.working_directory));
+        parts.pop();
+        let base = format!("/{}", parts.join("/"));
+        let absolute = format!("/{}", resolve_path(target, Some(GuestPath::new(&base))).join("/"));
+        let (parent, name) = self.lookup_parent_node(path).ok_or(FsError::NonexistentParentDir)?;
+        let FsNode::Directory { children, writeable: Some(_) } = parent else {
+            return Err(FsError::AccessDenied);
+        };
+        if children.contains_key(&name) {
+            return Err(FsError::AlreadyExist);
+        }
+        children.insert(name, FsNode::File {
+            location: FileLocation::GuestLink {
+                original: GuestPathBuf::from(target.as_str().to_owned()),
+                resolved: GuestPathBuf::from(absolute),
+            },
+            writeable: true,
+        });
+        Ok(())
+    }
+
+    pub fn guest_link_destination(&self, path: &GuestPath) -> Option<&GuestPath> {
+        match self.raw_node(path)? {
+            FsNode::File { location: FileLocation::GuestLink { original, .. }, .. } => Some(original),
+            _ => None,
+        }
+    }
+
+    fn follow_leaf<'a, 'b: 'a>(&'b self, mut path: &'a GuestPath) -> Option<(&'a GuestPath, &'b FsNode)> {
+        for depth in 0..=16 {
+            match self.raw_node(path)? {
+                FsNode::File { location: FileLocation::GuestLink { resolved, .. }, .. } => path = resolved,
+                FsNode::Directory { .. } if depth != 0 => return None,
+                node => return Some((path, node)),
+            }
+        }
+        None
+    }
+
+    fn lookup_node(&self, path: &GuestPath) -> Option<&FsNode> {
+        self.follow_leaf(path).map(|(_, node)| node)
     }
 
     /// Get the parent of the node at a given path, if it exists, and return it
@@ -983,6 +1035,7 @@ impl Fs {
         let node = self.lookup_node(path.as_ref()).ok_or(())?;
         match node {
             FsNode::File { location, .. } => match location {
+                FileLocation::GuestLink { .. } => Err(()),
                 FileLocation::Path(host_path) => {
                     let host_file = handle_open_err(File::open(host_path), host_path);
                     Ok(GuestFile::from_host_file(host_file))
@@ -998,6 +1051,9 @@ impl Fs {
     }
 
     pub fn rename<P: AsRef<GuestPath> + Copy>(&mut self, from: P, to: P) -> Result<(), FsError> {
+        if self.guest_link_destination(from.as_ref()).is_some() || self.guest_link_destination(to.as_ref()).is_some() {
+            return Err(FsError::AccessDenied);
+        }
         let from_node = self
             .lookup_node(from.as_ref())
             .ok_or(FsError::DoesNotExist)?;
@@ -1065,6 +1121,17 @@ impl Fs {
 
         let path = path.as_ref();
 
+        let resolved;
+        let path = if self.guest_link_destination(path).is_some() {
+            if create && exclusive {
+                return Err(FsError::AlreadyExist);
+            }
+            resolved = self.follow_leaf(path).ok_or(FsError::DoesNotExist)?.0.as_str().to_owned();
+            GuestPath::new(&resolved)
+        } else {
+            path
+        };
+
         let (parent_node, new_filename) =
             self.lookup_parent_node(path).ok_or(FsError::DoesNotExist)?;
         let FsNode::Directory {
@@ -1078,9 +1145,6 @@ impl Fs {
         // Open an existing file if possible
         if let Some(existing_file) = children.get(&new_filename) {
             if create && exclusive {
-                // TODO: This should also return an error if the last
-                // component is a symlink, but the FS currently doesn't
-                // have symlinks
                 return Err(FsError::AlreadyExist);
             }
             match existing_file {
@@ -1093,6 +1157,7 @@ impl Fs {
                         return Err(FsError::AccessDenied);
                     }
                     match location {
+                        FileLocation::GuestLink { .. } => return Err(FsError::AccessDenied),
                         FileLocation::Path(host_path) => {
                             let file = handle_open_err(
                                 File::options()
@@ -1214,6 +1279,10 @@ impl Fs {
                 }
 
                 let host_path = match location {
+                    FileLocation::GuestLink { .. } => {
+                        children.remove(&node_name);
+                        return Ok(());
+                    }
                     FileLocation::Path(host_path) => host_path,
                     FileLocation::IpaFileRef(_) | FileLocation::ResourceFilePath(_) => panic!(),
                 };
@@ -1321,4 +1390,38 @@ impl Fs {
         );
         Ok(())
     }
+}
+
+#[test]
+fn phase28_leaf_links_never_touch_host_paths() {
+    let mut fs = Fs::new_fake_fs();
+    fs.working_directory = GuestPathBuf::from("/".to_owned());
+    let link = GuestPath::new("/alias");
+    let file = GuestPath::new("/save");
+    assert!(fs.create_guest_link(link, file).is_err());
+    let FsNode::Directory { children, writeable } = &mut fs.root else { unreachable!() };
+    *writeable = Some(PathBuf::new());
+    children.insert("save".into(), FsNode::File {
+        location: FileLocation::ResourceFilePath("unused".into()),
+        writeable: false,
+    });
+    fs.create_guest_link(link, GuestPath::new("./save")).unwrap();
+    assert_eq!(fs.guest_link_destination(link).unwrap().as_str(), "./save");
+    assert!(std::ptr::eq(fs.lookup_node(link).unwrap(), fs.lookup_node(file).unwrap()));
+    assert!(matches!(fs.create_guest_link(link, file), Err(FsError::AlreadyExist)));
+    assert!(fs.rename(link, file).is_err());
+    let mut opts = GuestOpenOptions::new();
+    opts.write().create().exclusive();
+    assert!(matches!(fs.open_with_options(link, opts), Err(FsError::AlreadyExist)));
+    let mut opts = GuestOpenOptions::new();
+    opts.write();
+    assert!(matches!(fs.open_with_options(link, opts), Err(FsError::AccessDenied)));
+    fs.remove(link).unwrap();
+    assert!(!fs.exists(link) && fs.exists(file));
+    let missing = GuestPath::new("/missing");
+    fs.create_guest_link(link, missing).unwrap();
+    assert!(!fs.exists(link));
+    fs.create_guest_link(missing, link).unwrap();
+    assert!(!fs.exists(link));
+    fs.remove(link).unwrap();
 }

@@ -37,7 +37,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone)]
 pub(super) struct CALayerHostObject {
     /// Possibly nil, usually a UIView. This is a weak reference.
-    delegate: id,
+    pub(super) delegate: id,
     /// Sublayers in back-to-front order. These are strong references.
     pub(super) sublayers: Vec<id>,
     /// The superlayer. This is a weak reference.
@@ -129,11 +129,34 @@ impl ContentsGravity {
 }
 
 pub(crate) fn set_launch_storage(env: &mut Environment, layer: id, size: Option<(u32, u32)>) {
-    if env.options.layout_swapped_drawable && !env.framework_state.uikit.ui_view.ui_window.launch_layout_closed {
+    let window = &env.framework_state.uikit.ui_view.ui_window;
+    if env.options.layout_swapped_drawable && !window.launch_layout_closed && !window.launch_drawable_refit {
         let scale = env.options.scale_hack.get();
         env.objc.borrow_mut::<CALayerHostObject>(layer).launch_storage =
             size.map(|(w, h)| (w / scale, h / scale));
     }
+}
+
+// A controller can be mounted as a separate strip over another
+// controller's screen. Inspect backing geometry without re-entering
+// guest frame/transform overrides during appearance callbacks.
+pub(crate) fn origin_aligned_size(env: &Environment, layer: id) -> Option<CGSize> {
+    let h = env.objc.borrow::<CALayerHostObject>(layer);
+    let size = h.bounds.size;
+    (!h.hidden && h.opacity > 0.0 && h.affine_transform == CGAffineTransformIdentity
+        && h.bounds.origin.x == 0.0 && h.bounds.origin.y == 0.0
+        && h.position.x == size.width * h.anchor_point.x
+        && h.position.y == size.height * h.anchor_point.y).then_some(size)
+}
+
+pub(crate) fn mount_geometry(env: &Environment, layer: id) -> (CGSize, CGAffineTransform) {
+    let host = env.objc.borrow::<CALayerHostObject>(layer);
+    (host.bounds.size, host.affine_transform)
+}
+
+pub(crate) fn visible_drawable(env: &Environment, layer: id) -> bool {
+    let host = env.objc.borrow::<CALayerHostObject>(layer);
+    !host.hidden && host.opacity > 0.0 && host.presented_pixels.is_some()
 }
 
 pub(crate) fn visible_launch_layer(env: &Environment, layer: id) -> Option<bool> {
@@ -242,6 +265,12 @@ pub const CONSTANTS: ConstantExports = &[
     ),
 ];
 
+fn has_draw_delegate(env: &Environment, delegate: id) -> bool {
+    delegate != nil && env.objc.class_has_method_named(
+        ObjC::read_isa(delegate, &env.mem), "drawLayer:inContext:",
+    )
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -318,7 +347,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     let host = env.objc.borrow_mut::<CALayerHostObject>(this);
     let anonymous = std::mem::take(&mut host.anonymous_animations);
-    for animation in anonymous {
+    let keyed = std::mem::take(&mut host.animations);
+    for animation in anonymous.into_iter().chain(keyed.into_values()) {
         super::ca_animation::interrupt_ui_group(env, animation);
         release(env, animation);
     }
@@ -665,11 +695,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 }
 - (())setBackgroundColor:(CGColorRef)new_color_ref {
-    let new_color_ref = if env.options.test_layer_color && new_color_ref != nil {
-        crate::frameworks::uikit::ui_color::solid_cg_color(env, new_color_ref).unwrap_or(new_color_ref)
-    } else {
-        new_color_ref
-    };
     let old_color_ref = msg![env; this backgroundColor];
     let new_color = if new_color_ref == nil {
         None
@@ -741,6 +766,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<CALayerHostObject>(this).needs_display_on_bounds_change = value;
 }
 
+- (())drawInContext:(CGContextRef)context {
+    let delegate = env.objc.borrow::<CALayerHostObject>(this).delegate;
+    if has_draw_delegate(env, delegate) {
+        () = msg![env; delegate drawLayer:this inContext:context];
+    }
+}
+
 - (())displayIfNeeded {
     let &mut CALayerHostObject {
         ref mut needs_display,
@@ -751,18 +783,20 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
-    if delegate == nil {
-        return;
+    if delegate != nil {
+        let class = ObjC::read_isa(delegate, &env.mem);
+        if env.objc.class_has_method_named(class, "displayLayer:") {
+            () = msg![env; delegate displayLayer:this];
+            return;
+        }
     }
-
-    let delegate_class = ObjC::read_isa(delegate, &env.mem);
-
-    // According to the Core Animation Programming Guide, a layer delegate must
-    // provide either displayLayer: or drawLayer:inContext:, and the former is
-    // called if both are defined.
-
-    if env.objc.class_has_method_named(delegate_class, "displayLayer:") {
-        () = msg![env; delegate displayLayer:this];
+    // A layer subclass can draw its own backing without a delegate.
+    // Keep contents-only layers free of empty bitmap allocations.
+    let class = ObjC::read_isa(this, &env.mem);
+    let base = env.objc.get_known_class("CALayer", &mut env.mem);
+    let draw = env.objc.lookup_selector("drawInContext:").unwrap();
+    if !env.objc.class_overrides_method_of_superclass(class, draw, base)
+        && !has_draw_delegate(env, delegate) {
         return;
     }
 
@@ -824,7 +858,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     CGContextTranslateCTM(env, cg_context, -origin.x, -origin.y);
     // TODO: move clearing to UIKit (clearsContextBeforeDrawing)?
     CGContextClearRect(env, cg_context, CGRect { origin, size });
-    () = msg![env; delegate drawLayer:this inContext:cg_context];
+    () = msg![env; this drawInContext:cg_context];
     set_ctm(env, cg_context, ctm);
 }
 
@@ -971,6 +1005,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             forKey:(id)key { // NSString*
     // Like Core Animation, keep a copy, so the app can reuse the original.
     let anim: id = msg![env; anim copy];
+    super::ca_animation::attach_completion(env, anim);
     let duration: CFTimeInterval = msg![env; anim duration];
     if duration == 0.0 {
         // From the docs:
@@ -992,6 +1027,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         let host_obj = env.objc.borrow_mut::<CALayerHostObject>(this);
         // An animation with the same key replaces the old one.
         if let Some(old) = host_obj.animations.insert(key_string.to_string(), anim) {
+            super::ca_animation::retire_completion(env, old);
             release(env, old);
         }
     }
@@ -1007,6 +1043,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let key_string = to_rust_string(env, key);
     log_dbg!("[(CALayer*){:?} removeAnimationForKey:{:?} ({:?})]", this, key, key_string);
     if let Some(anim) = env.objc.borrow_mut::<CALayerHostObject>(this).animations.remove(&*key_string) {
+        super::ca_animation::retire_completion(env, anim);
         release(env, anim);
     };
 }
@@ -1217,6 +1254,23 @@ fn is_implicit_animation_enabled(env: &mut Environment, layer: id) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_plain_layer_does_not_allocate_an_empty_bitmap() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let layer: id = msg_class![env; CALayer new];
+        let delegate: id = msg_class![env; NSObject new];
+        env.objc.borrow_mut::<CALayerHostObject>(layer).bounds.size = CGSize { width: 20.0, height: 12.0 };
+        for target in [nil, delegate] {
+            () = msg![env; layer setDelegate:target];
+            () = msg![env; layer setNeedsDisplay];
+            () = msg![env; layer displayIfNeeded];
+            assert!(env.objc.borrow::<CALayerHostObject>(layer).cg_context.is_none());
+        }
+        () = msg![env; layer setDelegate:nil];
+        release(env, delegate);
+        release(env, layer);
+    }
 
     #[test]
     fn phase6_empty_layer_defers_until_drawable_and_preserves_backing() {

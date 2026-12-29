@@ -97,6 +97,18 @@ fn CFRunLoopAddTimer(
     () = msg![env; run_loop addTimer:timer forMode:mode];
 }
 
+fn CFRunLoopTimerSetNextFireDate(
+    env: &mut Environment, timer: CFRunLoopTimerRef, when: CFAbsoluteTime,
+) {
+    if !CFRunLoopTimerIsValid(env, timer) {
+        return;
+    }
+    let date: id = msg_class![env; NSDate alloc];
+    let date: id = msg![env; date initWithTimeIntervalSinceReferenceDate:when];
+    () = msg![env; timer setFireDate:date];
+    crate::objc::release(env, date);
+}
+
 fn CFRunLoopTimerInvalidate(env: &mut Environment, timer: CFRunLoopTimerRef) {
     () = msg![env; timer invalidate];
 }
@@ -108,6 +120,7 @@ fn CFRunLoopTimerIsValid(env: &mut Environment, timer: CFRunLoopTimerRef) -> boo
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFRunLoopTimerCreate(_, _, _, _, _, _, _)),
     export_c_func!(CFRunLoopAddTimer(_, _, _)),
+    export_c_func!(CFRunLoopTimerSetNextFireDate(_, _)),
     export_c_func!(CFRunLoopTimerInvalidate(_)),
     export_c_func!(CFRunLoopTimerIsValid(_)),
 ];
@@ -160,6 +173,28 @@ mod tests {
     use crate::frameworks::core_foundation::CFRelease;
     use crate::frameworks::foundation::{ns_run_loop, ns_string};
     use crate::objc::release;
+
+    #[test]
+    fn phase28_cf_reschedule_preserves_interval_and_cannot_revive_invalid_timer() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let timer = CFRunLoopTimerCreate(
+            env, kCFAllocatorDefault, 0., 5., 0, 0, GuestFunction::null_ptr(), MutPtr::null(),
+        );
+        let now: f64 = msg_class![env; NSDate timeIntervalSinceReferenceDate];
+        CFRunLoopTimerSetNextFireDate(env, timer, now + 30.);
+        let interval: f64 = msg![env; timer timeInterval];
+        assert_eq!(interval, 5.);
+        assert!(CFRunLoopTimerIsValid(env, timer));
+        CFRunLoopTimerInvalidate(env, timer);
+        CFRunLoopTimerSetNextFireDate(env, timer, now);
+        assert!(!CFRunLoopTimerIsValid(env, timer));
+        CFRelease(env, timer);
+        release(env, pool);
+        env.mem.free(stack);
+    }
 
     #[test]
     fn phase26e_timer_create_survives_the_factory_pool() {

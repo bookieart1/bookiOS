@@ -42,6 +42,8 @@ pub struct State {
     /// Stable Foundation boolean singletons. Keep these separate from the
     /// integer cache so boolean type identity (`objCType`, coding) is retained.
     boolean_cache: [Option<id>; 2],
+    decimal_nan: Option<id>,
+    nonfinite: [Option<id>; 3],
 }
 
 #[derive(Debug)]
@@ -259,6 +261,20 @@ fn objc_type(env: &mut Environment, number: id) -> ConstPtr<u8> {
         .objc_type_encodings
         .insert(encoding, ptr);
     ptr
+}
+
+// Some serializers recognize the three CFNumber constants by identity.
+pub(crate) fn nonfinite_number(env: &mut crate::Environment, value: f64) -> id {
+    assert!(!value.is_finite());
+    let slot = if value.is_nan() { 0 } else if value.is_sign_positive() { 1 } else { 2 };
+    if let Some(num) = env.framework_state.foundation.ns_value.nonfinite[slot] {
+        return num;
+    }
+    let class = env.objc.get_known_class("NSNumber", &mut env.mem);
+    let num = env.objc.alloc_static_object(class,
+        Box::new(NSNumberHostObject::Double(value)), &mut env.mem);
+    env.framework_state.foundation.ns_value.nonfinite[slot] = Some(num);
+    num
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -603,11 +619,23 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initWithFloat:(f32)value {
+    if !value.is_finite() && crate::objc::ObjC::read_isa(this, &env.mem)
+        == env.objc.get_known_class("NSNumber", &mut env.mem) {
+        let cached = nonfinite_number(env, f64::from(value));
+        release(env, this);
+        return cached;
+    }
     *env.objc.borrow_mut(this) = NSNumberHostObject::Float(value);
     this
 }
 
 - (id)initWithDouble:(f64)value {
+    if !value.is_finite() && crate::objc::ObjC::read_isa(this, &env.mem)
+        == env.objc.get_known_class("NSNumber", &mut env.mem) {
+        let cached = nonfinite_number(env, f64::from(value));
+        release(env, this);
+        return cached;
+    }
     *env.objc.borrow_mut(this) = NSNumberHostObject::Double(value);
     this
 }
@@ -846,6 +874,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         NSNumberHostObject::UnsignedInt(value) => *value as u64,
         NSNumberHostObject::Int(value) => *value as u64,
         NSNumberHostObject::LongLong(value) => *value as u64,
+        NSNumberHostObject::Float(value) if value.is_nan() => f64::NAN.to_bits(),
+        NSNumberHostObject::Double(value) if value.is_nan() => f64::NAN.to_bits(),
         NSNumberHostObject::Float(value) => value.to_bits() as u64,
         NSNumberHostObject::Double(value) => value.to_bits(),
         NSNumberHostObject::Short(value) => *value as u64,
@@ -878,8 +908,16 @@ pub const CLASSES: ClassExports = objc_classes! {
         (false, false) => num.as_i128().cmp(&other_num.as_i128()),
         // In case of having a float, we promote to double for comparison
         _ => {
-            // TODO: handle partial cmp fails
-            let res = num.as_double().partial_cmp(&other_num.as_double()).unwrap();
+            let (lhs, rhs) = (num.as_double(), other_num.as_double());
+            // NaN sorts between negative numbers and zero, and equals NaN.
+            let Some(res) = lhs.partial_cmp(&rhs) else {
+                return from_rust_ordering(match (lhs.is_nan(), rhs.is_nan()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) if rhs < 0.0 => Ordering::Greater,
+                    (false, true) if lhs >= 0.0 => Ordering::Greater,
+                    _ => Ordering::Less,
+                });
+            };
             if res == Ordering::Equal {
                 // On ties, we compare as i128 as well
                 num.as_i128().cmp(&other_num.as_i128())
@@ -896,6 +934,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 @implementation NSDecimalNumber: NSNumber
+
++ (id)notANumber {
+    if let Some(value) = env.framework_state.foundation.ns_value.decimal_nan {
+        return value;
+    }
+    let class = env.objc.get_known_class("NSDecimalNumber", &mut env.mem);
+    let value = env.objc.alloc_static_object(class,
+        Box::new(NSNumberHostObject::Double(f64::NAN)), &mut env.mem);
+    env.framework_state.foundation.ns_value.decimal_nan = Some(value);
+    value
+}
 
 + (id)decimalNumberWithString:(id)string {
     let new: id = msg![env; this alloc];
@@ -958,6 +1007,31 @@ pub fn is_conversion_lossless(env: &mut Environment, this: id, type_: CFNumberTy
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_decimal_nan_is_stable_and_orders_without_panicking() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let nan: id = msg_class![env; NSDecimalNumber notANumber];
+        let invalid = from_rust_string(env, "invalid".to_owned());
+        let parsed: id = msg_class![env; NSDecimalNumber decimalNumberWithString:invalid];
+        let equal: bool = msg![env; parsed isEqualToNumber:nan];
+        assert!(equal);
+        let zero: id = msg_class![env; NSNumber numberWithInt:0i32];
+        let negative: id = msg_class![env; NSNumber numberWithInt:(-1i32)];
+        for (a, b) in [(negative, nan), (nan, zero)] {
+            let ab: NSComparisonResult = msg![env; a compare:b];
+            let ba: NSComparisonResult = msg![env; b compare:a];
+            assert_eq!(ab, from_rust_ordering(Ordering::Less));
+            assert_eq!(ba, from_rust_ordering(Ordering::Greater));
+        }
+        release(env, invalid);
+        () = msg![env; pool drain];
+        let again: id = msg_class![env; NSDecimalNumber notANumber];
+        assert_eq!(nan, again);
+        let value: f64 = msg![env; again doubleValue];
+        assert!(value.is_nan());
+    }
 
     #[test]
     fn phase28_number_get_value_follows_encoding_even_for_cached_integers() {

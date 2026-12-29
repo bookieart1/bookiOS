@@ -41,6 +41,14 @@ fn display_image(env: &mut crate::Environment, view: id) {
         host.image
     };
     let cg_image: CGImageRef = msg![env; image CGImage];
+    if super::super::ui_image::has_caps(env, image) {
+        let bounds: CGRect = msg![env; layer bounds];
+        if let Some(rendered) = super::super::ui_image::stretch_for_size(env, image, bounds.size) {
+            () = msg![env; layer setContents:rendered];
+            crate::frameworks::core_graphics::cg_image::CGImageRelease(env, rendered);
+            return;
+        }
+    }
     () = msg![env; layer setContents:cg_image];
 }
 
@@ -113,6 +121,17 @@ pub const CLASSES: ClassExports = objc_classes! {
     let view: id = msg![env; this initWithImage:image];
     () = msg![env; view setHighlightedImage:highlighted];
     view
+}
+
+- (())layoutSubviews {
+    () = msg_super![env; this layoutSubviews];
+    let host = env.objc.borrow::<UIImageViewHostObject>(this);
+    let image = if host.highlighted && host.highlighted_image != nil {
+        host.highlighted_image
+    } else { host.image };
+    if super::super::ui_image::has_caps(env, image) {
+        display_image(env, this);
+    }
 }
 
 - (id)image {
@@ -276,4 +295,49 @@ fn phase8_highlight_selects_layer_contents_without_losing_the_normal_image() {
     assert_eq!(env.objc.get_refcount(b).get(), 1);
     CGImageRelease(env, a);
     CGImageRelease(env, b);
+}
+
+
+#[test]
+fn phase28_stretch_preserves_corners_and_shared_source_on_resize() {
+    use crate::frameworks::core_graphics::cg_image::{borrow_image, from_image, CGImageRelease};
+    use crate::image::Image;
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let pixels = (0u8..9).flat_map(|c| [c, 0, 0, 255]).collect();
+    let raw = from_image(env, Image::from_pixel_vec(pixels, (3, 3)));
+    let source: id = msg_class![env; UIImage imageWithCGImage:raw];
+    let frame: id = msg![env; source stretchableImageWithLeftCapWidth:1i32 topCapHeight:1i32];
+    assert_ne!(source, frame);
+    let original_cap: NSInteger = msg![env; source leftCapWidth];
+    assert_eq!(original_cap, 0);
+    let view: id = msg_class![env; UIImageView alloc];
+    let view: id = msg![env; view initWithImage:frame];
+    let layer: id = msg![env; view layer];
+    for (w, h) in [(7u32, 5u32), (4, 6), (3, 3)] {
+        let bounds = CGRect { origin: CGPoint::default(), size: CGSize { width: w as _, height: h as _ } };
+        () = msg![env; view setBounds:bounds];
+        () = msg![env; view layoutIfNeeded];
+        let current: id = msg![env; layer contents];
+        let raster = borrow_image(&env.objc, current);
+        assert_eq!(raster.dimensions(), (w, h));
+        for y in 0..h {
+            for x in 0..w {
+                let edge = |n: u32, len: u32| -> u8 { if n == 0 { 0 } else if n == len - 1 { 2 } else { 1 } };
+                assert_eq!(raster.pixels()[((y*w+x)*4) as usize],
+                    edge(y, h)*3 + edge(x, w));
+            }
+        }
+    }
+    () = msg![env; view setImage:source];
+    let stored: id = msg![env; layer contents];
+    assert_eq!(stored, raw);
+    release(env, view);
+    release(env, pool);
+    assert_eq!(env.objc.get_refcount(raw).get(), 1);
+    CGImageRelease(env, raw);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+    env.mem.free(stack);
 }

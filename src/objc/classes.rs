@@ -658,9 +658,7 @@ impl ObjC {
             .map(|_| self.link_class_inner(name, /* is_metaclass: */ false, mem, false))
     }
 
-    /// Isolated Swordigo availability experiment. This intentionally exposes
-    /// only an empty NSObject-derived class and is never part of normal UIKit
-    /// class lookup. It must not be interpreted as UIDocument functionality.
+    /// Legacy diagnostic. Preserve UIKit's existing class identity when available.
     pub fn register_diagnostic_uidocument(&mut self, mem: &mut Mem) -> Class {
         if let Some(class) = self.get_class("UIDocument", false, mem) {
             if !self.is_unimplemented_class(class) {
@@ -1376,10 +1374,11 @@ mod dev_244_tests {
     }
 
     #[test]
-    fn swordigo_uidocument_intervention_registers_only_an_empty_nsobject_subclass() {
+    fn uidocument_diagnostic_preserves_the_existing_empty_uikit_class() {
         let mut env = Environment::new_fake_for_test_with_thread();
-        assert!(env.objc.lookup_class("UIDocument", &mut env.mem).is_none());
+        let original = env.objc.lookup_class("UIDocument", &mut env.mem).unwrap();
         let class = env.objc.register_diagnostic_uidocument(&mut env.mem);
+        assert_eq!(class, original);
         assert_eq!(
             env.objc.lookup_class("UIDocument", &mut env.mem),
             Some(class)
@@ -1394,8 +1393,15 @@ mod dev_244_tests {
     #[test]
     fn swordigo_uidocument_intervention_upgrades_an_existing_placeholder_in_place() {
         let mut env = Environment::new_fake_for_test_with_thread();
-        let placeholder = env.objc.link_class("UIDocument", false, &mut env.mem);
-        let metaclass = ObjC::read_isa(placeholder, &env.mem);
+        // UIKit now exports UIDocument. Model an already bound legacy pair explicitly.
+        let root = env.objc.link_class("NSObject", true, &mut env.mem);
+        let missing = |is_metaclass| Box::new(UnimplementedClass {
+            name: "UIDocument".into(),
+            is_metaclass,
+        });
+        let metaclass = env.objc.alloc_static_object(root, missing(true), &mut env.mem);
+        let placeholder = env.objc.alloc_static_object(metaclass, missing(false), &mut env.mem);
+        env.objc.classes.insert("UIDocument".into(), placeholder);
         assert!(env.objc.is_unimplemented_class(placeholder));
         assert!(env.objc.is_unimplemented_class(metaclass));
 
@@ -1873,6 +1879,8 @@ fn phase26c_direct_instance_requires_class_allocation_and_clean_payload() {
     env.objc.borrow_mut::<ClassHostObject>(cls).instance_size = 8;
     let obj: id = env.mem.calloc(8).cast();
     env.mem.write(obj.cast::<Class>(), cls);
+    assert!(env.options.direct_instances);
+    env.options.direct_instances = false;
     env.mem.direct_blocks.insert(obj.to_bits(), 8);
     assert_eq!(class_getInstanceSize(env, cls), 8);
     assert!(env.mem.measured_classes.is_empty());

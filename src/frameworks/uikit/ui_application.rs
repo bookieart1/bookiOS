@@ -173,6 +173,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; this setStatusBarStyle:style]
 }
 
+// The animated setter currently performs its rotation synchronously.
+- (f64)statusBarOrientationAnimationDuration {
+    0.0
+}
+
 - (UIInterfaceOrientation)statusBarOrientation {
     match env.window().current_rotation() {
         DeviceOrientation::Portrait => UIDeviceOrientationPortrait,
@@ -242,6 +247,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (bool)openURL:(id)url { // NSURL
+
     // Already quitting: Super Monkey Ball keeps opening the URL every frame!
     if env.return_to_app_picker {
         return true;
@@ -572,7 +578,7 @@ pub(super) fn UIApplicationMain(
         // TODO: launch options in `userInfo` if it'll ever become a concern
         () = msg![env; center postNotificationName:notif_name object:ui_application userInfo:nil];
 
-        let _: () = msg![env; pool drain];
+        crate::frameworks::foundation::ns_autorelease_pool::drain_launch_scope(env, pool);
     }
 
     // Activation precedes the first forced layout pass. Applications may
@@ -830,6 +836,15 @@ pub const FUNCTIONS: FunctionExports = &[export_c_func!(UIApplicationMain(_, _, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_rotation_duration_matches_synchronous_setter() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let app: id = msg_class![env; UIApplication alloc];
+        assert_ne!(app, nil);
+        let seconds: f64 = msg![env; app statusBarOrientationAnimationDuration];
+        assert_eq!(seconds, 0.0);
+    }
 
     #[test]
     fn phase28_launch_snapshot_can_restrict_forced_layout_to_windows() {

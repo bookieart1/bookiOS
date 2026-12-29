@@ -18,6 +18,9 @@ pub type CGMutablePathRef = CFTypeRef;
 #[derive(Clone)]
 pub struct CGMutablePathHostObject {
     pub path_elements: Vec<CGPathElement>,
+    // The renderer flattens curves. Preserve their original control points
+    // for CGPathGetBoundingBox without inserting extra drawing commands.
+    controls: Vec<CGPoint>,
 }
 impl HostObject for CGMutablePathHostObject {}
 
@@ -53,11 +56,84 @@ pub struct CGPathElement {
 
 pub fn CGPathCreateMutable(env: &mut Environment) -> CGMutablePathRef {
     let path_elements: Vec<CGPathElement> = Vec::new();
-    let host_obj = Box::new(CGMutablePathHostObject { path_elements });
+    let host_obj = Box::new(CGMutablePathHostObject { path_elements, controls: Vec::new() });
     let class = env
         .objc
         .get_known_class("_touchHLE_CGMutablePath", &mut env.mem);
     env.objc.alloc_object(class, host_obj, &mut env.mem)
+}
+
+fn CGPathCreateCopy(env: &mut Environment, source: CGMutablePathRef) -> CGMutablePathRef {
+    let copy = env.objc.borrow::<CGMutablePathHostObject>(source).clone();
+    let path = CGPathCreateMutable(env);
+    *env.objc.borrow_mut::<CGMutablePathHostObject>(path) = copy;
+    path
+}
+
+pub fn CGPathAddPath(
+    env: &mut Environment, path: CGMutablePathRef,
+    m: ConstPtr<CGAffineTransform>, source: CGMutablePathRef,
+) {
+    // Snapshot first, including when the path is appended to itself.
+    let mut copy = env.objc.borrow::<CGMutablePathHostObject>(source).clone();
+    if !m.is_null() {
+        let transform = env.mem.read(m);
+        let points = copy.path_elements.iter_mut().flat_map(|e| e.points.iter_mut());
+        for point in points.chain(&mut copy.controls) {
+            *point = transform.apply_to_point(*point);
+        }
+    }
+    let target = env.objc.borrow_mut::<CGMutablePathHostObject>(path);
+    target.path_elements.extend(copy.path_elements);
+    target.controls.extend(copy.controls);
+}
+
+fn CGPathAddRoundedRect(
+    env: &mut Environment,
+    path: CGMutablePathRef,
+    m: ConstPtr<CGAffineTransform>,
+    rect: CGRect,
+    corner_width: f32,
+    corner_height: f32,
+) {
+    let CGPoint { x, y } = rect.origin;
+    let super::CGSize { width, height } = rect.size;
+    let (l, r) = (x.min(x + width), x.max(x + width));
+    let (b, t) = (y.min(y + height), y.max(y + height));
+    let rx = corner_width.max(0.0).min((r - l) * 0.5);
+    let ry = corner_height.max(0.0).min((t - b) * 0.5);
+    // Clockwise in user space. Cubic quarter-ellipse handles are
+    // 4/3 * tan(pi/8) radii from the tangent points.
+    let dx = rx * 0.552_284_8;
+    let dy = ry * 0.552_284_8;
+    CGPathMoveToPoint(env, path, m, l, b + ry);
+    for (sx, sy, ax, ay, bx, by, ex, ey) in [
+        (l, t-ry, l, t-ry+dy, l+rx-dx, t, l+rx, t),
+        (r-rx, t, r-rx+dx, t, r, t-ry+dy, r, t-ry),
+        (r, b+ry, r, b+ry-dy, r-rx+dx, b, r-rx, b),
+        (l+rx, b, l+rx-dx, b, l, b+ry-dy, l, b+ry),
+    ] {
+        CGPathAddLineToPoint(env, path, m, sx, sy);
+        if rx > 0.0 && ry > 0.0 {
+            CGPathAddCurveToPoint(env, path, m, ax, ay, bx, by, ex, ey);
+        } else {
+            CGPathAddLineToPoint(env, path, m, ex, ey);
+        }
+    }
+    CGPathCloseSubpath(env, path);
+}
+
+fn CGPathAddRect(
+    env: &mut Environment, path: CGMutablePathRef,
+    m: ConstPtr<CGAffineTransform>, rect: CGRect,
+) {
+    let CGPoint { x, y } = rect.origin;
+    let super::CGSize { width, height } = rect.size;
+    CGPathMoveToPoint(env, path, m, x, y);
+    CGPathAddLineToPoint(env, path, m, x + width, y);
+    CGPathAddLineToPoint(env, path, m, x + width, y + height);
+    CGPathAddLineToPoint(env, path, m, x, y + height);
+    CGPathCloseSubpath(env, path);
 }
 
 pub fn CGPathRetain(env: &mut Environment, path: CGMutablePathRef) -> CGMutablePathRef {
@@ -117,6 +193,39 @@ pub fn CGPathAddLineToPoint(
 ) {
     let point = transformed(env, m, CGPoint { x, y });
     add_element(env, path, kCGPathElementAddLineToPoint, point);
+}
+
+// Match the path renderer's flattened representation. Construct in
+// user space before applying the optional affine transform to each vertex.
+pub fn CGPathAddArc(
+    env: &mut Environment, path: CGMutablePathRef, m: ConstPtr<CGAffineTransform>,
+    x: f32, y: f32, radius: f32, start: f32, end: f32, clockwise: bool,
+) {
+    use std::f32::consts::TAU;
+    let delta = end - start;
+    if radius <= 0.0 || ![x,y,radius,start,end,delta].iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let sign = if clockwise { -1.0 } else { 1.0 };
+    let sweep = if delta.abs() >= TAU { sign * TAU }
+                else { sign * (sign * delta).rem_euclid(TAU) };
+    let point = |angle: f32| CGPoint {
+        x: x + radius * angle.cos(), y: y + radius * angle.sin()
+    };
+    let first = transformed(env, m, point(start));
+    let current = current_and_subpath_start(
+        &env.objc.borrow::<CGMutablePathHostObject>(path).path_elements).0;
+    if current != Some(first) {
+        add_element(env, path, if current.is_none() { kCGPathElementMoveToPoint }
+                              else { kCGPathElementAddLineToPoint }, first);
+    }
+    let count = (sweep.abs() * 64.0 / TAU).ceil() as usize;
+    for i in 1..=count {
+        let v = if i == count && sweep.abs() == TAU { first } else {
+            transformed(env, m, point(start + sweep * (i as f32 / count as f32)))
+        };
+        add_element(env, path, kCGPathElementAddLineToPoint, v);
+    }
 }
 
 pub fn CGPathAddEllipseInRect(
@@ -180,6 +289,8 @@ pub fn CGPathAddCurveToPoint(
         return;
     };
 
+    env.objc.borrow_mut::<CGMutablePathHostObject>(path)
+        .controls.extend([control1, control2]);
     const SEGMENTS: usize = 16;
     for segment in 1..=SEGMENTS {
         let t = segment as f32 / SEGMENTS as f32;
@@ -195,6 +306,67 @@ pub fn CGPathAddCurveToPoint(
                 + t.powi(3) * end.y,
         };
         add_element(env, path, kCGPathElementAddLineToPoint, point);
+    }
+}
+
+pub fn CGPathAddQuadCurveToPoint(
+    env: &mut Environment, path: CGMutablePathRef, m: ConstPtr<CGAffineTransform>,
+    cx: f32, cy: f32, x: f32, y: f32,
+) {
+    let control = transformed(env, m, CGPoint { x: cx, y: cy });
+    let end = transformed(env, m, CGPoint { x, y });
+    let host = env.objc.borrow_mut::<CGMutablePathHostObject>(path);
+    let Some(start) = current_and_subpath_start(&host.path_elements).0 else {
+        add_element(env, path, kCGPathElementMoveToPoint, end);
+        return;
+    };
+    host.controls.push(control);
+    for i in 1..=16 {
+        let t = i as f32 / 16.0;
+        let u = 1.0 - t;
+        let point = CGPoint {
+            x: u*u*start.x + 2.0*u*t*control.x + t*t*end.x,
+            y: u*u*start.y + 2.0*u*t*control.y + t*t*end.y,
+        };
+        add_element(env, path, kCGPathElementAddLineToPoint, point);
+    }
+}
+
+fn CGPathContainsPoint(
+    env: &mut Environment,
+    path: CGMutablePathRef,
+    m: ConstPtr<CGAffineTransform>,
+    point: CGPoint,
+    even_odd: bool,
+) -> bool {
+    let transform = if m.is_null() {
+        super::cg_affine_transform::CGAffineTransformIdentity
+    } else {
+        env.mem.read(m)
+    };
+    let elements = &env.objc.borrow::<CGMutablePathHostObject>(path).path_elements;
+    super::cg_context::clip_path_from_elements(elements, transform)
+        .is_some_and(|path| path.contains_rule(point, even_odd))
+}
+
+pub fn CGPathGetBoundingBox(env: &mut Environment, path: CGMutablePathRef) -> CGRect {
+    let host = env.objc.borrow::<CGMutablePathHostObject>(path);
+    let mut points = host.path_elements.iter().flat_map(|e| e.points.iter())
+        .chain(&host.controls)
+        .filter(|p| p.x.is_finite() && p.y.is_finite());
+    let Some(&first) = points.next() else {
+        return super::cg_geometry::CGRectNull;
+    };
+    let (mut min, mut max) = (first, first);
+    for point in points {
+        min.x = min.x.min(point.x);
+        min.y = min.y.min(point.y);
+        max.x = max.x.max(point.x);
+        max.y = max.y.max(point.y);
+    }
+    CGRect {
+        origin: min,
+        size: super::CGSize { width: max.x - min.x, height: max.y - min.y },
     }
 }
 
@@ -429,6 +601,10 @@ pub fn path_points(env: &Environment, path: CGMutablePathRef) -> Vec<CGPoint> {
 
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGPathCreateMutable()),
+    export_c_func!(CGPathCreateCopy(_)),
+    export_c_func!(CGPathAddRoundedRect(_, _, _, _, _)),
+    export_c_func!(CGPathAddRect(_, _, _)),
+    export_c_func!(CGPathAddPath(_, _, _)),
     export_c_func!(CGPathRetain(_)),
     export_c_func!(CGPathRelease(_)),
     export_c_func!(CGPathMoveToPoint(_, _, _, _)),
@@ -437,6 +613,10 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGPathAddCurveToPoint(_, _, _, _, _, _, _, _)),
     export_c_func!(CGPathCloseSubpath(_)),
     export_c_func!(CGPathGetCurrentPoint(_)),
+    export_c_func!(CGPathGetBoundingBox(_)),
+    export_c_func!(CGPathContainsPoint(_, _, _, _)),
+    export_c_func!(CGPathAddQuadCurveToPoint(_, _, _, _, _, _)),
+    export_c_func!(CGPathAddArc(_, _, _, _, _, _, _, _)),
     export_c_func!(CGPathAddArcToPoint(_, _, _, _, _, _, _)),
     export_c_func!(CGPathAddLines(_, _, _, _)),
 ];
@@ -444,6 +624,117 @@ pub const FUNCTIONS: FunctionExports = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_rounded_rect_clamps_corners_before_transformation() {
+        use super::super::CGSize;
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let path = CGPathCreateMutable(env);
+        let rect = CGRect {
+            origin: CGPoint { x: 0., y: 0. },
+            size: CGSize { width: 12., height: 8. },
+        };
+        let rot = env.mem.alloc_and_write(CGAffineTransform {
+            a: 0., b: 1., c: -1., d: 0., tx: 8., ty: 0.,
+        });
+        CGPathAddRoundedRect(env, path, rot.cast_const(), rect, 3., 20.);
+        env.mem.free(rot.cast());
+        let m = ConstPtr::null();
+        assert_eq!(CGPathGetBoundingBox(env, path), CGRect {
+            size: CGSize { width: 8., height: 12. }, ..rect
+        });
+        assert_eq!(CGPathGetCurrentPoint(env, path), CGPoint { x: 4., y: 0. });
+        assert!(CGPathContainsPoint(env, path, m, CGPoint { x: 4., y: 6. }, false));
+        for x in [0.1, 7.9] {
+            for y in [0.1, 11.9] {
+                assert!(!CGPathContainsPoint(env, path, m, CGPoint { x, y }, true));
+            }
+        }
+        CGPathRelease(env, path);
+    }
+
+    #[test]
+    fn phase28_path_hit_testing_matches_transformed_fill_rules() {
+        use super::super::CGSize;
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let path = CGPathCreateMutable(env);
+        let inside = CGPoint { x: 3.0, y: 3.0 };
+        let m = ConstPtr::null();
+        assert!(!CGPathContainsPoint(env, path, m, inside, false));
+        for inset in [0.0, 2.0] {
+            let side = 10.0 - 2.0 * inset;
+            CGPathAddRect(env, path, m, CGRect {
+                origin: CGPoint { x: inset, y: inset },
+                size: CGSize { width: side, height: side },
+            });
+        }
+        assert!(CGPathContainsPoint(env, path, m, inside, false));
+        assert!(!CGPathContainsPoint(env, path, m, inside, true));
+        let shift = env.mem.alloc_and_write(CGAffineTransform {
+            tx: 20.0, ..super::super::cg_affine_transform::CGAffineTransformIdentity
+        });
+        let shifted = CGPoint { x: 21.0, y: 3.0 };
+        assert!(!CGPathContainsPoint(env, path, shift.cast_const(), inside, false));
+        assert!(CGPathContainsPoint(env, path, shift.cast_const(), shifted, true));
+        assert!(!CGPathContainsPoint(env, path, m, shifted, false));
+        env.mem.free(shift.cast());
+        CGPathRelease(env, path);
+    }
+
+    #[test]
+    fn phase28_path_copy_append_transform_and_self_append() {
+        use super::super::CGSize;
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let src = CGPathCreateMutable(env);
+        let rect = CGRect {
+            origin: CGPoint { x: 2.0, y: 3.0 },
+            size: CGSize { width: 4.0, height: 5.0 },
+        };
+        CGPathAddRect(env, src, ConstPtr::null(), rect);
+        let copy = CGPathCreateCopy(env, src);
+        CGPathMoveToPoint(env, src, ConstPtr::null(), 100.0, 100.0);
+        CGPathRelease(env, src);
+        assert_eq!(CGPathGetBoundingBox(env, copy), rect);
+        let dest = CGPathCreateMutable(env);
+        let matrix = env.mem.alloc_and_write(CGAffineTransform {
+            a: 0.0, b: 1.0, c: -1.0, d: 0.0, tx: 12.0, ty: -1.0,
+        });
+        CGPathAddPath(env, dest, matrix.cast_const(), copy);
+        CGPathRelease(env, copy);
+        env.mem.free(matrix.cast());
+        let expected = CGRect {
+            origin: CGPoint { x: 4.0, y: 1.0 },
+            size: CGSize { width: 5.0, height: 4.0 },
+        };
+        assert_eq!(CGPathGetBoundingBox(env, dest), expected);
+        assert_eq!(CGPathGetCurrentPoint(env, dest), CGPoint { x: 9.0, y: 1.0 });
+        CGPathAddPath(env, dest, ConstPtr::null(), dest);
+        assert_eq!(path_points(env, dest).len(), 10);
+        assert_eq!(CGPathGetBoundingBox(env, dest), expected);
+        CGPathRelease(env, dest);
+    }
+
+    #[test]
+    fn phase28_path_bounds_keep_controls_out_of_rendered_polyline() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let path = CGPathCreateMutable(env);
+        assert_eq!(CGPathGetBoundingBox(env, path), super::super::cg_geometry::CGRectNull);
+        let m = ConstPtr::null();
+        CGPathMoveToPoint(env, path, m, 0.0, 0.0);
+        CGPathAddQuadCurveToPoint(env, path, m, 4.0, -16.0, 8.0, 0.0);
+        let points = path_points(env, path);
+        assert_eq!(points[8], CGPoint { x: 4.0, y: -8.0 });
+        assert_eq!(points.len(), 17);
+        CGPathAddCurveToPoint(env, path, m, 12.0, 32.0, -2.0, 12.0, 10.0, 0.0);
+        CGPathCloseSubpath(env, path);
+        let bounds = CGPathGetBoundingBox(env, path);
+        assert_eq!(bounds, CGRect {
+            origin: CGPoint { x: -2.0, y: -16.0 },
+            size: super::super::CGSize { width: 14.0, height: 48.0 },
+        });
+        assert_eq!(CGPathGetCurrentPoint(env, path), CGPoint::default());
+        CGPathRelease(env, path);
+    }
 
     #[test]
     fn quarter_circle_arc_is_tangent_to_both_lines() {
@@ -499,6 +790,25 @@ mod tests {
                 Some(CGPoint { x: 2.0, y: 3.0 })
             )
         );
+    }
+
+    #[test]
+    fn phase28_arc_direction_connection_and_full_circle() {
+        use std::f32::consts::{FRAC_PI_2,TAU};
+        let mut e = Environment::new_fake_for_test_with_thread();
+        for (cw, end) in [(false, FRAC_PI_2), (true, -FRAC_PI_2)] {
+            let p = CGPathCreateMutable(&mut e);
+            CGPathAddArc(&mut e,p,ConstPtr::null(),5.,3.,2.,0.,end,cw);
+            let result = CGPathGetCurrentPoint(&mut e,p);
+            assert!((result.x-5.).abs()<0.001);
+            assert!((result.y-if cw {1.} else {5.}).abs()<0.001);
+            let n=e.objc.borrow::<CGMutablePathHostObject>(p).path_elements.len();
+            assert_eq!(n,17);
+            CGPathAddArc(&mut e,p,ConstPtr::null(),1.,2.,4.,0.,TAU,cw);
+            assert_eq!(CGPathGetCurrentPoint(&mut e,p),CGPoint{x:5.,y:2.});
+            assert_eq!(e.objc.borrow::<CGMutablePathHostObject>(p).path_elements.len(),n+65);
+            CGPathRelease(&mut e,p);
+        }
     }
 
     #[test]

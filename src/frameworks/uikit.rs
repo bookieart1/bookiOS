@@ -18,6 +18,7 @@ pub mod ui_application;
 pub mod ui_bar_item;
 pub mod ui_color;
 pub mod ui_device;
+pub mod ui_document;
 pub mod ui_event;
 pub mod ui_font;
 pub mod ui_geometry;
@@ -46,6 +47,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ui_application::CLASSES,
         ui_color::CLASSES,
         ui_device::CLASSES,
+        ui_document::CLASSES,
         ui_event::CLASSES,
         ui_font::CLASSES,
         ui_gesture_recognizer::CLASSES,
@@ -92,6 +94,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         #[cfg(test)]
         ui_view_controller::SWAP_TEST,
         ui_view_controller::ui_table_view_controller::CLASSES,
+        ui_view_controller::ui_tab_bar_controller::CLASSES,
     ],
     constant_exports: &[
         ui_application::CONSTANTS,
@@ -139,14 +142,17 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
     use crate::window::TextInputEvent;
 
     // NSRunLoop will never call this function in headless mode.
-    while let Some(event) = env.window_mut().pop_event() {
+    loop {
+        let event = env.window_mut().pop_event();
+        let Some(event) = event else { break };
+
         match event {
             Event::Quit => {
                 echo!("User requested quit, exiting.");
                 ui_application::exit(env);
             }
             Event::TouchesDown(..) | Event::TouchesMove(..) | Event::TouchesUp(..) => {
-                ui_touch::handle_event(env, event)
+                ui_touch::handle_event(env, event);
             }
             Event::AppWillResignActive => {
                 // A transient host interruption (including the screenshot

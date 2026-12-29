@@ -20,6 +20,7 @@ pub mod ns_array;
 pub mod ns_assertion_handler;
 pub mod ns_autorelease_pool;
 pub mod ns_bundle;
+pub mod ns_cache;
 pub mod ns_calendar;
 pub mod ns_character_set;
 pub mod ns_coder;
@@ -99,6 +100,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ns_assertion_handler::CLASSES,
         ns_autorelease_pool::CLASSES,
         ns_bundle::CLASSES,
+        ns_cache::CLASSES,
         ns_calendar::CLASSES,
         ns_character_set::CLASSES,
         ns_coder::CLASSES,

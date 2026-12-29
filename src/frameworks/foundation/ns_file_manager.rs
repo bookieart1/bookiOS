@@ -120,14 +120,9 @@ fn NSSearchPathForDirectoriesInDomains(
 
     let dir = match directory {
         NSApplicationDirectory | NSAllApplicationsDirectory => {
-            // This might not actually be correct. I haven't bothered to
-            // test it because I can't think of a good reason an iPhone OS app
-            // would have to request this;
-            // Wolfenstein 3D requests it but never uses it.
-            // NSAllApplicationsDirectory is the union of all locations where
-            // applications may be installed. iDared models one user-domain
-            // applications root, so both directory values resolve to it.
-            GuestPath::new(crate::fs::APPLICATIONS).to_owned()
+            // Resolve the user domain relative to the guest home, as for
+            // Documents and Library. This query does not create a directory.
+            env.fs.home_directory().join("Applications")
         }
         NSDocumentDirectory => env.fs.home_directory().join("Documents"),
         NSLibraryDirectory => env.fs.home_directory().join("Library"),
@@ -291,6 +286,19 @@ pub const CLASSES: ClassExports = objc_classes! {
         env.framework_state.foundation.ns_file_manager.default_manager = Some(new);
         new
     }
+}
+
+// Guest files are local. No ubiquity containers are mounted.
+- (id)URLForUbiquityContainerIdentifier:(id)_identifier {
+    nil
+}
+
+- (bool)isUbiquitousItemAtURL:(id)_url {
+    false
+}
+
+- (id)ubiquityIdentityToken {
+    nil
 }
 
 - (id)URLsForDirectory:(NSSearchPathDirectory)directory
@@ -656,6 +664,33 @@ includingPropertiesForKeys:(id)_keys // NSArray*, only prefetching
     msg![env; path UTF8String]
 }
 
+- (bool)createSymbolicLinkAtPath:(id)path
+             withDestinationPath:(id)destination
+                           error:(MutPtr<id>)error {
+    let code = if path == nil || destination == nil {
+        crate::libc::errno::EINVAL
+    } else {
+        let name = ns_string::to_rust_string(env, path).into_owned();
+        let target = ns_string::to_rust_string(env, destination).into_owned();
+        match env.fs.create_guest_link(GuestPath::new(&name), GuestPath::new(&target)) {
+            Ok(()) => {
+                if !error.is_null() { env.mem.write(error, nil); }
+                return true;
+            }
+            Err(FsError::AlreadyExist) => crate::libc::errno::EEXIST,
+            Err(FsError::NonexistentParentDir) => crate::libc::errno::ENOENT,
+            Err(FsError::InvalidParentDir) => crate::libc::errno::EINVAL,
+            Err(_) => crate::libc::errno::EACCES,
+        }
+    };
+    if !error.is_null() {
+        let domain = get_static_str(env, super::ns_error::NSPOSIXErrorDomain);
+        let failure: id = msg_class![env; NSError errorWithDomain:domain code:code userInfo:nil];
+        env.mem.write(error, failure);
+    }
+    false
+}
+
 - (id)destinationOfSymbolicLinkAtPath:(id)path // NSString*
                                 error:(MutPtr<id>)error { // NSError**
     if !error.is_null() {
@@ -673,14 +708,11 @@ includingPropertiesForKeys:(id)_keys // NSArray*, only prefetching
         return nil;
     }
 
-    // The guest filesystem currently resolves host links while constructing
-    // its node tree and cannot contain a symbolic-link node. Preserve the
-    // historical Cocoa result for a path that is not a symbolic link: nil and
-    // an NSError, rather than treating the resolved file as its own target or
-    // terminating on the selector. Once link nodes are represented, the
-    // success case can return their stored destination without changing this
-    // failure contract.
     let path_string = ns_string::to_rust_string(env, path);
+    if let Some(target) = env.fs.guest_link_destination(GuestPath::new(path_string.as_ref())) {
+        let value = ns_string::from_rust_string(env, target.as_str().to_owned());
+        return autorelease(env, value);
+    }
     let code = if env.fs.exists(GuestPath::new(path_string.as_ref())) {
         NSFileReadUnknownError
     } else {
@@ -952,6 +984,44 @@ mod tests {
     use crate::mem::guest_size_of;
 
     #[test]
+    fn phase28_document_class_available_without_cloud_storage() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let class: id = msg_class![env; UIDocument class];
+        assert_ne!(class, nil);
+        let manager: id = msg_class![env; NSFileManager defaultManager];
+        assert_ne!(manager, nil);
+        let named = ns_string::get_static_str(env, "example.documents");
+        for identifier in [nil, named] {
+            let container: id = msg![env; manager URLForUbiquityContainerIdentifier:identifier];
+            assert_eq!(container, nil);
+        }
+        let token: id = msg![env; manager ubiquityIdentityToken];
+        assert_eq!(token, nil);
+        let path = ns_string::get_static_str(env, "/tmp/local");
+        let url: id = msg_class![env; NSURL fileURLWithPath:path];
+        assert_ne!(url, nil);
+        let remote: bool = msg![env; manager isUbiquitousItemAtURL:url];
+        assert!(!remote);
+    }
+
+    #[test]
+    fn phase28_application_search_respects_user_domain() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        for kind in [NSApplicationDirectory, NSAllApplicationsDirectory] {
+            let paths = NSSearchPathForDirectoriesInDomains(env, kind, NSUserDomainMask, true);
+            let path: id = msg![env; paths objectAtIndex:0u32];
+            let expected = env.fs.home_directory().join("Applications");
+            assert_eq!(ns_string::to_rust_string(env, path), expected.as_str());
+            let paths = NSSearchPathForDirectoriesInDomains(env, kind, 8, true);
+            let count: NSUInteger = msg![env; paths count];
+            assert_eq!(count, 0);
+        }
+        () = msg![env; pool drain];
+    }
+
+    #[test]
     fn application_support_search_path_uses_the_user_library() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let array = NSSearchPathForDirectoriesInDomains(
@@ -1007,6 +1077,31 @@ mod tests {
         let entry: id = msg![env; paths objectAtIndex:0u32];
         assert_eq!(ns_string::to_rust_string(env, entry), "entry.txt");
         release(env, paths);
+    }
+
+    #[test]
+    fn phase28_missing_parent_link_creation_returns_error_without_creating_files() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let manager: id = msg_class![env; NSFileManager defaultManager];
+        let path = get_static_str(env, "/tmp/guest-link");
+        let target = get_static_str(env, "target");
+        let out = env.mem.alloc_and_write(nil);
+        for (dest, expected) in [(target, crate::libc::errno::ENOENT), (nil, crate::libc::errno::EINVAL)] {
+            let ok: bool = msg![env; manager createSymbolicLinkAtPath:path withDestinationPath:dest error:out];
+            assert!(!ok);
+            let error = env.mem.read(out);
+            let code: NSInteger = msg![env; error code];
+            assert_eq!(code, expected);
+        }
+        let ok: bool = msg![env; manager createSymbolicLinkAtPath:path withDestinationPath:target error:(MutPtr::<id>::null())];
+        assert!(!ok);
+        env.mem.free(out.cast());
+        () = msg![env; pool drain];
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
     }
 
     #[test]

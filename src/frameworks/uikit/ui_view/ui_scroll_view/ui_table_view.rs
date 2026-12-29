@@ -58,6 +58,7 @@ pub struct UITableViewHostObject {
     row_height: CGFloat,
     section_row_counts: Vec<NSInteger>,
     allows_selection: bool,
+    editing: bool,
     visible_cells: Vec<id>,
     /// Cells retained by the table after leaving the visible hierarchy.
     reusable_cells: Vec<id>,
@@ -83,6 +84,7 @@ impl Default for UITableViewHostObject {
             row_height: 44.0,
             section_row_counts: Vec::new(),
             allows_selection: true,
+            editing: false,
             visible_cells: Vec::new(),
             reusable_cells: Vec::new(),
             selected_index_path: nil,
@@ -108,6 +110,35 @@ fn align_background(env: &mut crate::Environment, table: id) {
     }
 }
 
+// Keep the selection model and the visible cell in sync. Guest setters can
+// synchronously change selection, so resolve the current row after clearing
+// the previous row. Never ask the data source to create an offscreen cell.
+fn sync_selection(env: &mut crate::Environment, table: id, old: id, animated: bool) {
+    let host = env.objc.borrow::<UITableViewHostObject>(table);
+    if host.is_reloading || host.visible_cells.is_empty() {
+        return;
+    }
+    if old != nil {
+        let cell: id = msg![env; table cellForRowAtIndexPath:old];
+        if cell != nil {
+            retain(env, cell);
+            () = msg![env; cell setSelected:false animated:animated];
+            release(env, cell);
+        }
+    }
+    let selected = env.objc.borrow::<UITableViewHostObject>(table).selected_index_path;
+    if selected != nil {
+        retain(env, selected);
+        let cell: id = msg![env; table cellForRowAtIndexPath:selected];
+        if cell != nil && env.objc.borrow::<UITableViewHostObject>(table).selected_index_path == selected {
+            retain(env, cell);
+            () = msg![env; cell setSelected:true animated:animated];
+            release(env, cell);
+        }
+        release(env, selected);
+    }
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -119,6 +150,24 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
 
+- (bool)isEditing {
+    env.objc.borrow::<UITableViewHostObject>(this).editing
+}
+- (())setEditing:(bool)editing {
+    () = msg![env; this setEditing:editing animated:false];
+}
+- (())setEditing:(bool)editing animated:(bool)animated {
+    // State only. Editing controls and row deletion are not rendered yet.
+    let host = env.objc.borrow_mut::<UITableViewHostObject>(this);
+    if host.editing == editing { return; }
+    host.editing = editing;
+    let cells = host.visible_cells.clone();
+    for cell in cells {
+        if !env.objc.borrow::<UITableViewHostObject>(this).visible_cells.contains(&cell) { continue; }
+        if env.objc.borrow::<UITableViewHostObject>(this).editing != editing { break; }
+        () = msg![env; cell setEditing:editing animated:animated];
+    }
+}
 - (id)dataSource {
     env.objc.borrow::<UITableViewHostObject>(this).data_source
 }
@@ -287,6 +336,9 @@ pub const CLASSES: ClassExports = objc_classes! {
                 msg_class![env; NSIndexPath indexPathForRow:row inSection:section];
             let cell: id = msg![env; data_source tableView:this cellForRowAtIndexPath:index_path];
             assert_ne!(cell, nil, "UITableView data source returned a nil cell");
+            if env.objc.borrow::<UITableViewHostObject>(this).editing {
+                () = msg![env; cell setEditing:true animated:false];
+            }
             let frame = CGRect {
                 origin: CGPoint { x: 0.0, y: flat_row as CGFloat * row_height },
                 size: CGSize { width: bounds.size.width, height: row_height },
@@ -323,6 +375,7 @@ pub const CLASSES: ClassExports = objc_classes! {
                                           animated:animated];
         }
     }
+    sync_selection(env, this, nil, false);
     if should_log {
         let counts = env
             .objc
@@ -420,6 +473,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         .get((preceding_rows + row) as usize)
         .copied()
         .unwrap_or(nil)
+}
+
+- (NSInteger)numberOfSections {
+    env.objc.borrow::<UITableViewHostObject>(this).section_row_counts.len() as NSInteger
 }
 
 - (NSInteger)numberOfRowsInSection:(NSInteger)section {
@@ -534,12 +591,13 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
         (old, host.is_reloading)
     };
-    release(env, old);
     if index_path != nil && !is_reloading {
         () = msg![env; this scrollToRowAtIndexPath:index_path
                               atScrollPosition:position
                                       animated:animated];
     }
+    sync_selection(env, this, old, animated);
+    release(env, old);
 }
 - (id)indexPathsForVisibleRows {
     // reloadData mounts a bounded set of equal-height cells across sections.
@@ -575,7 +633,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)indexPathForSelectedRow {
     env.objc.borrow::<UITableViewHostObject>(this).selected_index_path
 }
-- (())deselectRowAtIndexPath:(id)index_path animated:(bool)_animated {
+- (())deselectRowAtIndexPath:(id)index_path animated:(bool)animated {
     let selected = env
         .objc
         .borrow::<UITableViewHostObject>(this)
@@ -589,6 +647,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             host.pending_selection_scroll = None;
             std::mem::replace(&mut host.selected_index_path, nil)
         };
+        sync_selection(env, this, old, animated);
         release(env, old);
     }
 }
@@ -650,6 +709,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         &mut env.objc.borrow_mut::<UITableViewHostObject>(this).selected_index_path,
         selected,
     );
+    sync_selection(env, this, old, false);
     release(env, old);
     let delegate: id = msg![env; this delegate];
     if delegate != nil {
@@ -842,7 +902,62 @@ mod tests {
     }
 
     #[test]
-    fn row_count_query_uses_cached_model_and_rejects_invalid_sections() {
+    fn phase28_table_selection_moves_across_sections_and_clears() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let table: id = msg_class![env; UITableView new];
+        let a: id = msg_class![env; UITableViewCell new];
+        let b: id = msg_class![env; UITableViewCell new];
+        let host = env.objc.borrow_mut::<UITableViewHostObject>(table);
+        host.section_row_counts = vec![1, 0, 1];
+        host.visible_cells = vec![a, b];
+        let first: id = msg_class![env; NSIndexPath indexPathForRow:0i32 inSection:0i32];
+        let next: id = msg_class![env; NSIndexPath indexPathForRow:0i32 inSection:2i32];
+        () = msg![env; table selectRowAtIndexPath:first animated:false scrollPosition:0i32];
+        let selected: bool = msg![env; a isSelected];
+        assert!(selected);
+        () = msg![env; table selectRowAtIndexPath:next animated:false scrollPosition:0i32];
+        () = msg![env; table deselectRowAtIndexPath:first animated:false];
+        let left: bool = msg![env; a isSelected];
+        let right: bool = msg![env; b isSelected];
+        assert!(!left && right);
+        () = msg![env; table deselectRowAtIndexPath:next animated:false];
+        let right: bool = msg![env; b isSelected];
+        assert!(!right);
+        env.objc.borrow_mut::<UITableViewHostObject>(table).visible_cells.clear();
+        for item in [a, b, table, pool] {
+            release(env, item);
+        }
+    }
+
+    #[test]
+    fn phase28_table_editing_starts_off_and_tracks_both_setters() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let table: id = msg_class![env; UITableView new];
+        let cell: id = msg_class![env; UITableViewCell new];
+        env.objc.borrow_mut::<UITableViewHostObject>(table).visible_cells.push(cell);
+        let initial: bool = msg![env; table isEditing];
+        assert!(!initial);
+        () = msg![env; table setEditing:true];
+        let on: bool = msg![env; table isEditing];
+        let cell_on: bool = msg![env; cell isEditing];
+        assert!(on && cell_on);
+        () = msg![env; table setEditing:false animated:true];
+        let off: bool = msg![env; table isEditing];
+        let cell_off: bool = msg![env; cell isEditing];
+        assert!(!off && !cell_off);
+        env.objc.borrow_mut::<UITableViewHostObject>(table).visible_cells.clear();
+        release(env, cell);
+        release(env, table);
+    }
+
+    #[test]
+    fn phase28_row_count_query_uses_cached_model_and_rejects_invalid_sections() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let env = &mut env;
         let stack_size = 0x1000;
@@ -852,6 +967,8 @@ mod tests {
         env.objc
             .borrow_mut::<UITableViewHostObject>(table)
             .section_row_counts = vec![3, 0, 7];
+        let sections: NSInteger = msg![env; table numberOfSections];
+        assert_eq!(sections, 3);
         let first: NSInteger = msg![env; table numberOfRowsInSection:0i32];
         let empty: NSInteger = msg![env; table numberOfRowsInSection:1i32];
         let last: NSInteger = msg![env; table numberOfRowsInSection:2i32];

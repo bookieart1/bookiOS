@@ -18,6 +18,7 @@ use crate::objc::{
     autorelease, id, msg, msg_class, nil, objc_classes, release, retain, ClassExports, HostObject,
     NSZonePtr,
 };
+use crate::frameworks::uikit::ui_geometry::UIEdgeInsets;
 use nibarchive::{NIBArchive, Value, ValueVariant};
 
 struct NIBArchiveDecoderHostObject {
@@ -194,6 +195,19 @@ pub const CLASSES: ClassExports = objc_classes! {
     let y = f32::from_le_bytes(data[5..9].try_into().unwrap());
     log_dbg!("decoded CGPoint {} {}", x, y);
     CGPoint { x, y }
+}
+- (UIEdgeInsets)decodeUIEdgeInsetsForKey:(id)key {
+    let Some(value) = get_value_to_decode_for_key(env, this, key) else {
+        return UIEdgeInsets::default();
+    };
+    let ValueVariant::Data(data) = value.value() else {
+        return UIEdgeInsets::default();
+    };
+    if data.len() != 17 || data[0] != 6 {
+        return UIEdgeInsets::default();
+    }
+    let field = |i: usize| f32::from_le_bytes(data[i..i+4].try_into().unwrap());
+    UIEdgeInsets { top: field(1), left: field(5), bottom: field(9), right: field(13) }
 }
 - (CGRect)decodeCGRectForKey:(id)key { // NSString*
     let val = get_value_to_decode_for_key(env, this, key).unwrap();

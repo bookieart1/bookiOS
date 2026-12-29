@@ -418,7 +418,7 @@ impl ObjC {
             // it gets a handle to one.
             maybe_initialize_class(env, class);
         }
-        let Some(imp) = lookup_imp_for_class(env, class, sel, nil, false) else {
+        let Some(imp) = lookup_imp_for_class(env, class, sel, nil, false, &mut 0) else {
             unimplemented!("Called class_get_method_guest_function on fake class, unimplemented!")
         };
         let guest_function = match imp {

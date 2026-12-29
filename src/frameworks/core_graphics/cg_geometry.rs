@@ -270,10 +270,32 @@ pub const CGRectZero: CGRect = CGRect {
 };
 
 fn CGRectContainsPoint(_env: &mut Environment, rect: CGRect, point: CGPoint) -> bool {
+    // A reflected rectangle occupies the same area as its standardized
+    // form. Preserve the inclusive lower and exclusive upper boundaries.
+    let rect = CGRectStandardize(_env, rect);
     rect.origin.x <= point.x
         && rect.origin.x + rect.size.width > point.x
         && rect.origin.y <= point.y
         && rect.origin.y + rect.size.height > point.y
+}
+
+#[test]
+fn phase28_contains_reflected_rectangles_preserves_half_open_edges() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    for (x, width) in [(2., 8.), (10., -8.)] {
+        for (y, height) in [(-6., 6.), (0., -6.)] {
+            let rect = CGRect { origin: CGPoint { x, y }, size: CGSize { width, height } };
+            for (x, y, hit) in [(2., -6., true), (5., -3., true), (10., -5., false),
+                                (9., 0., false), (1., -5., false), (5., -7., false)] {
+                assert_eq!(CGRectContainsPoint(env, rect, CGPoint { x, y }), hit);
+            }
+        }
+    }
+    let rect = CGRect { origin: CGPoint { x: 0., y: 0. },
+                        size: CGSize { width: 20000., height: -20000. } };
+    assert!(CGRectContainsPoint(env, rect, CGPoint { x: 10239., y: -9974. }));
+    assert!(!CGRectContainsPoint(env, CGRectZero, CGPoint { x: 0., y: 0. }));
+    assert!(!CGRectContainsPoint(env, CGRectNull, CGPoint { x: 0., y: 0. }));
 }
 
 fn CGRectContainsRect(_env: &mut Environment, outer: CGRect, inner: CGRect) -> bool {
@@ -376,6 +398,21 @@ fn CGRectIsNull(_env: &mut Environment, rect: CGRect) -> bool {
     rect == CGRectNull
 }
 
+fn CGRectIsEmpty(_env: &mut Environment, rect: CGRect) -> bool {
+    // Standardization reverses negative extents without changing emptiness.
+    rect == CGRectNull || rect.size.width == 0.0 || rect.size.height == 0.0
+}
+
+#[test]
+fn phase28_empty_rectangle_includes_zero_axes_and_null() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    assert!(CGRectIsEmpty(env, CGRectNull));
+    for (width, height, empty) in [(0., 4., true), (-3., -0., true), (-3., 4., false), (2., 1., false)] {
+        let rect = CGRect { origin: CGPoint { x: 1., y: -1. }, size: CGSize { width, height } };
+        assert_eq!(CGRectIsEmpty(env, rect), empty);
+    }
+}
+
 fn CGRectOffset(_env: &mut Environment, rect: CGRect, dx: CGFloat, dy: CGFloat) -> CGRect {
     assert!(rect != CGRectNull); // TODO
     CGRect {
@@ -456,6 +493,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGSizeEqualToSize(_, _)),
     export_c_func!(CGRectEqualToRect(_, _)),
     export_c_func!(CGRectContainsPoint(_, _)),
+    export_c_func!(CGRectIsEmpty(_)),
     export_c_func!(CGRectContainsRect(_, _)),
     export_c_func!(CGRectIntersectsRect(_, _)),
     export_c_func!(CGRectIntersection(_, _)),

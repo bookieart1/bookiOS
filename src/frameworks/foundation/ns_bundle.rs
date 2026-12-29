@@ -42,6 +42,7 @@ pub const LANG_ID_TO_LANG_PROJ: &[(&str, &[&str])] = &[
 #[derive(Default)]
 pub struct State {
     main_bundle: Option<id>,
+    // Diagnostic only: a short, environment-owned window of packaged resources.
 }
 
 pub struct NSBundleHostObject {
@@ -142,6 +143,25 @@ fn diagnostic_resource_miss(
     );
 }
 
+// Filesystem children live in a randomly seeded hash map. Keep bundle
+// resource enumeration repeatable, including numbered multi-part resources.
+// This is lexical ordering, not a guarantee of localized or numeric sorting.
+fn order_bundle_paths(paths: &mut [String]) {
+    paths.sort_unstable();
+}
+
+#[test]
+fn phase28_bundle_paths_do_not_follow_hash_seed() {
+    let parts = ["stage-0.plist", "stage-1.plist", "stage-2.plist", "stage-3.plist"];
+    for shift in 0..parts.len() {
+        let mut paths = parts.map(String::from);
+        paths.rotate_left(shift);
+        paths.reverse();
+        order_bundle_paths(&mut paths);
+        assert_eq!(paths, parts);
+    }
+}
+
 fn paths_in_directory(env: &mut Environment, extension: id, directory: id) -> id {
     if directory == nil {
         return msg_class![env; NSArray array];
@@ -174,6 +194,7 @@ fn paths_in_directory(env: &mut Environment, extension: id, directory: id) -> id
             log!("Failed to read guest directory {:?}", dir_path);
         }
     }
+    order_bundle_paths(&mut found_paths);
     let array: id = msg_class![env; NSMutableArray new];
     for path in found_paths {
         let path = ns_string::from_rust_string(env, path);
@@ -290,6 +311,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         release(env, this);
         return retain(env, main_bundle);
     }
+
 
     let info_name = ns_string::get_static_str(env, "Info.plist");
     let info_path: id = msg![env; path stringByAppendingPathComponent:info_name];
@@ -719,7 +741,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)allocWithZone:(NSZonePtr)_zone {
     let bundle_path = env.bundle.bundle_path().as_str().to_string();
-    let bundle_path = ns_string::from_rust_string(env, bundle_path);
+    let bundle_path = ns_string::main_bundle_path(env, bundle_path);
     let bundle_identifier = env.bundle.bundle_identifier().to_string();
     let bundle_identifier = ns_string::from_rust_string(env, bundle_identifier);
     let host_object = NSBundleHostObject {
@@ -796,6 +818,7 @@ mod tests {
         let count: NSUInteger = msg![env; info count];
         assert_eq!(count, 0);
     }
+
 
     #[test]
     fn development_255_legacy_bundle_layout_uses_contents_resources() {

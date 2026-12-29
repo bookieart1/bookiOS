@@ -50,8 +50,48 @@ struct NSThreadHostObject {
     cancelled: bool,
     stack_size: NSUInteger,
     tolerate_type_mismatch: bool,
+    before_start: Vec<(id, SEL, id)>,
 }
 impl HostObject for NSThreadHostObject {}
+
+// A caller may post asynchronous work before starting a worker. Keep it
+// with the NSThread until its own run loop can take ownership.
+pub(super) fn queue_before_start(
+    env: &mut Environment,
+    thread: id,
+    target: id,
+    selector: SEL,
+    argument: id,
+) {
+    let host = env.objc.borrow::<NSThreadHostObject>(thread);
+    assert!(!host.finished && !host.execution_retained);
+    retain(env, target);
+    retain(env, argument);
+    env.objc.borrow_mut::<NSThreadHostObject>(thread)
+        .before_start.push((target, selector, argument));
+}
+
+fn transfer_pending(env: &mut Environment, thread: id, destination: Option<ThreadId>) {
+    let pending = std::mem::take(
+        &mut env.objc.borrow_mut::<NSThreadHostObject>(thread).before_start,
+    );
+    if pending.is_empty() {
+        return;
+    }
+    let run_loop = destination.map(|tid| {
+        let class = env.objc.get_known_class("NSRunLoop", &mut env.mem);
+        super::ns_run_loop::run_loop_for_thread(env, class, tid)
+    });
+    for (target, selector, argument) in pending {
+        if let Some(run_loop) = run_loop {
+            super::ns_run_loop::add_perform_request(
+                env, run_loop, target, selector, argument, None, false,
+            );
+        }
+        release(env, argument);
+        release(env, target);
+    }
+}
 
 fn retain_for_execution(env: &mut Environment, thread: id) {
     assert!(!env
@@ -104,6 +144,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         cancelled: false,
         stack_size: Mem::SECONDARY_THREAD_DEFAULT_STACK_SIZE,
         tolerate_type_mismatch: false,
+        before_start: Vec::new(),
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -208,6 +249,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     let pthread = env.mem.read(thread_ptr);
     assert!(!State::get(env).ns_threads.contains_key(&pthread));
     State::get(env).ns_threads.insert(pthread, this);
+    let tid = thread_id_for_pthread(env, pthread).unwrap();
+    transfer_pending(env, this, Some(tid));
 
     env.framework_state.foundation.ns_thread.is_multi_threaded = true;
     // TODO: post NSWillBecomeMultiThreadedNotification
@@ -304,6 +347,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             host_object.thread_dictionary,
         )
     };
+    transfer_pending(env, this, None);
     // A thread that was initialized but never started still owns its target
     // and argument. finish_ns_thread clears both before releasing them.
     release(env, target);
@@ -412,6 +456,36 @@ pub fn detach_new_thread_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_prestart_requests_transfer_once_or_release_on_abandon() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let target: id = msg_class![env; NSObject new];
+        let arg: id = msg_class![env; NSObject new];
+        let sel = env.objc.register_host_selector("isEqual:".into(), &mut env.mem);
+        for start in [false, true] {
+            let thread: id = msg_class![env; NSThread new];
+            queue_before_start(env, thread, target, sel, arg);
+            queue_before_start(env, thread, arg, sel, target);
+            let pending = &env.objc.borrow::<NSThreadHostObject>(thread).before_start;
+            assert_eq!((pending[0].0, pending[1].0), (target, arg));
+            if start {
+                let tid = env.current_thread;
+                transfer_pending(env, thread, Some(tid));
+                transfer_pending(env, thread, Some(tid));
+                let run_loop: id = msg_class![env; NSRunLoop currentRunLoop];
+                assert_eq!(env.objc.get_refcount(target).get(), 3);
+                () = msg![env; run_loop cancelPerformSelectorsWithTarget:target];
+                () = msg![env; run_loop cancelPerformSelectorsWithTarget:arg];
+            }
+            release(env, thread);
+            assert_eq!(env.objc.get_refcount(target).get(), 1);
+            assert_eq!(env.objc.get_refcount(arg).get(), 1);
+        }
+        release(env, target);
+        release(env, arg);
+    }
 
     #[test]
     fn execution_lifetime_retain_survives_creator_release() {

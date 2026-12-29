@@ -174,6 +174,7 @@ pub(crate) fn construct_object_members(env: &mut Environment, obj: id, mut class
             if result == nil {
                 destroy_members(env, obj, dtors);
                 assert!(env.objc.decrement_refcount(obj, env.current_thread, 0, 0));
+                objc_removeAssociatedObjects(env, obj);
                 env.objc.dealloc_object(obj, &mut env.mem);
                 return nil;
             }
@@ -191,6 +192,7 @@ pub(crate) fn construct_object_members(env: &mut Environment, obj: id, mut class
 
 /// Main type holding Objective-C runtime state.
 pub struct ObjC {
+    associations: HashMap<id, HashMap<u32, (id, u32)>>,
     // For participating NSObject, UIView, UIScrollView and UIViewController allocation paths.
     // Keep only those destructors whose class finished constructing.
     member_dtors: HashMap<id, Vec<(crate::abi::GuestFunction, SEL)>>,
@@ -241,11 +243,13 @@ pub struct ObjC {
 
     /// Stable legacy Blocks ABI class markers exported by libobjc.
     block_markers: [Class; 3],
+    byref_owners: HashMap<u32, u32>,
 }
 
 impl ObjC {
     pub fn new() -> ObjC {
         ObjC {
+            associations: HashMap::new(),
             member_dtors: HashMap::new(),
             selectors: HashMap::new(),
             objects: HashMap::new(),
@@ -260,6 +264,7 @@ impl ObjC {
             class_name_cstrings: HashMap::new(),
             message_type_info: None,
             block_markers: [nil; 3],
+            byref_owners: HashMap::new(),
         }
     }
 
@@ -274,6 +279,10 @@ impl ObjC {
             .or_default();
         *occurrence = occurrence.saturating_add(1);
         *occurrence
+    }
+
+    pub(crate) fn is_block_marker(&self, class: Class) -> bool {
+        self.block_markers.contains(&class)
     }
 
     pub(crate) fn block_marker(&self, index: usize) -> Class {
@@ -328,12 +337,29 @@ const CONSTANTS: ConstantExports = &[
 
 fn export_block_marker(env: &mut Environment, requested: usize) -> ConstVoidPtr {
     if env.objc.block_marker(0) == nil {
-        for index in 0..3 {
-            let marker = env.mem.alloc_and_write(0u8).cast();
+        for (index, name) in ["__NSStackBlock__", "__NSGlobalBlock__", "__NSMallocBlock__"]
+            .into_iter().enumerate()
+        {
+            let marker = env.objc.get_known_class(name, &mut env.mem);
             env.objc.set_block_marker(index, marker);
         }
     }
     env.objc.block_marker(requested).cast().cast_const()
+}
+
+#[test]
+fn phase28_block_classes_support_inherited_signature_lookup() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let marker = export_block_marker(env, 1);
+    let block: id = env.mem.alloc_and_write(marker).cast();
+    let selector = env.objc.lookup_selector("self").unwrap();
+    let sig: id = msg![env; block methodSignatureForSelector:selector];
+    assert_ne!(sig, nil);
+    let same: id = msg![env; block self];
+    assert_eq!(same, block);
+    env.mem.free(block.cast());
+    release(env, pool);
 }
 
 fn export_stack_block_marker(env: &mut Environment) -> ConstVoidPtr {
@@ -348,6 +374,78 @@ fn export_malloc_block_marker(env: &mut Environment) -> ConstVoidPtr {
     export_block_marker(env, 2)
 }
 
+// A __block variable lives in one forwarding cell shared by the original
+// stack scope and every escaping copy. Legacy 32-bit layout: isa, forwarding,
+// flags, size, optional keep/destroy helpers, then the captured payload.
+const BYREF_HELPERS: u32 = 1 << 25;
+const BYREF_HEAP: u32 = 1 << 24;
+
+fn copy_byref(env: &mut Environment, object: ConstVoidPtr) -> ConstVoidPtr {
+    use crate::abi::CallFromHost;
+    let src = object.cast_mut().cast::<u32>();
+    let current = env.mem.read(src + 1);
+    if let Some(count) = env.objc.byref_owners.get_mut(&current) {
+        *count = count.checked_add(1).unwrap();
+        return ConstVoidPtr::from_bits(current);
+    }
+    assert_eq!(current, object.to_bits(), "invalid byref forwarding cell");
+    let flags = env.mem.read(src + 2);
+    let size = env.mem.read(src + 3);
+    let helpers = flags & BYREF_HELPERS != 0;
+    assert!(size >= if helpers { 24 } else { 16 });
+    let bytes = env.mem.bytes_at(object.cast(), size).to_vec();
+    let cell = env.mem.alloc(size).cast::<u32>();
+    env.mem.bytes_at_mut(cell.cast(), size).copy_from_slice(&bytes);
+    env.mem.write(cell + 1, cell.to_bits());
+    env.mem.write(cell + 2, flags | BYREF_HEAP);
+    env.mem.write(src + 1, cell.to_bits());
+    env.objc.byref_owners.insert(cell.to_bits(), 2);
+    if helpers {
+        let keep = GuestFunction::from_addr_with_thumb_bit(env.mem.read(src + 4));
+        () = keep.call_from_host(env, (cell.cast_void(), object));
+    }
+    cell.cast_const().cast()
+}
+
+fn dispose_byref(env: &mut Environment, object: ConstVoidPtr) {
+    use crate::abi::CallFromHost;
+    let current = env.mem.read(object.cast::<u32>() + 1);
+    let Some(count) = env.objc.byref_owners.get_mut(&current) else {
+        // A stack-only block never escaped.
+        return;
+    };
+    *count -= 1;
+    if *count != 0 { return; }
+    env.objc.byref_owners.remove(&current);
+    let cell = MutPtr::<u32>::from_bits(current);
+    if env.mem.read(cell + 2) & BYREF_HELPERS != 0 {
+        let destroy = GuestFunction::from_addr_with_thumb_bit(env.mem.read(cell + 5));
+        () = destroy.call_from_host(env, (cell.cast_void(),));
+    }
+    env.mem.free(cell.cast_void());
+}
+
+#[test]
+fn phase28_escaping_byref_shares_forwarding_and_outlives_stack() {
+    let env = &mut Environment::new_fake_for_test();
+    let stack = env.mem.alloc(20).cast::<u32>();
+    for (i, word) in [0, stack.to_bits(), 0, 20, 17].into_iter().enumerate() {
+        env.mem.write(stack + i as u32, word);
+    }
+    let src = stack.cast_const().cast();
+    let first = copy_byref(env, src);
+    assert_ne!(first, src);
+    assert_eq!(env.mem.read(stack + 1), first.to_bits());
+    assert_eq!(copy_byref(env, first), first);
+    dispose_byref(env, src);
+    env.mem.free(stack.cast_void());
+    assert_eq!(env.mem.read(first.cast::<u32>() + 4), 17);
+    dispose_byref(env, first);
+    assert_eq!(env.objc.byref_owners[&first.to_bits()], 1);
+    dispose_byref(env, first);
+    assert!(env.objc.byref_owners.is_empty());
+}
+
 /// Block support is iOS 4+, but it seems like Block Runtime Helpers
 /// could still be called on even if minimal iOS version is set to 3.x?
 ///
@@ -358,9 +456,11 @@ fn _Block_object_assign(
     object: ConstVoidPtr,
     flags: i32,
 ) {
-    // The low byte describes the captured field. Full block/byref copying is
-    // still TODO, but storing the captured pointer is enough for stack blocks
-    // that do not escape. Objective-C objects need the normal retain balance.
+    if flags & 0xf == 8 && !object.is_null() {
+        let cell = copy_byref(env, object);
+        env.mem.write(dest, cell);
+        return;
+    }
     const BLOCK_FIELD_IS_OBJECT: i32 = 3;
     let kind = flags & 0xff;
     if kind == BLOCK_FIELD_IS_OBJECT && !object.is_null() {
@@ -376,6 +476,10 @@ fn _Block_object_assign(
 }
 
 fn _Block_object_dispose(env: &mut Environment, object: ConstVoidPtr, flags: i32) {
+    if flags & 0xf == 8 && !object.is_null() {
+        dispose_byref(env, object);
+        return;
+    }
     const BLOCK_FIELD_IS_OBJECT: i32 = 3;
     let kind = flags & 0xff;
     if kind == BLOCK_FIELD_IS_OBJECT && !object.is_null() {
@@ -432,6 +536,51 @@ fn class_createInstance(env: &mut Environment, class: Class, extra_bytes: GuestU
     )
 }
 
+// Association keys are pointer identities, never strings. Do not hold a
+// table borrow across guest calls, including release of a displaced value.
+fn objc_setAssociatedObject(env: &mut Environment, owner: id, key: ConstVoidPtr, value: id, policy: u32) {
+    if owner == nil { return; }
+    let key = key.to_bits();
+    let old = if value == nil {
+        let Some(entries) = env.objc.associations.get_mut(&owner) else { return };
+        let old = entries.remove(&key);
+        if entries.is_empty() {
+            env.objc.associations.remove(&owner);
+        }
+        old
+    } else {
+        let held: id = match policy {
+            0 => value,
+            1 | 0x301 => retain(env, value),
+            3 | 0x303 => msg![env; value copy],
+            _ => panic!("unsupported association policy {policy:#x}"),
+        };
+        env.objc.associations.entry(owner).or_default().insert(key, (held, policy))
+    };
+    if let Some((previous, policy)) = old {
+        if policy != 0 { release(env, previous); }
+    }
+}
+
+fn objc_getAssociatedObject(env: &mut Environment, owner: id, key: ConstVoidPtr) -> id {
+    let Some(&(value, policy)) = env.objc.associations.get(&owner)
+        .and_then(|entries| entries.get(&key.to_bits())) else { return nil };
+    if policy & 0x300 != 0 {
+        let held = retain(env, value);
+        autorelease(env, held)
+    } else {
+        value
+    }
+}
+
+pub(crate) fn objc_removeAssociatedObjects(env: &mut Environment, owner: id) {
+    if let Some(entries) = env.objc.associations.remove(&owner) {
+        for (value, policy) in entries.into_values() {
+            if policy != 0 { release(env, value); }
+        }
+    }
+}
+
 fn objc_autoreleasePoolPush(env: &mut Environment) -> id {
     msg_class![env; NSAutoreleasePool new]
 }
@@ -479,6 +628,9 @@ const FUNCTIONS: FunctionExports = &[
     export_c_func!(objc_msgSendSuper2_stret(_, _, _)),
     export_c_func!(objc_getClass(_)),
     export_c_func!(objc_getMetaClass(_)),
+    export_c_func!(objc_setAssociatedObject(_, _, _, _)),
+    export_c_func!(objc_getAssociatedObject(_, _)),
+    export_c_func!(objc_removeAssociatedObjects(_)),
     export_c_func!(objc_getProperty(_, _, _, _)),
     export_c_func!(objc_setProperty(_, _, _, _, _, _)),
     export_c_func!(objc_copyStruct(_, _, _, _, _)),
@@ -505,6 +657,51 @@ mod dev_239_tests {
     use super::*;
     use crate::objc::classes::InitializationStatus;
     use crate::objc::release;
+
+    #[test]
+    fn phase28_associations_end_on_direct_host_teardown() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let owner: id = msg_class![env; NSMutableArray new];
+        let value: id = msg_class![env; NSObject new];
+        let key = ConstVoidPtr::from_bits(7);
+        objc_setAssociatedObject(env, owner, key, value, 1);
+        release(env, owner);
+        assert_eq!(objc_getAssociatedObject(env, owner, key), nil);
+        assert_eq!(env.objc.get_refcount(value).get(), 1);
+        release(env, value);
+    }
+
+    #[test]
+    fn phase28_association_identity_replacement_and_release() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool = objc_autoreleasePoolPush(env);
+        let owner: id = msg_class![env; NSObject new];
+        let value: id = msg_class![env; NSMutableArray new];
+        let a = ConstVoidPtr::from_bits(0x1234);
+        let b = ConstVoidPtr::from_bits(0x1235);
+        objc_setAssociatedObject(env, owner, a, value, 0);
+        assert_eq!(env.objc.get_refcount(value).get(), 1);
+        assert_eq!(objc_getAssociatedObject(env, value, a), nil);
+        objc_setAssociatedObject(env, owner, b, value, 3);
+        let copy = objc_getAssociatedObject(env, owner, b);
+        assert_ne!(copy, value);
+        assert_ne!(copy, nil);
+        objc_setAssociatedObject(env, owner, a, value, 1);
+        objc_setAssociatedObject(env, owner, a, value, 1);
+        assert_eq!(objc_getAssociatedObject(env, owner, a), value);
+        assert_eq!(env.objc.get_refcount(value).get(), 2);
+        objc_setAssociatedObject(env, owner, a, nil, 0);
+        assert_eq!(env.objc.get_refcount(value).get(), 1);
+        objc_removeAssociatedObjects(env, owner);
+        assert_eq!(objc_getAssociatedObject(env, owner, b), nil);
+        objc_setAssociatedObject(env, owner, a, value, 0x301);
+        assert_eq!(objc_getAssociatedObject(env, owner, a), value);
+        release(env, owner);
+        assert!(!env.objc.associations.contains_key(&owner));
+        objc_autoreleasePoolPop(env, pool);
+        assert_eq!(env.objc.get_refcount(value).get(), 1);
+        release(env, value);
+    }
 
     #[test]
     fn development_255_arc_autorelease_pool_entry_points_are_exported() {
@@ -624,3 +821,6 @@ mod dev_239_tests {
         release(&mut env, object);
     }
 }
+
+// Private Foundation arrays can serve enumeration from their backing storage
+// only when both primitive accessors are still local host implementations.

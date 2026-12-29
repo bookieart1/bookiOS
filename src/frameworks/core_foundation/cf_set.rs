@@ -8,6 +8,8 @@
 
 use super::cf_allocator::{kCFAllocatorDefault, CFAllocatorRef};
 use super::{CFIndex, CFTypeRef};
+use crate::frameworks::foundation::ns_set::{is_foundation_set, borrowed_members};
+use crate::objc::msg;
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::frameworks::foundation::ns_dictionary::CFDictionaryKeyCallBacks as SetCallbacks;
 use crate::mem::{ConstPtr, ConstVoidPtr, MutPtr};
@@ -51,6 +53,10 @@ fn CFSetCreateMutable(
 }
 
 fn CFSetAddValue(env: &mut Environment, set: CFTypeRef, value: ConstVoidPtr) {
+    if is_foundation_set(env, set) {
+        let object: crate::objc::id = value.cast_mut().cast();
+        () = msg![env; set addObject:object]; return;
+    }
     let host = env.objc.borrow_mut::<PointerSet>(set);
     if !host.values.contains(&value) {
         assert!(host.capacity == 0 || host.values.len() < host.capacity, "CFSet capacity exceeded");
@@ -59,22 +65,46 @@ fn CFSetAddValue(env: &mut Environment, set: CFTypeRef, value: ConstVoidPtr) {
 }
 
 fn CFSetContainsValue(env: &mut Environment, set: CFTypeRef, value: ConstVoidPtr) -> bool {
+    if is_foundation_set(env, set) {
+        let object: crate::objc::id = value.cast_mut().cast();
+        return msg![env; set containsObject:object];
+    }
     env.objc.borrow::<PointerSet>(set).values.contains(&value)
 }
 
 fn CFSetRemoveValue(env: &mut Environment, set: CFTypeRef, value: ConstVoidPtr) {
+    if is_foundation_set(env, set) {
+        let object: crate::objc::id = value.cast_mut().cast();
+        () = msg![env; set removeObject:object]; return;
+    }
     env.objc.borrow_mut::<PointerSet>(set).values.remove(&value);
 }
 
 fn CFSetRemoveAllValues(env: &mut Environment, set: CFTypeRef) {
+    if is_foundation_set(env, set) {
+        () = msg![env; set removeAllObjects]; return;
+    }
     env.objc.borrow_mut::<PointerSet>(set).values.clear();
 }
 
 fn CFSetGetCount(env: &mut Environment, set: CFTypeRef) -> CFIndex {
+    if is_foundation_set(env, set) {
+        let count: u32 = msg![env; set count]; return count.try_into().unwrap();
+    }
     env.objc.borrow::<PointerSet>(set).values.len().try_into().unwrap()
 }
 
 fn CFSetGetValues(env: &mut Environment, set: CFTypeRef, out: MutPtr<ConstVoidPtr>) {
+    if is_foundation_set(env, set) {
+        let items = borrowed_members(env, set);
+        if items.is_empty() { return; }
+        let len = u32::try_from(items.len()).unwrap();
+        let _ = env.mem.bytes_at(out.cast_const().cast(), len.checked_mul(4).unwrap());
+        for (i, item) in items.into_iter().enumerate() {
+            env.mem.write(out + i as u32, item.cast_const().cast());
+        }
+        return;
+    }
     let values = &env.objc.borrow::<PointerSet>(set).values;
     if values.is_empty() { return; }
     let len: u32 = values.len().try_into().unwrap();
@@ -99,6 +129,36 @@ mod tests {
     use super::*;
     use crate::objc::{id, msg, msg_class};
     use crate::frameworks::core_foundation::{CFRelease, CFRetain};
+
+    #[test]
+    fn phase28_cf_set_bridges_foundation_equality_and_borrowed_values() {
+        use crate::frameworks::foundation::ns_string;
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stored = ns_string::from_rust_string(env, "scores".into());
+        let equal = ns_string::from_rust_string(env, "scores".into());
+        let a: id = msg_class![env; NSSet setWithObject:stored];
+        let b: id = msg_class![env; NSMutableSet new];
+        let ptr: ConstVoidPtr = stored.cast_const().cast();
+        let other: ConstVoidPtr = equal.cast_const().cast();
+        CFSetAddValue(env,b,ptr);
+        let buf = env.mem.alloc(4).cast();
+        for set in [a,b] {
+            assert_eq!(CFSetGetCount(env,set),1);
+            assert!(CFSetContainsValue(env,set,other));
+            let before = env.objc.get_refcount(stored);
+            CFSetGetValues(env,set,buf);
+            assert_eq!(env.mem.read(buf),ptr);
+            assert_eq!(env.objc.get_refcount(stored),before);
+        }
+        CFSetRemoveValue(env,b,other);
+        assert_eq!(CFSetGetCount(env,b),0);
+        CFSetAddValue(env,b,other);
+        CFSetRemoveAllValues(env,b);
+        assert_eq!(CFSetGetCount(env,b),0);
+        assert_eq!(CFSetGetCount(env,a),1);
+        env.mem.free(buf.cast());
+        for item in [b,stored,equal] { CFRelease(env,item); }
+    }
 
     #[test]
     #[should_panic(expected = "custom CFSet callbacks unsupported")]

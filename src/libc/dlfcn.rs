@@ -13,9 +13,44 @@ use crate::Environment;
 use std::collections::HashMap;
 
 const RTLD_DEFAULT: MutVoidPtr = Ptr::from_bits(-2 as _);
+const RTLD_SELF: MutVoidPtr = Ptr::from_bits(-3 as _);
+
+// Search the calling image before its linked guest libraries. Never
+// reinterpret the special handle as a guest path or search unrelated images.
+fn self_export(bins: &[crate::mach_o::MachO], lr: u32, symbol: &str) -> Option<u32> {
+    let pc = (lr & !1).checked_sub(1)?;
+    let caller = bins.iter().find(|b| b.text_segment_base.is_some_and(|base|
+        base <= pc && pc < b.last_segment_end))?;
+    caller.exported_symbols.get(symbol).copied().or_else(|| {
+        caller.dynamic_libraries.iter().find_map(|path| {
+            let name = path.rsplit('/').next()?;
+            bins.iter().find(|b| b.name == name || &b.name == path)?
+                .exported_symbols.get(symbol).copied()
+        })
+    })
+}
+
+#[test]
+fn phase28_self_export_respects_caller_and_link_order() {
+    let image = |name: &str, base: u32, addr: u32| crate::mach_o::MachO {
+        name: name.into(), text_segment_base: Some(base), last_segment_end: base+256,
+        dynamic_libraries: vec![], sections: vec![], external_relocations: vec![],
+        weak_imports: Default::default(), entry_point_pc: None,
+        exported_symbols: HashMap::from([("_f".into(), addr)]),
+    };
+    let mut bins = [image("other",256,257), image("caller",512,513), image("dep",768,769)];
+    bins[1].dynamic_libraries.push("/usr/lib/dep".into());
+    assert_eq!(self_export(&bins, 535, "_f"), Some(513));
+    bins[1].exported_symbols.clear();
+    assert_eq!(self_export(&bins, 535, "_f"), Some(769));
+    bins[1].dynamic_libraries.clear();
+    assert_eq!(self_export(&bins, 535, "_f"), None);
+    assert_eq!(self_export(&bins, 0, "_f"), None);
+}
 
 #[derive(Default)]
 pub struct State {
+    pending_errors: HashMap<usize, String>,
     /// C strings returned by `dladdr()`, which the caller doesn't free, so
     /// that each one is only allocated once.
     dladdr_strings: HashMap<String, ConstPtr<u8>>,
@@ -46,11 +81,16 @@ fn is_known_library(path: &str) -> bool {
 }
 
 fn dlopen(env: &mut Environment, path: ConstPtr<u8>, _mode: i32) -> MutVoidPtr {
+    env.libc_state.dlfcn.pending_errors.remove(&env.current_thread);
     if path.is_null() {
         return RTLD_DEFAULT;
     }
     // TODO: dlopen() support for real dynamic libraries.
-    assert!(is_known_library(env.mem.cstr_at_utf8(path).unwrap()));
+    let name = env.mem.cstr_at_utf8(path).unwrap();
+    if !is_known_library(name) {
+        env.libc_state.dlfcn.pending_errors.insert(env.current_thread, format!("dlopen({name}): image not found"));
+        return Ptr::null();
+    }
     // For convenience, use the path as the handle.
     // TODO: Find out whether the handle is truly opaque on iPhone OS, and if
     // not, where it points.
@@ -58,11 +98,17 @@ fn dlopen(env: &mut Environment, path: ConstPtr<u8>, _mode: i32) -> MutVoidPtr {
 }
 
 fn dlsym(env: &mut Environment, handle: MutVoidPtr, symbol: ConstPtr<u8>) -> MutVoidPtr {
+    env.libc_state.dlfcn.pending_errors.remove(&env.current_thread);
     assert!(
-        handle == RTLD_DEFAULT || is_known_library(env.mem.cstr_at_utf8(handle.cast()).unwrap())
+        handle == RTLD_DEFAULT || handle == RTLD_SELF || is_known_library(env.mem.cstr_at_utf8(handle.cast()).unwrap())
     );
     // For some reason, the symbols passed to dlsym() don't have the leading _.
     let symbol = format!("_{}", env.mem.cstr_at_utf8(symbol).unwrap());
+    if handle == RTLD_SELF {
+        if let Some(addr) = self_export(&env.bins, env.cpu.regs()[Cpu::LR], &symbol) {
+            return Ptr::from_bits(addr);
+        }
+    }
 
     // RTLD_DEFAULT searches the process-wide symbol scope. That includes the
     // main executable and its loaded guest dylibs, not only the iPhone OS
@@ -93,6 +139,7 @@ fn dlsym(env: &mut Environment, handle: MutVoidPtr, symbol: ConstPtr<u8>) -> Mut
     {
         Ok(addr) => addr,
         Err(()) => {
+            env.libc_state.dlfcn.pending_errors.insert(env.current_thread, format!("dlsym: symbol not found: {symbol}"));
             // dlsym is commonly used to probe for optional functionality. Its
             // documented failure result is NULL, allowing the caller to fall
             // back or disable that feature rather than crashing the process.
@@ -133,6 +180,22 @@ fn dlsym(env: &mut Environment, handle: MutVoidPtr, symbol: ConstPtr<u8>) -> Mut
         }
     };
     Ptr::from_bits(addr.addr_with_thumb_bit())
+}
+
+fn dlerror(env: &mut Environment) -> ConstPtr<u8> {
+    match env.libc_state.dlfcn.pending_errors.remove(&env.current_thread) {
+        Some(message) => dladdr_string(env, message),
+        None => Ptr::null(),
+    }
+}
+
+#[test]
+fn phase28_dlerror_is_per_guest_thread_and_consumed_once() {
+    let mut state = State::default();
+    state.pending_errors.insert(0, "missing".into());
+    assert_eq!(state.pending_errors.remove(&1), None);
+    assert_eq!(state.pending_errors.remove(&0).as_deref(), Some("missing"));
+    assert_eq!(state.pending_errors.remove(&0), None);
 }
 
 /// Get a C string for `dladdr()` to return, allocating it the first time.
@@ -196,6 +259,7 @@ fn dladdr(env: &mut Environment, addr: ConstVoidPtr, info: MutPtr<Dl_info>) -> i
 }
 
 fn dlclose(env: &mut Environment, handle: MutVoidPtr) -> i32 {
+    env.libc_state.dlfcn.pending_errors.remove(&env.current_thread);
     assert!(
         handle == RTLD_DEFAULT || is_known_library(env.mem.cstr_at_utf8(handle.cast()).unwrap())
     );
@@ -271,6 +335,7 @@ fn _dyld_register_func_for_remove_image(env: &mut Environment, callback: GuestFu
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(dlopen(_, _)),
     export_c_func!(dlsym(_, _)),
+    export_c_func!(dlerror()),
     export_c_func!(dlclose(_)),
     export_c_func!(dladdr(_, _)),
     export_c_func!(_dyld_get_image_header(_)),

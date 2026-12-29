@@ -99,6 +99,7 @@ struct MPMoviePlayerControllerHostObject {
     view: id,
     // UIView *, made when first asked for
     background_view: id,
+    modal_owner: id, // weak, cleared by MovieViewController dealloc
 }
 impl HostObject for MPMoviePlayerControllerHostObject {}
 
@@ -126,6 +127,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         repeat_mode: MPMovieRepeatModeNone,
         view: nil,
         background_view: nil,
+        modal_owner: nil,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -352,6 +354,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
     env.objc.borrow_mut::<MovieViewController>(controller).player = player;
+    env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(player).modal_owner = controller;
     controller
 }
 
@@ -371,6 +374,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dealloc {
     let player = env.objc.borrow::<MovieViewController>(this).player;
+    if player != nil {
+        env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(player).modal_owner = nil;
+    }
     release(env, player);
     msg_super![env; this dealloc]
 }
@@ -399,6 +405,20 @@ pub(super) fn handle_players(env: &mut Environment) {
         retain(env, object);
     }
     for (name_str, object) in notifs_to_run {
+        // A movie presented through a controller has a finite modal
+        // lifetime. Tear it down before guest observers start another intro.
+        // Inline players and controllers dismissed early are independent.
+        if name_str == MPMoviePlayerPlaybackDidFinishNotification &&
+            State::get(env).active_player == Some(object) {
+            let owner = env.objc.borrow::<MPMoviePlayerControllerHostObject>(object).modal_owner;
+            if owner != nil {
+                let parent: id = msg![env; owner parentViewController];
+                let current: id = msg![env; parent modalViewController];
+                if parent != nil && current == owner {
+                    () = msg![env; parent dismissMoviePlayerViewControllerAnimated];
+                }
+            }
+        }
         let name = ns_string::get_static_str(env, name_str);
         let center: id = msg_class![env; NSNotificationCenter defaultCenter];
         // TODO: should there be some user info attached?
@@ -435,6 +455,48 @@ mod tests {
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);
 
+    }
+
+    #[test]
+    fn phase28_movie_modal_ignores_non_movie_and_unrelated_dismissals() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let parent: id = msg_class![env; UIViewController alloc];
+        let ordinary: id = msg_class![env; UIViewController alloc];
+        () = msg![env; parent presentMoviePlayerViewControllerAnimated:ordinary];
+        () = msg![env; parent dismissMoviePlayerViewControllerAnimated];
+        let shown: id = msg![env; parent modalViewController];
+        assert_eq!(shown, nil);
+        assert!(State::get(env).active_player.is_none());
+        release(env, ordinary);
+        release(env, parent);
+        release(env, pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
+    fn phase28_movie_owner_expires_while_player_retained() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let path = ns_string::get_static_str(env, "/intro.mov");
+        let url: id = msg_class![env; NSURL fileURLWithPath:path];
+        let c: id = msg_class![env; MPMoviePlayerViewController alloc];
+        let c: id = msg![env; c initWithContentURL:url];
+        let a: id = msg![env; c moviePlayer];
+        retain(env,a);
+        assert_eq!(env.objc.borrow::<MPMoviePlayerControllerHostObject>(a).modal_owner, c);
+        release(env,c);
+        assert_eq!(env.objc.borrow::<MPMoviePlayerControllerHostObject>(a).modal_owner, nil);
+        release(env,a);
+        assert!(State::get(env).pending_notifications.is_empty());
+        release(env,pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
     }
 
     #[test]

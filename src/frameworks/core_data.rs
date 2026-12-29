@@ -5,26 +5,47 @@
  */
 //! The Core Data framework.
 //!
-//! Only class identity is modeled initially. This is enough for inherited
+//! Class identity and public string constants are modeled. This is enough for inherited
 //! NSObject allocation to behave correctly while keeping every unsupported
 //! persistence operation visible instead of pretending that a store exists.
 
-use crate::dyld::HostDylib;
+use crate::dyld::{ConstantExports, HostConstant, HostDylib};
 use crate::objc::{objc_classes, ClassExports};
 
 pub const DYLIB: HostDylib = HostDylib {
     path: "/System/Library/Frameworks/CoreData.framework/CoreData",
     aliases: &[],
     class_exports: &[CLASSES],
-    constant_exports: &[],
+    constant_exports: &[CONSTANTS],
     function_exports: &[],
 };
+
+const CONSTANTS: ConstantExports = &[
+    ("_NSSQLiteStoreType", HostConstant::NSString("SQLite")),
+    ("_NSBinaryStoreType", HostConstant::NSString("Binary")),
+    ("_NSInMemoryStoreType", HostConstant::NSString("InMemory")),
+    (
+        "_NSInferMappingModelAutomaticallyOption",
+        HostConstant::NSString("NSInferMappingModelAutomaticallyOption"),
+    ),
+    (
+        "_NSMigratePersistentStoresAutomaticallyOption",
+        HostConstant::NSString("NSMigratePersistentStoresAutomaticallyOption"),
+    ),
+    (
+        "_NSManagedObjectContextDidSaveNotification",
+        HostConstant::NSString("NSManagedObjectContextDidSaveNotification"),
+    ),
+];
 
 const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
 
 @implementation NSPersistentStoreCoordinator: NSObject
+@end
+
+@implementation NSManagedObject: NSObject
 @end
 
 @implementation NSManagedObjectModel: NSObject
@@ -44,6 +65,23 @@ mod tests {
         let object: id = msg_class![env; NSPersistentStoreCoordinator new];
         assert!(!object.is_null());
         release(env, object);
+    }
+
+    #[test]
+    fn phase28_core_data_class_and_distinct_migration_keys() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let class: id = msg_class![env; NSManagedObject class];
+        assert!(!class.is_null());
+        let mut keys = std::collections::HashSet::new();
+        for &(symbol, ref value) in super::CONSTANTS {
+            if symbol.ends_with("Option") {
+                let super::HostConstant::NSString(name) = value else { panic!() };
+                assert_eq!(&symbol[1..], *name);
+                assert!(keys.insert(*name));
+            }
+        }
+        assert_eq!(keys.len(), 2);
     }
 
     #[test]

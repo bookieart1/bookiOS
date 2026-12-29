@@ -16,6 +16,7 @@ use crate::dyld::{ConstantExports, HostConstant};
 use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::{NSInteger, NSUInteger};
 use crate::frameworks::uikit::ui_geometry::{
+    UIEdgeInsets, UIEdgeInsetsFromString,
     CGPointFromString, CGRectFromString, CGSizeFromString,
 };
 use crate::mem::{ConstPtr, ConstVoidPtr, GuestUSize, MutPtr, MutVoidPtr};
@@ -291,6 +292,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (CGSize)decodeCGSizeForKey:(id)key { // NSString*
     let string: id = msg![env; this decodeObjectForKey:key];
     CGSizeFromString(env, string)
+}
+- (UIEdgeInsets)decodeUIEdgeInsetsForKey:(id)key {
+    let string: id = msg![env; this decodeObjectForKey:key];
+    UIEdgeInsetsFromString(env, string)
 }
 - (CGRect)decodeCGRectForKey:(id)key { // NSString*
     let string: id = msg![env; this decodeObjectForKey:key];
