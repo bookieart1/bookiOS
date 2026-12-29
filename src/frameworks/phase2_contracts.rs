@@ -793,6 +793,10 @@ fn phase8_coders_report_keyed_support_and_round_trip_a_named_value() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Live SDL window needs the macOS main thread. Covered by the Windows graphics suite."
+)]
 fn phase28_signed_byte_vertex_triangle() {
     use crate::gles::gles11_raw::*;
     let mut env = guest();
@@ -838,6 +842,10 @@ fn phase28_signed_byte_vertex_triangle() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Live SDL window needs the macOS main thread. Covered by the Windows graphics suite."
+)]
 fn phase28_oes_read_format_matches_actual_readback() {
     use crate::gles::gles11_raw::*;
     let mut env = guest();
