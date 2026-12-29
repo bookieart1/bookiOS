@@ -667,6 +667,74 @@ impl MixerState {
     }
 }
 
+#[cfg(test)]
+mod phase28_mixer {
+    use super::*;
+
+    fn fixture(channels: u32, clips: &[&[f32]]) -> MixerState {
+        let mut mixer = MixerState::new();
+        let mut ctx = ContextState::default();
+        let mut src = Source::default();
+        for (idx, samples) in clips.iter().enumerate() {
+            let id = idx as u32 + 1;
+            ctx.buffers.insert(id, Buffer {
+                samples: samples.to_vec(),
+                channels,
+                sample_rate: 44100,
+                bits: 16,
+            });
+            src.queue.push_back(id);
+        }
+        if clips.len() == 1 {
+            src.is_static = true;
+            src.static_buffer = 1;
+        }
+        src.play();
+        ctx.sources.insert(1, src);
+        mixer.contexts.insert(1, ctx);
+        mixer
+    }
+
+    fn source(mixer: &mut MixerState) -> &mut Source {
+        mixer.contexts.get_mut(&1).unwrap().sources.get_mut(&1).unwrap()
+    }
+
+    #[test]
+    fn mono_effect_can_finish_and_replay() {
+        let mut mixer = fixture(1, &[&[0.5, -0.5]]);
+        let mut output = [1.0; 6];
+        mixer.mix(&mut output);
+        assert!(output[0] > 0.0 && output[1] > 0.0);
+        assert!(output[2] < 0.0 && output[3] < 0.0);
+        assert_eq!(&output[4..], &[0.0, 0.0]);
+        assert!(source(&mut mixer).state == SourceState::Stopped);
+        source(&mut mixer).play();
+        let mut replay = [0.0; 6];
+        mixer.mix(&mut replay);
+        assert_eq!(output, replay);
+    }
+
+    #[test]
+    fn stereo_music_survives_pause_queue_boundary_and_stop() {
+        let mut mixer = fixture(2, &[&[0.5, -0.25, 0.125, 0.25], &[-0.5, 0.5]]);
+        let mut output = [0.0; 2];
+        mixer.mix(&mut output);
+        assert_eq!(output, [0.5, -0.25]);
+        source(&mut mixer).pause();
+        mixer.mix(&mut output);
+        assert_eq!(output, [0.0; 2]);
+        source(&mut mixer).play();
+        let mut resumed = [0.0; 4];
+        mixer.mix(&mut resumed);
+        assert_eq!(resumed, [0.125, 0.25, -0.5, 0.5]);
+        assert_eq!(source(&mut mixer).processed, 1);
+        source(&mut mixer).stop();
+        assert_eq!(source(&mut mixer).processed, 2);
+        mixer.mix(&mut resumed);
+        assert_eq!(resumed, [0.0; 4]);
+    }
+}
+
 type SharedMixer = Arc<Mutex<MixerState>>;
 
 /// The SDL audio callback: pulls samples from the shared mixer state.
@@ -706,6 +774,12 @@ pub struct OpenALManager {
     _audio_subsystem: Option<AudioSubsystem>,
 }
 impl OpenALManager {
+    #[cfg(test)]
+    pub(crate) fn mix_for_test(&self, samples: &mut [f32]) {
+        assert!(self._device.is_none());
+        self.mixer.lock().unwrap().mix(samples);
+    }
+
     pub fn new(audio_subsystem: Option<AudioSubsystem>) -> Result<Self, String> {
         if OPENALMANAGER_INSTANCE_EXISTS.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return Err("Only one OpenALManager can exist at a time!".to_string());

@@ -994,6 +994,3 @@ mod tests {
         env.mem.free(stack);
     }
 }
-
-/// Windows diagnostic only. The single-object scheduling API does not
-/// define an extra argument. Compare an explicit zero with residual r3.

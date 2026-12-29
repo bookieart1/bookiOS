@@ -102,6 +102,19 @@ pub struct State {
     pub(crate) launch_drawable_refit: bool,
     // Only a status bar request from this guest during startup can supply
     // missing declaration evidence. An emulator default is not an app request.
+    pub(crate) requested_launch_rotation: Option<crate::window::DeviceOrientation>,
+}
+
+// UIInterfaceOrientation names describe the UI rather than the handset.
+// If either landscape is allowed, preserve the actual interface reported
+// by statusBarOrientation and the bundle. Keep the legacy behavior when
+// the controller imposes a particular direction unless opted in.
+fn controller_orientation(
+    device: crate::window::DeviceOrientation,
+    align: bool,
+    supports: [bool; 4],
+) -> UIInterfaceOrientation {
+    let align = align || supports == [false, false, true, true];
     match device {
         crate::window::DeviceOrientation::Portrait => UIInterfaceOrientationPortrait,
         crate::window::DeviceOrientation::PortraitUpsideDown => UIInterfaceOrientationPortraitUpsideDown,

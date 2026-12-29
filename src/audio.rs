@@ -75,8 +75,181 @@ pub struct AudioDescription {
 /// The inner file, and the file type as a FourCC (`AudioFileTypeID`), if known.
 pub struct AudioFile(AudioFileInner, Option<[u8; 4]>);
 enum AudioFileInner {
-    Wave(hound::WavReader<Cursor<Vec<u8>>>),
+    Wave { spec: hound::WavSpec, data: Vec<u8>, start: usize },
     Symphonia(symphonia_formats::SymphoniaDecodedToPcm),
+    PendingMusic { stream: Box<MusicStream>, info: MusicInfo },
+}
+
+#[derive(Clone, Copy)]
+struct MusicInfo {
+    format: CompressedFormat,
+    rate: u32,
+    channels: u32,
+    pcm_bytes: u64,
+}
+
+enum MusicDecoder {
+    Aac(PacketStreamDecoder),
+    Mp3(Mp3StreamDecoder),
+}
+
+// Packet-backed streams share the same decoded PCM offsets as the eager path.
+struct MusicStream {
+    decoder: MusicDecoder,
+    packets: Vec<(u64, u32)>,
+    pcm: Vec<u8>,
+    source: Vec<u8>,
+    next: usize,
+    failed: bool,
+    skip_bytes: usize,
+}
+
+impl MusicStream {
+    // Keep previously decoded PCM for backwards reads. Decode intermediate
+    // packets on forward seeks to preserve overlap and the MP3 bit reservoir.
+    fn fill(&mut self, end: usize, info: MusicInfo) -> Result<(), ()> {
+        while self.pcm.len() < end {
+            if self.failed { return Err(()); }
+            self.failed = true;
+            let packet = self.packets.get(self.next).ok_or(())?;
+            let (data, rate, channels) = match &mut self.decoder {
+                MusicDecoder::Aac(d) => d.decode(&self.source, std::slice::from_ref(packet)),
+                MusicDecoder::Mp3(d) => {
+                    let start = packet.0 as usize;
+                    d.decode(&self.source[start..start + packet.1 as usize])
+                }
+            }.ok_or(())?;
+            if rate != info.rate || channels != info.channels
+                || data.len() != info.format.frames_per_packet() as usize * channels as usize * 2 {
+                return Err(());
+            }
+            let remaining = info.pcm_bytes as usize - self.pcm.len();
+            let skip = std::mem::take(&mut self.skip_bytes);
+            self.pcm.extend_from_slice(&data[skip..][..remaining.min(data.len() - skip)]);
+            self.next += 1;
+            self.failed = false;
+            if self.next == self.packets.len() {
+                self.source = Vec::new();
+                self.packets = Vec::new();
+            }
+        }
+        Ok(())
+    }
+}
+
+// Only MPEG-1 Layer III with a validated Info packet and complete frame table.
+// Keep other formats, short effects and inconsistent tags on the original path.
+fn pending_mp3(bytes: &[u8]) -> Option<(MusicInfo, MusicStream)> {
+    use symphonia_formats::mp3_frame_header;
+    if bytes.len() < 131072 { return None; }
+    let mut start = 0usize;
+    if bytes.starts_with(b"ID3") {
+        if !matches!(bytes[3], 3 | 4) || bytes[5] != 0 { return None; }
+        for &byte in &bytes[6..10] {
+            if byte >= 128 { return None; }
+            start = start * 128 + byte as usize;
+        }
+        start += 10;
+    }
+    let data = bytes.get(start..)?;
+    let (skip, rate, channels) = mp3_frame_header(data)?;
+    if data[1] != 0xfb || channels != 2 || data.get(36..40)? != b"Info" { return None; }
+    let field = |i: usize| Some(u32::from_be_bytes(data.get(i..i+4)?.try_into().ok()?));
+    if field(40)? & 3 != 3 || field(48)? as usize != data.len() { return None; }
+    let count = field(44)? as usize;
+    if !(2..=65536).contains(&count) || count > data.len()/96 { return None; }
+    let mut packets = Vec::with_capacity(count);
+    let mut pos = skip;
+    for _ in 0..count {
+        let frame = data.get(pos..)?;
+        let (len, sr, ch) = mp3_frame_header(frame)?;
+        if frame[1] != 0xfb || rate != sr || channels != ch || frame[2] >> 4 != data[2] >> 4 {
+            return None;
+        }
+        packets.push(((start + pos) as u64, len as u32));
+        pos += len;
+    }
+    if pos != data.len() { return None; }
+    let frames = count as u64 * 1152;
+    let (delay, padding) = symphonia_formats::mp3_trim(&data[..data.len().min(16384)], frames)?;
+    let samples = frames.checked_sub((delay + padding) as u64)?;
+    if samples < 2304 { return None; }
+    let info = MusicInfo {
+        format: CompressedFormat::Mp3, rate, channels,
+        pcm_bytes: samples * channels as u64 * 2,
+    };
+    Some((info, MusicStream {
+        skip_bytes: delay * channels as usize * 2,
+        decoder: MusicDecoder::Mp3(Mp3StreamDecoder::new()), packets,
+        pcm: Vec::new(), source: Vec::new(), next: 0, failed: false,
+    }))
+}
+
+fn pending_caf(bytes: &[u8]) -> Option<(MusicInfo, MusicStream)> {
+    if bytes.get(..8)? != b"caff\0\x01\0\0" { return None; }
+    let mut rest = &bytes[8..];
+    let (mut desc, mut table, mut payload, mut cookie) = (None, None, None, None);
+    while !rest.is_empty() {
+        let size = usize::try_from(u64::from_be_bytes(rest.get(4..12)?.try_into().ok()?)).ok()?;
+        let data = rest.get(12..)?.get(..size)?;
+        let slot = match &rest[..4] {
+            b"desc" => Some(&mut desc),
+            b"pakt" => Some(&mut table),
+            b"data" => Some(&mut payload),
+            b"kuki" => Some(&mut cookie),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            if slot.replace(data).is_some() { return None; }
+        }
+        rest = &rest[12 + size..];
+    }
+    let d = desc?;
+    let t = table?;
+    if d.len() != 32 || d.get(8..12)? != b"aac " || cookie?.is_empty() { return None; }
+    let rate = f64::from_be_bytes(d[..8].try_into().ok()?);
+    let field = |b: &[u8], i: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(b.get(i..i+4)?.try_into().ok()?))
+    };
+    let channels = field(d, 24)?;
+    if !matches!(channels, 1 | 2) || !matches!(rate as u32, 22050 | 32000 | 44100 | 48000)
+        || rate.fract() != 0.0 || field(d, 12)? != 0 || field(d, 16)? != 0
+        || field(d, 20)? != 1024 || field(d, 28)? != 0 { return None; }
+    let count = u64::from_be_bytes(t.get(..8)?.try_into().ok()?);
+    let valid = u64::from_be_bytes(t.get(8..16)?.try_into().ok()?);
+    let total = valid.checked_add(field(t, 16)? as u64)?.checked_add(field(t, 20)? as u64)?;
+    if !(1..=32768).contains(&count) || count * 1024 != total { return None; }
+    let mut lengths = t.get(24..)?.iter();
+    let audio = payload?;
+    // Skip the four-byte edit count. It is a revision counter, not a flag.
+    let mut remaining = audio.len().checked_sub(4)?;
+    let mut offset = (audio.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize)? + 4;
+    let mut packets = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let mut size = 0usize;
+        for index in 0..3 {
+            let byte = *lengths.next()?;
+            if (index == 0 && byte == 128) || (index == 2 && byte & 128 != 0) { return None; }
+            size = (size << 7) | (byte & 127) as usize;
+            if size > 65535 { return None; }
+            if byte & 128 == 0 { break; }
+        }
+        if size == 0 { return None; }
+        remaining = remaining.checked_sub(size)?;
+        packets.push((offset as u64, size as u32));
+        offset += size;
+    }
+    if remaining != 0 || lengths.next().is_some() { return None; }
+    let info = MusicInfo { format: CompressedFormat::Aac, rate: rate as u32, channels, pcm_bytes: total * channels as u64 * 2 };
+    let config = symphonia_formats::audio_specific_config(cookie?)?;
+    let freq = match info.rate { 48000 => 3, 44100 => 4, 32000 => 5, 22050 => 7, _ => return None };
+    let expected = (2u16 << 11) | (freq << 7) | ((channels as u16) << 3);
+    if config != expected.to_be_bytes() { return None; }
+    let decoder = PacketStreamDecoder::new_aac(info.rate, channels, cookie)?;
+    Some((info, MusicStream {
+        skip_bytes: 0,
+        decoder: MusicDecoder::Aac(decoder), packets, pcm: Vec::new(), source: Vec::new(), next: 0, failed: false,
+    }))
 }
 
 /// Guess a file's type (`AudioFileTypeID`) from its first bytes.
@@ -472,23 +645,46 @@ fn aiff_to_pcm16(bytes: &[u8]) -> Option<symphonia_formats::SymphoniaDecodedToPc
 }
 
 impl AudioFile {
+    // AudioFile clients commonly open an entire soundtrack just for metadata.
+    // Leave eager sound effects and unrecognized streams on their existing path.
+    pub fn open_for_packets(path: &GuestPath, fs: &Fs) -> Result<Self, AudioFileOpenError> {
+        Self::open_inner(path, fs, true)
+    }
+
+    pub fn from_packet_source(bytes: Vec<u8>) -> Result<Self, AudioFileOpenError> {
+        if let Some((info, mut stream)) = pending_caf(&bytes).or_else(|| pending_mp3(&bytes)) {
+            let file_type = if info.format == CompressedFormat::Aac { Some(*b"caff") } else { sniff_file_type(&bytes) };
+            stream.source = bytes;
+            if stream.fill(1, info).is_ok() {
+                return Ok(Self(AudioFileInner::PendingMusic { stream: Box::new(stream), info }, file_type));
+            }
+            return Self::read_from_vec(stream.source);
+        }
+        Self::read_from_vec(bytes)
+    }
+
     pub fn open_for_reading<P: AsRef<GuestPath>>(
         path: P,
         fs: &Fs,
     ) -> Result<Self, AudioFileOpenError> {
+        Self::open_inner(path.as_ref(), fs, false)
+    }
+
+    fn open_inner(path: &GuestPath, fs: &Fs, packets: bool) -> Result<Self, AudioFileOpenError> {
         // TODO: it would be better not to load the whole file at once
-        let Ok(bytes) = fs.read(path.as_ref()) else {
+        let Ok(bytes) = fs.read(path) else {
             // TODO: Handle other FS related errors?
             return Err(AudioFileOpenError::FileReadError);
         };
 
         let format_description = failed_audio_format_description(&bytes);
-        match Self::read_from_vec(bytes) {
+        let open = if packets { Self::from_packet_source } else { Self::read_from_vec };
+        match open(bytes) {
             Ok(audio_file) => Ok(audio_file),
             Err(error) => {
                 log!(
                     "Could not decode audio file at path {:?}: {:?}; {}.",
-                    path.as_ref(),
+                    path,
                     error,
                     format_description
                 );
@@ -503,11 +699,6 @@ impl AudioFile {
     }
 
     fn read_from_vec_inner(bytes: Vec<u8>) -> Result<AudioFileInner, AudioFileOpenError> {
-        // WavReader::new() consume the reader (in this case, a Cursor)
-        // passed to it. This is a bit annoying considering we don't know
-        // which is appropriate for the file. This is worked around here by
-        // using temporary readers for checking if the file is the supported
-        // format, then recreating the reader if that works.
         if let Ok(reader) = hound::WavReader::new(Cursor::new(&bytes)) {
             let spec = reader.spec();
             if spec.sample_format == hound::SampleFormat::Int
@@ -523,8 +714,13 @@ impl AudioFile {
                         .map(AudioFileInner::Symphonia)
                         .ok_or(AudioFileOpenError::FileDecodeError);
                 }
-                let reader = hound::WavReader::new(Cursor::new(bytes)).unwrap();
-                Ok(AudioFileInner::Wave(reader))
+                // Packed unsigned 8-bit and signed little-endian 16-bit PCM
+                // are already in guest order. Keep only the declared payload
+                // accessible, excluding any metadata after the data chunk.
+                let start = start as usize;
+                let mut data = bytes;
+                data.truncate(start + declared as usize);
+                Ok(AudioFileInner::Wave { spec, data, start })
             } else {
                 // Other sample formats are converted to 16-bit up front.
                 Ok(AudioFileInner::Symphonia(wav_to_pcm16(reader)?))
@@ -548,13 +744,21 @@ impl AudioFile {
 
     pub fn audio_description(&self) -> AudioDescription {
         match self.0 {
-            AudioFileInner::Wave(ref wave_reader) => {
+            AudioFileInner::PendingMusic { info, .. } => AudioDescription {
+                sample_rate: info.rate.into(),
+                format: AudioFormat::LinearPcm { is_float: false, is_little_endian: true },
+                bytes_per_packet: info.channels * 2,
+                frames_per_packet: 1,
+                channels_per_frame: info.channels,
+                bits_per_channel: 16,
+            },
+            AudioFileInner::Wave { spec, .. } => {
                 let hound::WavSpec {
                     channels,
                     sample_rate,
                     bits_per_sample,
                     sample_format,
-                } = wave_reader.spec();
+                } = spec;
                 // Other formats were converted in read_from_vec().
                 assert!(matches!(bits_per_sample, 8 | 16));
                 assert!(sample_format == hound::SampleFormat::Int);
@@ -597,7 +801,8 @@ impl AudioFile {
     /// The compressed format the file was decoded from, if any.
     pub fn compressed_format(&self) -> Option<CompressedFormat> {
         match self.0 {
-            AudioFileInner::Wave(_) => None,
+            AudioFileInner::PendingMusic { info, .. } => Some(info.format),
+            AudioFileInner::Wave { .. } => None,
             AudioFileInner::Symphonia(ref pcm) => pcm.compressed_format,
         }
     }
@@ -647,26 +852,10 @@ impl AudioFile {
         packets
     }
 
-    fn bytes_per_sample(&self) -> u64 {
-        let AudioDescription {
-            format,
-            bytes_per_packet,
-            frames_per_packet,
-            channels_per_frame,
-            ..
-        } = self.audio_description();
-        if !matches!(format, AudioFormat::LinearPcm { .. }) {
-            panic!("{format:?} is a compressed format!");
-        }
-        ((bytes_per_packet / frames_per_packet) / channels_per_frame).into()
-    }
-
     pub fn byte_count(&self) -> u64 {
         match self.0 {
-            AudioFileInner::Wave(ref wave_reader) => {
-                let sample_count = wave_reader.len(); // position-independent
-                u64::from(sample_count) * self.bytes_per_sample()
-            }
+            AudioFileInner::PendingMusic { info, .. } => info.pcm_bytes,
+            AudioFileInner::Wave { ref data, start, .. } => (data.len() - start) as u64,
             AudioFileInner::Symphonia(symphonia_formats::SymphoniaDecodedToPcm {
                 ref bytes,
                 ..
@@ -676,7 +865,8 @@ impl AudioFile {
 
     pub fn packet_count(&self) -> u64 {
         match self.0 {
-            AudioFileInner::Wave(_)
+            AudioFileInner::PendingMusic { .. }
+            | AudioFileInner::Wave { .. }
             | AudioFileInner::Symphonia(symphonia_formats::SymphoniaDecodedToPcm { .. }) => {
                 // never variable-size
                 self.byte_count() / u64::from(self.packet_size_fixed())
@@ -701,56 +891,23 @@ impl AudioFile {
     /// Read `buffer.len()` bytes of audio data from byte offset `offset`.
     /// Returns the number of bytes read.
     pub fn read_bytes(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize, ()> {
-        match self.0 {
-            AudioFileInner::Wave(_) => {
-                let bytes_per_sample = self.bytes_per_sample();
-                assert!(offset.is_multiple_of(bytes_per_sample));
-                assert!(u64::try_from(buffer.len())
-                    .unwrap()
-                    .is_multiple_of(bytes_per_sample));
-
-                let sample_count = u64::try_from(buffer.len()).unwrap() / bytes_per_sample;
-                let sample_count: usize = sample_count.try_into().unwrap();
-
-                let AudioFileInner::Wave(ref mut wave_reader) = self.0 else {
-                    unreachable!()
-                };
-
-                let channels: u64 = wave_reader.spec().channels.into();
-                // WavReader expects number of samples which are
-                // independent of the number of channels here
-                wave_reader
-                    .seek((offset / (bytes_per_sample * channels)).try_into().unwrap())
-                    .map_err(|_| ())?;
-
-                let mut byte_offset = 0;
-                for sample in wave_reader.samples().take(sample_count) {
-                    let sample: i16 = sample.map_err(|_| ())?;
-                    match bytes_per_sample {
-                        // From the OpenAL docs: 8-bit PCM data is expressed as
-                        // an unsigned value over the range 0 to 255, 128 being
-                        // an audio output level of zero. Loaded wav samples
-                        // must be converted to that from signed with 0 as
-                        // output level 0.
-                        1 => buffer[byte_offset] = (sample + 128) as u8,
-                        2 => buffer[byte_offset..][..2].copy_from_slice(&sample.to_le_bytes()),
-                        _ => todo!(),
-                    }
-                    byte_offset += bytes_per_sample as usize;
-                }
-                Ok(byte_offset)
+        if buffer.is_empty() || offset >= self.byte_count() { return Ok(0); }
+        let bytes = match &mut self.0 {
+            AudioFileInner::PendingMusic { stream, info } => {
+                let end = offset.saturating_add(buffer.len() as u64).min(info.pcm_bytes);
+                stream.fill(end as usize, *info)?;
+                stream.pcm.as_slice()
             }
-            AudioFileInner::Symphonia(symphonia_formats::SymphoniaDecodedToPcm {
-                ref bytes,
-                ..
-            }) => {
-                let bytes = bytes.get(offset as usize..).ok_or(())?;
-                let bytes_to_read = buffer.len().min(bytes.len());
-                let bytes = &bytes[..bytes_to_read];
-                buffer[..bytes_to_read].copy_from_slice(bytes);
-                Ok(bytes_to_read)
-            }
+            AudioFileInner::Wave { data, start, .. } => &data[*start..],
+            AudioFileInner::Symphonia(pcm) => pcm.bytes.as_slice(),
+        };
+        if offset >= bytes.len() as u64 {
+            return Ok(0);
         }
+        let available = &bytes[offset as usize..];
+        let count = available.len().min(buffer.len());
+        buffer[..count].copy_from_slice(&available[..count]);
+        Ok(count)
     }
 
     pub fn estimated_duration(&self) -> f64 {
@@ -769,6 +926,8 @@ impl AudioFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
 
     #[test]
     fn file_types() {
@@ -834,6 +993,33 @@ mod tests {
         let mut sample = [0; 2];
         assert_eq!(file.read_bytes(0, &mut sample), Ok(2));
         assert_eq!(i16::from_le_bytes(sample), 0x1234);
+    }
+
+    #[test]
+    fn phase28_wav_arbitrary_byte_reads() {
+        let mut bytes = b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x22\x56\0\0\x88\x58\x01\0\x04\0\x10\0data\x08\0\0\0".to_vec();
+        bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        bytes.extend_from_slice(b"JUNK");
+        for (channels, bits) in [(2u16, 16u16), (1, 8), (2, 8), (1, 16)] {
+            let stride = channels * bits / 8;
+            bytes[22..24].copy_from_slice(&channels.to_le_bytes());
+            bytes[28..32].copy_from_slice(&(22050 * u32::from(stride)).to_le_bytes());
+            bytes[32..34].copy_from_slice(&stride.to_le_bytes());
+            bytes[34..36].copy_from_slice(&bits.to_le_bytes());
+            let mut file = AudioFile::read_from_vec(bytes.clone()).unwrap();
+            let mut pair = [0; 2];
+            assert_eq!(file.read_bytes(2, &mut pair), Ok(2));
+            assert_eq!(pair, [3, 4]);
+            for offset in 0..=10usize {
+                for len in 0..=10 {
+                    let mut dst = [99; 10];
+                    let count = len.min(8usize.saturating_sub(offset));
+                    assert_eq!(file.read_bytes(offset as u64, &mut dst[..len]), Ok(count));
+                    assert_eq!(&dst[..count], &bytes[44+offset..44+offset+count]);
+                    assert!(dst[count..].iter().all(|&b| b == 99));
+                }
+            }
+        }
     }
 
     #[test]

@@ -399,7 +399,7 @@ impl PacketStreamDecoder {
 
 /// The AudioSpecificConfig in an AAC magic cookie, which on iOS is an MPEG-4
 /// ES descriptor, maybe in an `esds` atom.
-fn audio_specific_config(cookie: &[u8]) -> Option<&[u8]> {
+pub(super) fn audio_specific_config(cookie: &[u8]) -> Option<&[u8]> {
     let mut rest = match cookie.windows(4).position(|w| w == b"esds") {
         // Skip the atom's name, version and flags.
         Some(at) => cookie.get(at + 8..)?,
@@ -455,9 +455,24 @@ fn alac_specific_config(mut cookie: &[u8]) -> Option<&[u8]> {
     cookie.get(..24)
 }
 
+// Ask the same demuxer as eager decoding to validate the tag and its CRC.
+// Only a prefix is needed for Info metadata. Reject any timing disagreement.
+pub(super) fn mp3_trim(prefix: &[u8], frames: u64) -> Option<(usize, usize)> {
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(prefix.to_vec())), Default::default());
+    let reader = symphonia::default::get_probe()
+        .probe(&Default::default(), mss, Default::default(), Default::default()).ok()?;
+    let track = reader.tracks().first()?;
+    if track.codec_params.as_ref()?.audio()?.codec != CODEC_ID_MP3 { return None; }
+    let delay = track.delay.unwrap_or(0);
+    let padding = track.padding.unwrap_or(0);
+    if track.num_frames?.checked_add(u64::from(delay) + u64::from(padding))? != frames
+        || delay >= 1152 || padding > 4095 { return None; }
+    Some((delay as usize, padding as usize))
+}
+
 /// The length, sample rate and channel count of the MPEG Layer III frame
 /// `data` starts with, if it starts with one that fits in it.
-fn mp3_frame_header(data: &[u8]) -> Option<(usize, u32, u32)> {
+pub(super) fn mp3_frame_header(data: &[u8]) -> Option<(usize, u32, u32)> {
     const MPEG1_KBPS: [u32; 15] = [
         0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
     ];

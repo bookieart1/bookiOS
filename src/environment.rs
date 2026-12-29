@@ -415,6 +415,13 @@ fn generate_binary_load_order(graph: &[BinaryDependencyNode]) -> Result<Vec<usiz
 static ENVIRONMENT_INSTANCE_EXISTS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+impl Environment {
+    pub(crate) fn install_device_free_audio_for_test(&mut self) {
+        assert!(self.openal_manager.is_null());
+        self.openal_manager = NullableBox::new(OpenALManager::new(None).unwrap());
+    }
+}
 impl Environment {
     /// Loads the binary and sets up the emulator.
     pub fn new(

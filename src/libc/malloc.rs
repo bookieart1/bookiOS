@@ -168,8 +168,25 @@ fn malloc_zone_malloc(
 // the Darwin malloc-zone surface. They must expose the same stable default
 // zone identity and allocate from the zone supplied by the caller.
 #[allow(non_snake_case)]
-fn NSDefaultMallocZone(env: &mut Environment) -> MutPtr<malloc_zone_t> {
+pub(crate) fn NSDefaultMallocZone(env: &mut Environment) -> MutPtr<malloc_zone_t> {
     malloc_default_zone(env)
+}
+
+#[allow(non_snake_case)]
+fn NSZoneCalloc(env: &mut Environment, zone: MutPtr<malloc_zone_t>,
+                count: GuestUSize, size: GuestUSize) -> MutVoidPtr {
+    let Some(bytes) = count.checked_mul(size) else { return Ptr::null() };
+    let zone = if zone.is_null() { malloc_default_zone(env) } else { zone };
+    let ptr = malloc_zone_malloc(env, zone, bytes.max(1));
+    if !ptr.is_null() { env.mem.bytes_at_mut(ptr.cast(), bytes).fill(0); }
+    ptr
+}
+
+#[allow(non_snake_case)]
+fn NSZoneFree(env: &mut Environment, zone: MutPtr<malloc_zone_t>, ptr: MutVoidPtr) {
+    if ptr.is_null() { return; }
+    let zone = if zone.is_null() { malloc_default_zone(env) } else { zone };
+    malloc_zone_free(env, zone, ptr);
 }
 
 #[allow(non_snake_case)]
@@ -263,11 +280,30 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(malloc_set_zone_name(_, _)),
     export_c_func!(NSDefaultMallocZone()),
     export_c_func!(NSZoneMalloc(_, _)),
+    export_c_func!(NSZoneCalloc(_, _, _)),
+    export_c_func!(NSZoneFree(_, _)),
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase28_zone_calloc_owns_zeroed_slots_and_handles_empty_sets() {
+        let env = &mut Environment::new_fake_for_test();
+        let custom = malloc_create_zone(env, 4096, 0);
+        for zone in [Ptr::null(), NSDefaultMallocZone(env), custom] {
+            let p = NSZoneCalloc(env, zone, 3, 4);
+            assert_eq!(env.mem.bytes_at(p.cast_const().cast(),12), &[0;12]);
+            NSZoneFree(env,zone,p);
+            let empty = NSZoneCalloc(env, zone, 0, 4);
+            assert!(!empty.is_null());
+            NSZoneFree(env,zone,empty);
+            assert!(NSZoneCalloc(env, zone, u32::MAX, 4).is_null());
+            NSZoneFree(env,zone,Ptr::null());
+        }
+        malloc_destroy_zone(env,custom);
+    }
 
     #[test]
     fn development_256_foundation_zone_aliases_share_identity_and_allocation() {

@@ -720,9 +720,7 @@ fn AudioQueueOfflineRender(
         .unwrap();
     let produced = bytes_to_write.min(queue.offline_render_data.len() as u32);
     let output = env.mem.bytes_at_mut(buffer.audio_data.cast(), produced);
-    for byte in output {
-        *byte = queue.offline_render_data.pop_front().unwrap();
-    }
+    copy_offline_pcm(&mut queue.offline_render_data, output);
     buffer.audio_data_byte_size = produced;
     env.mem.write(io_buffer, buffer);
 
@@ -734,6 +732,36 @@ fn AudioQueueOfflineRender(
         produced
     );
     offline_render_completion_status(in_number_frames, produced)
+}
+
+// A render may straddle the ring boundary. Keep surplus decoded samples for
+// the next call without processing each byte separately or rotating the ring.
+fn copy_offline_pcm(pcm: &mut VecDeque<u8>, output: &mut [u8]) {
+    let (front, back) = pcm.as_slices();
+    let n = output.len();
+    let split = front.len().min(n);
+    output[..split].copy_from_slice(&front[..split]);
+    output[split..].copy_from_slice(&back[..n - split]);
+    drop(pcm.drain(..n));
+}
+
+#[test]
+fn phase28_offline_pcm_preserves_wrap_partial_and_empty_reads() {
+    let mut pcm = VecDeque::with_capacity(16);
+    let cap = pcm.capacity();
+    pcm.extend((0..cap).map(|i| i as u8));
+    pcm.drain(..cap-3);
+    pcm.extend([10, 11, 12, 13, 14]);
+    assert!(!pcm.as_slices().1.is_empty());
+    let expected = pcm.iter().copied().collect::<Vec<_>>();
+    let mut output = [0; 8];
+    copy_offline_pcm(&mut pcm, &mut []);
+    copy_offline_pcm(&mut pcm, &mut output[..2]);
+    copy_offline_pcm(&mut pcm, &mut output[2..6]);
+    assert_eq!(pcm.len(), 2);
+    copy_offline_pcm(&mut pcm, &mut output[6..]);
+    assert_eq!(output.as_slice(), expected.as_slice());
+    assert!(pcm.is_empty());
 }
 
 fn offline_render_completion_status(requested_frames: u32, produced_bytes: u32) -> OSStatus {
@@ -1015,6 +1043,8 @@ pub fn decode_buffer(
     }
 }
 
+
+
 /// Ensure an audio queue has an OpenAL source and at least one queued OpenAL
 /// buffer.
 /// Returns the number of frames decoded.
@@ -1063,7 +1093,8 @@ fn prime_audio_queue(env: &mut Environment, in_aq: AudioQueueRef) -> Result<u32,
         assert!(al_buffers_queued <= host_object.buffer_queue.len());
         let unprocessed_buffers = al_buffers_queued - al_buffers_processed;
 
-        if unprocessed_buffers > 1 || al_buffers_queued == host_object.buffer_queue.len() {
+        let depth = 2;
+        if unprocessed_buffers >= depth || al_buffers_queued == host_object.buffer_queue.len() {
             break;
         }
 
@@ -1308,6 +1339,22 @@ fn dispose_audio_queue_now(env: &mut Environment, in_aq: AudioQueueRef) -> OSSta
 /// For use by `NSRunLoop`: check the status of an audio queue, recycle buffers,
 /// call callbacks, push new buffers etc.
 pub fn handle_audio_queue(env: &mut Environment, in_aq: AudioQueueRef) {
+    handle_with_callback(env, in_aq, |env, callback, data, queue, buffer| {
+        let () = callback.call_from_host(env, (data, queue, buffer));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn fully_stopped_for_test(env: &mut Environment, queue: AudioQueueRef) -> bool {
+    let host = &State::get(&mut env.framework_state).audio_queues[&queue];
+    !host.started && !host.is_running_handler && host.is_running == AudioQueueIsRunning::Stopped
+}
+
+pub(crate) fn handle_with_callback(
+    env: &mut Environment,
+    in_aq: AudioQueueRef,
+    mut refill: impl FnMut(&mut Environment, AudioQueueOutputCallback, MutVoidPtr, AudioQueueRef, AudioQueueBufferRef),
+) {
     // Collect used buffers and call the user callback so the app can provide
     // new buffers.
 
@@ -1343,7 +1390,6 @@ pub fn handle_audio_queue(env: &mut Environment, in_aq: AudioQueueRef) {
     let &mut AudioQueueHostObject {
         callback_proc,
         callback_user_data,
-        is_running,
         ..
     } = host_object;
 
@@ -1356,7 +1402,7 @@ pub fn handle_audio_queue(env: &mut Environment, in_aq: AudioQueueRef) {
             callback_user_data
         );
 
-        let () = callback_proc.call_from_host(env, (callback_user_data, in_aq, buffer_ref));
+        refill(env, callback_proc, callback_user_data, in_aq, buffer_ref);
 
         if !State::get(&mut env.framework_state)
             .audio_queues
@@ -1366,8 +1412,14 @@ pub fn handle_audio_queue(env: &mut Environment, in_aq: AudioQueueRef) {
         }
     }
 
-    // Push new buffers etc.
-
+    // A refill callback may stop or pause this queue. Re-read the state
+    // before attempting underrun recovery so it cannot undo that request.
+    let queue = State::get(&mut env.framework_state).audio_queues.get_mut(&in_aq).unwrap();
+    let is_running = queue.is_running;
+    if is_running == AudioQueueIsRunning::Stopped {
+        queue.is_running_handler = false;
+        return;
+    }
     _ = prime_audio_queue(env, in_aq);
 
     let context = env
