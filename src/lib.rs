@@ -275,8 +275,6 @@ fn run_app(
     let mut option_args = option_args.to_vec();
     let mut options = options.clone();
 
-    #[cfg(target_os = "ios")]
-    let from_picker = bundle_path.is_none();
     let bundle_path = if let Some(bundle_path) = bundle_path {
         bundle_path
     } else {
@@ -460,10 +458,6 @@ fn run_app(
     }
     echo!();
 
-    #[cfg(target_os = "ios")]
-    if from_picker {
-        environment::app_picker::filter_comparisons(app_id, &mut option_args);
-    }
     // Apply command-line options
     for option_arg in &option_args {
         let parse_result = options.parse_argument(option_arg);
@@ -485,7 +479,6 @@ fn run_app(
 
     #[cfg(target_os = "ios")]
     {
-        environment::app_picker::log_comparisons(app_id, &option_args, &options);
         options.display_trace = true;
         echo!("iDared {} display diagnostic enabled", DISPLAY_VERSION);
     }

@@ -3111,9 +3111,9 @@ mod ns_string_tests {
     fn phase26_optional_missing_comparison_preserves_valid_order_and_nil_receiver() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let env = &mut env;
-        assert!(!env.options.compare_missing_string);
+        assert!(env.options.compare_missing_string);
         assert_eq!(env.options.parse_argument("--compare-missing-string"), Ok(true));
-        assert!(!env.options.keep_launch_landscape);
+        assert!(env.options.keep_launch_landscape);
         let a = from_rust_string(env, "a".to_owned());
         let b = from_rust_string(env, "b".to_owned());
         let missing: id = nil;

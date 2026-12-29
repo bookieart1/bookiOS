@@ -201,17 +201,17 @@ impl Default for Options {
             device_family: None,
             initial_orientation: DeviceOrientation::Portrait,
             align_controller_orientation: false,
-            layout_swapped_drawable: false,
-            keep_launch_landscape: false,
-            rotate_indexed_window: false,
-            fit_legacy_gl_root: false,
-            resize_flexible_views: false,
-            objc_cxx_members: false,
-            weak_class_refs: false,
-            direct_instances: false,
+            layout_swapped_drawable: true,
+            keep_launch_landscape: true,
+            rotate_indexed_window: true,
+            fit_legacy_gl_root: true,
+            resize_flexible_views: true,
+            objc_cxx_members: true,
+            weak_class_refs: true,
+            direct_instances: true,
             stable_launch_art: false,
-            navigation_back_control: false,
-            compare_missing_string: false,
+            navigation_back_control: true,
+            compare_missing_string: true,
             test_mutable_split: false,
             test_array_file: false,
             test_nil_scanner: false,
@@ -231,7 +231,7 @@ impl Default for Options {
             launch_rotation_events: false,
             #[cfg(windows)]
             compare_null_setters: false,
-            limited_npot: false,
+            limited_npot: true,
             preserve_controller_geometry: false,
             scale_hack: NonZeroU32::new(1).unwrap(),
             analog_stick_tilt_controls: true,
@@ -678,7 +678,7 @@ impl DumpingOptions {
 fn phase14_comparison_modes_are_opt_in_and_reject_suppressed_callbacks() {
     let defaults = Options::default();
     assert!(!defaults.align_controller_orientation && !defaults.preserve_controller_geometry);
-    assert!(!defaults.limited_npot && !defaults.layout_visible_window && !defaults.launch_rotation_events);
+    assert!(defaults.limited_npot && !defaults.layout_visible_window && !defaults.launch_rotation_events);
     let keep = "--preserve-controller-geometry";
     let rotate = "--launch-rotation-events";
     for (a, b) in [(keep, rotate), (rotate, keep)] {

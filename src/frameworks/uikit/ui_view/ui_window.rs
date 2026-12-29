@@ -840,7 +840,8 @@ mod tests {
         let layer = env.objc.borrow::<UIViewHostObject>(child).layer;
         let scale = env.options.scale_hack.get();
         let portrait = Some((320 * scale, 480 * scale));
-        assert!(!env.options.layout_swapped_drawable);
+        assert!(env.options.layout_swapped_drawable);
+        env.options.layout_swapped_drawable = false;
         set_launch_storage(env, layer, portrait);
         () = msg![env; window makeKeyAndVisible];
         assert!(env.objc.borrow::<UIViewHostObject>(child).needs_layout);
@@ -911,7 +912,8 @@ mod tests {
         let stack = env.mem.alloc(0x10000);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
         let pool: id = msg_class![env; NSAutoreleasePool new];
-        assert!(!env.options.rotate_indexed_window);
+        assert!(env.options.rotate_indexed_window);
+        env.options.rotate_indexed_window = false;
         for enabled in [false, true] {
             if enabled {
                 assert_eq!(env.options.parse_argument("--rotate-indexed-window"), Ok(true));
@@ -1045,9 +1047,9 @@ mod tests {
     fn phase26_landscape_override_is_opt_in_and_requires_an_exact_conflict() {
         use crate::window::DeviceOrientation::*;
         let mut options = crate::options::Options::default();
-        assert!(!options.keep_launch_landscape);
+        assert!(options.keep_launch_landscape);
         assert_eq!(options.parse_argument("--keep-launch-landscape"), Ok(true));
-        assert!(options.keep_launch_landscape && !options.compare_missing_string);
+        assert!(options.keep_launch_landscape && options.compare_missing_string);
         let portrait = [true, false, false, false];
         let left = "UIInterfaceOrientationLandscapeLeft";
         let right = "UIInterfaceOrientationLandscapeRight";
