@@ -3086,11 +3086,7 @@ mod tests {
     #[test]
     fn development_sort_keeps_alternate_copies_in_the_library() {
         let directory = snapshot_test_directory();
-        for (id, len) in [
-            ("com.getsetgames.addicus", 6_436_914),
-            ("com.chadtowns.stickarmy", 15_611_471),
-            ("9X8UEF6RBG.com.GrumpyFace.Wispin", 19_509_088),
-        ] {
+        for &(id, len) in DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS {
             let mut other = test_app(id, "Game");
             other.path = directory.join("A.ipa");
             let mut tested = test_app(id, "Game");
