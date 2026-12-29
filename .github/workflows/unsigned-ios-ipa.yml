@@ -54,12 +54,8 @@ env:
 jobs:
   build-unsigned-ipa:
     name: Build unsigned IPA on macOS
-    # The app uses SwiftUI APIs from the iOS 26 SDK. Pin Xcode 26.3 above while
-    # using the Intel macOS 15 pool: the generic macOS 15 pool cancelled both
-    # Dev 2.17 attempts after 15 minutes without assigning a runner, while the
-    # Intel pool completed the matching hosted library tests and carries the
-    # same pinned Xcode/SDK according to GitHub's runner-image inventory.
-    runs-on: macos-15-intel
+    # Use Apple silicon with the same pinned Xcode 26.3 and iOS SDK.
+    runs-on: macos-15
     timeout-minutes: 60
     env:
       IOS_CARGO_TARGET_DIR: ${{ github.workspace }}/.cargo-target/ios
