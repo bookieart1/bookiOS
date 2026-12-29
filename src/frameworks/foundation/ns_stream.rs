@@ -3,10 +3,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
-//! `NSStream`, `NSInputStream` and `NSOutputStream`. Only streams of files are
-//! supported, and there are no run loop events.
+//! File streams and memory output streams. No run loop events yet.
 
 use super::{ns_string, NSInteger, NSUInteger};
+use crate::dyld::{ConstantExports, HostConstant};
 use crate::libc::posix_io;
 use crate::mem::{ConstPtr, ConstVoidPtr, MutVoidPtr};
 use crate::objc::{
@@ -14,9 +14,48 @@ use crate::objc::{
     NSZonePtr,
 };
 
+const MEMORY_KEY: &str = "NSStreamDataWrittenToMemoryStreamKey";
+const OFFSET_KEY: &str = "NSStreamFileCurrentOffsetKey";
+pub const CONSTANTS: ConstantExports = &[
+    ("_NSStreamDataWrittenToMemoryStreamKey", HostConstant::NSString(MEMORY_KEY)),
+    ("_NSStreamFileCurrentOffsetKey", HostConstant::NSString(OFFSET_KEY)),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_output_stream_keeps_independent_snapshots_after_close() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let stream: id = msg_class![env; NSOutputStream outputStreamToMemory];
+        let key = ns_string::get_static_str(env, MEMORY_KEY);
+        let buf = env.mem.alloc_and_write_cstr(b"abc");
+        let src: ConstVoidPtr = buf.cast_const().cast();
+        let closed: i32 = msg![env; stream write:src maxLength:3u32];
+        assert_eq!(closed, -1);
+        () = msg![env; stream open];
+        let space: bool = msg![env; stream hasSpaceAvailable];
+        assert!(space);
+        let n: i32 = msg![env; stream write:src maxLength:3u32];
+        assert_eq!(n, 3);
+        let first: id = msg![env; stream propertyForKey:key];
+        let n: i32 = msg![env; stream write:src maxLength:2u32];
+        assert_eq!(n, 2);
+        () = msg![env; stream close];
+        let last: id = msg![env; stream propertyForKey:key];
+        let n: i32 = msg![env; stream write:src maxLength:1u32];
+        assert_eq!(n, -1);
+        assert_eq!(super::super::ns_data::to_rust_slice(env, first), b"abc");
+        assert_eq!(super::super::ns_data::to_rust_slice(env, last), b"abcab");
+        env.mem.free(buf.cast());
+        () = msg![env; pool drain];
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 
     #[test]
     fn stream_schedule_state_tracks_schedule_and_remove() {
@@ -41,6 +80,7 @@ const NSStreamStatusError: NSStreamStatus = 7;
 
 #[derive(Default)]
 struct NSStreamHostObject {
+    memory_output: id,
     /// `NSString*` of the file's path.
     path: id,
     /// The flags to `open()` it with.
@@ -87,6 +127,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     if status != NSStreamStatusNotOpen {
         return;
     }
+    if env.objc.borrow::<NSStreamHostObject>(this).memory_output != nil {
+        env.objc.borrow_mut::<NSStreamHostObject>(this).status = NSStreamStatusOpen;
+        return;
+    }
     let path_str: ConstPtr<u8> = msg![env; path UTF8String];
     let fd = posix_io::open_direct(env, path_str, open_flags);
     log_dbg!("[(NSStream*){:?} open] {:?} => fd {}", this, ns_string::to_rust_string(env, path), fd);
@@ -116,6 +160,25 @@ pub const CLASSES: ClassExports = objc_classes! {
     nil
 }
 
+- (id)propertyForKey:(id)key {
+    if key == nil { return nil; }
+    match ns_string::to_rust_string(env, key).as_ref() {
+        MEMORY_KEY => {
+            let data = env.objc.borrow::<NSStreamHostObject>(this).memory_output;
+            if data == nil { return nil; }
+            let snapshot: id = msg![env; data copy];
+            autorelease(env, snapshot)
+        }
+        OFFSET_KEY => {
+            let Some(fd) = open_fd(env, this) else { return nil; };
+            let offset = posix_io::lseek(env, fd, 0, posix_io::SEEK_CUR);
+            if offset < 0 { return nil; }
+            msg_class![env; NSNumber numberWithLongLong:offset]
+        }
+        _ => nil,
+    }
+}
+
 - (())scheduleInRunLoop:(id)_run_loop forMode:(id)_mode {
     // File streams are polled synchronously today, and network stream
     // creation truthfully fails. Remember the scheduling contract without
@@ -129,7 +192,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dealloc {
     let host_object = env.objc.borrow_mut::<NSStreamHostObject>(this);
-    let (path, fd) = (host_object.path, host_object.fd.take());
+    let (path, fd, data) = (host_object.path, host_object.fd.take(), host_object.memory_output);
+    release(env, data);
     if let Some(fd) = fd {
         posix_io::close(env, fd);
     }
@@ -177,11 +241,24 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 @implementation NSOutputStream: NSStream
 
++ (id)outputStreamToMemory {
+    let stream: id = msg![env; this alloc];
+    let stream: id = msg![env; stream initToMemory];
+    autorelease(env, stream)
+}
+
 + (id)outputStreamToFileAtPath:(id)path // NSString*
                         append:(bool)append {
     let new: id = msg_class![env; NSOutputStream alloc];
     let new: id = msg![env; new initToFileAtPath:path append:append];
     autorelease(env, new)
+}
+
+- (id)initToMemory {
+    let data: id = msg_class![env; NSMutableData dataWithCapacity:0u32];
+    retain(env, data);
+    env.objc.borrow_mut::<NSStreamHostObject>(this).memory_output = data;
+    this
 }
 
 - (id)initToFileAtPath:(id)path // NSString*
@@ -193,6 +270,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (NSInteger)write:(ConstVoidPtr)buffer maxLength:(NSUInteger)max_length {
+    let host = env.objc.borrow::<NSStreamHostObject>(this);
+    if host.memory_output != nil {
+        if host.status != NSStreamStatusOpen || max_length > i32::MAX as u32 { return -1; }
+        if max_length == 0 { return 0; }
+        if buffer.is_null() { return -1; }
+        let data = host.memory_output;
+        let bytes = buffer.cast::<u8>();
+        () = msg![env; data appendBytes:bytes length:max_length];
+        return max_length as NSInteger;
+    }
     match open_fd(env, this) {
         Some(fd) => posix_io::write(env, fd, buffer, max_length),
         None => -1,
@@ -200,7 +287,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (bool)hasSpaceAvailable {
-    open_fd(env, this).is_some()
+    let host = env.objc.borrow::<NSStreamHostObject>(this);
+    host.status == NSStreamStatusOpen && (host.memory_output != nil || host.fd.is_some())
 }
 
 @end

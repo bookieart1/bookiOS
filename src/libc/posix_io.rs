@@ -53,6 +53,7 @@ impl State {
 }
 
 struct PosixFileHostObject {
+    directory_path: Option<String>,
     file: GuestFile,
     needs_flush: bool,
     reached_eof: bool,
@@ -233,6 +234,7 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
         }
         let host_object = PosixFileHostObject {
             file: GuestFile::RandomDevice,
+            directory_path: None,
             needs_flush: false,
             reached_eof: false,
             flags: 0,
@@ -256,6 +258,12 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
     {
         Ok(file) => {
             let host_object = PosixFileHostObject {
+                directory_path: matches!(file, GuestFile::Directory).then(|| {
+                    let parts = crate::fs::resolve_path(
+                        GuestPath::new(&path_string), Some(env.fs.working_directory()),
+                    );
+                    format!("/{}", parts.join("/"))
+                }),
                 file,
                 needs_flush,
                 reached_eof: false,
@@ -882,7 +890,26 @@ fn chdir(env: &mut Environment, path_ptr: ConstPtr<u8>) -> i32 {
         }
     }
 }
-// TODO: fchdir(), once open() on a directory is supported.
+// Resolve at open time so chdir cannot reinterpret relative names. Stay
+// inside the guest FS. TODO: track directory identity across renames.
+fn fchdir(env: &mut Environment, fd: FileDescriptor) -> i32 {
+    let error = if fd < 0 || reject_unknown_fd(env, fd) {
+        EBADF
+    } else if fd < NORMAL_FILENO_BASE {
+        ENOTDIR
+    } else if let Some(path) = env.libc_state.posix_io.file_for_fd(fd)
+        .and_then(|file| file.directory_path.as_deref())
+    {
+        if env.fs.change_working_directory(GuestPath::new(path)).is_ok() {
+            return 0;
+        }
+        ENOENT
+    } else {
+        ENOTDIR
+    };
+    set_errno(env, error);
+    -1
+}
 
 fn fcntl(
     env: &mut Environment,
@@ -1236,6 +1263,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(rename(_, _)),
     export_c_func!(getcwd(_, _)),
     export_c_func!(chdir(_)),
+    export_c_func!(fchdir(_)),
     export_c_func!(fcntl(_, _, _)),
     export_c_func!(flock(_, _)),
     export_c_func!(fsync(_)),
@@ -1269,6 +1297,7 @@ fn find_or_create_fd(env: &mut Environment, host_object: PosixFileHostObject) ->
 pub fn find_or_create_socket(env: &mut Environment) -> FileDescriptor {
     let host_object = PosixFileHostObject {
         file: GuestFile::Socket,
+        directory_path: None,
         needs_flush: false,
         reached_eof: false,
         flags: 0,
@@ -1343,6 +1372,7 @@ mod tests {
         let mut expected = [0u8; 4];
         file.read_exact(&mut expected).unwrap();
         env.libc_state.posix_io.files.push(Some(PosixFileHostObject {
+            directory_path: None,
             file: GuestFile::File(file), needs_flush: false, reached_eof: false,
             flags: 0, status_flags: O_RDONLY,
         }));
@@ -1395,6 +1425,15 @@ mod tests {
         let path = guest_c_string(&mut env, b"/dev/urandom");
         assert_eq!(open_direct(&mut env, path, O_WRONLY), -1);
         assert_eq!(crate::libc::errno::get_errno(&mut env), EACCES);
+    }
+
+    #[test]
+    fn fchdir_distinguishes_missing_and_non_directory_descriptors() {
+        let mut env = Environment::new_fake_for_test();
+        for (fd, errno) in [(-1, EBADF), (0, ENOTDIR), (99, EBADF)] {
+            assert_eq!(fchdir(&mut env, fd), -1);
+            assert_eq!(crate::libc::errno::get_errno(&mut env), errno);
+        }
     }
 
     #[test]

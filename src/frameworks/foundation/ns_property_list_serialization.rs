@@ -21,7 +21,6 @@ use crate::Environment;
 use plist::Value;
 use std::collections::HashSet;
 use std::io::Cursor;
-use std::ops::Add;
 use std::time::{Duration, SystemTime};
 
 pub type NSPropertyListMutabilityOptions = NSUInteger;
@@ -331,7 +330,10 @@ fn deserialize_plist(
         }
         Value::Date(date_val) => {
             let time: SystemTime = (*date_val).into();
-            let time_interval = time.duration_since(apple_epoch()).unwrap().as_secs_f64();
+            let time_interval = match time.duration_since(apple_epoch()) {
+                Ok(delta) => delta.as_secs_f64(),
+                Err(before) => -before.duration().as_secs_f64(),
+            };
             let date: id = msg_class![env; NSDate alloc];
             msg![env; date initWithTimeIntervalSinceReferenceDate:time_interval]
         }
@@ -446,7 +448,12 @@ fn serialize_plist(env: &mut Environment, plist: id) -> Value {
         Value::Data(buffer_slice.to_vec())
     } else if class == env.objc.get_known_class("NSDate", &mut env.mem) {
         let date = env.objc.borrow::<NSDateHostObject>(plist);
-        let time = apple_epoch().add(Duration::from_secs_f64(date.time_interval));
+        let delta = Duration::from_secs_f64(date.time_interval.abs());
+        let time = if date.time_interval < 0.0 {
+            apple_epoch() - delta
+        } else {
+            apple_epoch() + delta
+        };
         Value::Date(time.into())
     } else {
         env.diagnostic_property_list_rejection(plist);
@@ -458,6 +465,24 @@ fn serialize_plist(env: &mut Environment, plist: id) -> Value {
 mod tests {
     use super::*;
     use crate::mem::guest_size_of;
+
+    #[test]
+    fn plist_dates_round_trip_across_apple_epoch() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        for interval in [-978307200.0_f64, -0.25, 0.0, 1.25] {
+            let date: id = msg_class![env; NSDate alloc];
+            let date: id = msg![env; date initWithTimeIntervalSinceReferenceDate:interval];
+            let value = serialize_plist(env, date);
+            let restored = deserialize_plist(env, &value, NSPropertyListImmutable);
+            assert_eq!(env.objc.borrow::<NSDateHostObject>(restored).time_interval, interval);
+            crate::objc::release(env, restored);
+            crate::objc::release(env, date);
+        }
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 
     #[test]
     fn phase28_plist_errors_are_owned_until_caller_release() {

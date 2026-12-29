@@ -2497,6 +2497,22 @@ fn data_using_encoding_lossy_inner(
     msg_class![env; NSData dataWithBytesNoCopy:(c_string.cast_void()) length:length]
 }
 
+// A mislabelled eight-bit literal must not stop registration of every
+// other string. Preserve byte positions and format markers without guessing
+// a language. Only valid UTF-8 may expose the original pointer as UTF8String.
+fn constant_eight_bit(bytes: &[u8]) -> (StringHostObject, &'static str) {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => (
+            StringHostObject::Utf8(Cow::Owned(s.to_owned())),
+            "_touchHLE_NSString_CFConstantString_UTF8",
+        ),
+        Err(_) => (
+            StringHostObject::Utf16(bytes.iter().copied().map(u16::from).collect()),
+            "_touchHLE_NSString_CFConstantString_UTF16",
+        ),
+    }
+}
+
 /// For use by [crate::dyld]: Handle static strings listed in the app binary.
 /// Sets up host objects and updates `isa` fields
 /// (`___CFConstantStringClassReference` is ignored by our dyld).
@@ -2520,13 +2536,7 @@ pub fn register_constant_strings(bin: &MachO, mem: &mut Mem, objc: &mut ObjC) {
         // 0x7d0.
         // See https://lists.llvm.org/pipermail/cfe-dev/2008-August/002518.html
         let (host_object, class_name) = if flags == 0x7C8 {
-            // ASCII
-            let decoded = std::str::from_utf8(mem.bytes_at(bytes, length)).unwrap();
-
-            (
-                StringHostObject::Utf8(Cow::Owned(String::from(decoded))),
-                "_touchHLE_NSString_CFConstantString_UTF8",
-            )
+            constant_eight_bit(mem.bytes_at(bytes, length))
         } else if flags == 0x7D0 {
             // UTF16 (length is in code units, not bytes)
             let decoded = mem
@@ -3339,6 +3349,18 @@ mod ns_string_tests {
             NSNonLossyASCIIStringEncoding,
         )
         .is_none());
+    }
+
+    #[test]
+    fn constant_eight_bit_only_exposes_valid_utf8_directly() {
+        for s in ["", "test %d", "café"] {
+            let (value, class) = constant_eight_bit(s.as_bytes());
+            assert_eq!(value.to_utf8().unwrap(), s);
+            assert!(class.ends_with("_UTF8"));
+        }
+        let (value, class) = constant_eight_bit(b"\xbc\xf6 %d %@");
+        assert!(class.ends_with("_UTF16"));
+        assert_eq!(value.to_utf8().unwrap(), "\u{bc}\u{f6} %d %@");
     }
 
     #[test]

@@ -62,6 +62,14 @@ pub fn is_socket(env: &Environment, stream: id) -> bool {
             == "_touchHLE_OfflineSocketStream"
 }
 
+pub(crate) fn new_offline_stream(env: &mut Environment) -> id {
+    let class = env
+        .objc
+        .get_known_class("_touchHLE_OfflineSocketStream", &mut env.mem);
+    env.objc
+        .alloc_object(class, Box::<SocketStream>::default(), &mut env.mem)
+}
+
 pub fn create_pair(
     env: &mut Environment,
     host: id,
@@ -75,14 +83,9 @@ pub fn create_pair(
     let name = to_rust_string(env, host).into_owned();
     assert!(port <= 65535);
     log!("Offline socket stream pair: host={name:?} port={port}; open will report ENETUNREACH");
-    let class = env
-        .objc
-        .get_known_class("_touchHLE_OfflineSocketStream", &mut env.mem);
     for out in [read, write] {
         if !out.is_null() {
-            let stream = env
-                .objc
-                .alloc_object(class, Box::<SocketStream>::default(), &mut env.mem);
+            let stream = new_offline_stream(env);
             env.mem.write(out, stream);
         }
     }

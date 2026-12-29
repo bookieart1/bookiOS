@@ -277,6 +277,15 @@ fn format_date(
             'h' => num(hour12),
             'm' => num(date.minutes.into()),
             's' => num(date.seconds as i32),
+            'S' => {
+                // Fractional fields start at tenths, regardless of width.
+                // Truncate rather than rounding into the next second.
+                let nanos = (date.seconds.fract() * 1_000_000_000.0) as u32;
+                let mut digits = format!("{nanos:09}");
+                digits.truncate(n);
+                digits.extend(std::iter::repeat('0').take(n.saturating_sub(9)));
+                digits
+            }
             'a' => (if date.hours < 12 { "AM" } else { "PM" }).to_string(),
             'E' if n == 6 => DAYS[weekday][..2].to_string(),
             'E' if n == 5 => DAYS[weekday][..1].to_string(),
@@ -585,6 +594,10 @@ mod tests {
             seconds: 9.0,
         };
         let f = |format| format_date(format, &date, 6, 0);
+        assert_eq!(f("ss.SSS"), "09.000");
+        let partial = CFGregorianDate { seconds: 9.03125, ..date };
+        assert_eq!(format_date("ss.S SS SSS SSSSSS 'S'", &partial, 6, 0),
+                   "09.0 03 031 031250 S");
         assert_eq!(f("yyyy-MM-dd HH:mm:ss"), "2009-07-04 15:05:09");
         assert_eq!(f("M/d/yy h:mm a"), "7/4/09 3:05 PM");
         assert_eq!(f("MMM d, yyyy h:mm:ss a"), "Jul 4, 2009 3:05:09 PM");

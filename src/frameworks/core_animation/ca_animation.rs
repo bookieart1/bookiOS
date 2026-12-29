@@ -161,6 +161,7 @@ struct CAAnimationHostObject {
     delegate: id,        // CAAnimationDelegate*
     autoreverses: bool,
     repeat_count: f32,
+    repeat_duration: CFTimeInterval,
     begin_time: CFTimeInterval,
     duration: CFTimeInterval,
     fill_mode: &'static str,
@@ -179,6 +180,7 @@ impl Default for CAAnimationHostObject {
             delegate: Default::default(),
             autoreverses: Default::default(),
             repeat_count: Default::default(),
+            repeat_duration: 0.0,
             begin_time: Default::default(),
             duration: Default::default(),
             fill_mode: kCAFillModeRemoved,
@@ -384,6 +386,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<CAAnimationHostObject>(this).autoreverses
 }
 
+- (())setRepeatDuration:(CFTimeInterval)seconds {
+    env.objc.borrow_mut::<CAAnimationHostObject>(this).repeat_duration = seconds;
+}
+- (CFTimeInterval)repeatDuration {
+    env.objc.borrow::<CAAnimationHostObject>(this).repeat_duration
+}
+
 - (())setRepeatCount:(f32)repeatCount {
     log_dbg!("[(CAAnimation*){:?} setRepeatCount:{:?}]", this, repeatCount);
     env.objc.borrow_mut::<CAAnimationHostObject>(this).repeat_count = repeatCount;
@@ -445,7 +454,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         return value;
     }
     match &*key_str {
-        "duration" | "beginTime" => {
+        "duration" | "beginTime" | "repeatDuration" => {
             let selector = env.objc.lookup_selector(&key_str).unwrap();
             let value: CFTimeInterval = msg_send(env, (this, selector));
             msg_class![env; NSNumber numberWithDouble:value]
@@ -490,6 +499,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         delegate,
         autoreverses,
         repeat_count,
+        repeat_duration,
         begin_time,
         duration,
         fill_mode,
@@ -506,6 +516,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     host.delegate = delegate;
     host.autoreverses = autoreverses;
     host.repeat_count = repeat_count;
+    host.repeat_duration = repeat_duration;
     host.begin_time = begin_time;
     host.duration = duration;
     host.fill_mode = fill_mode;
@@ -936,7 +947,12 @@ mod transition_tests {
 
         () = msg![env; transition setType:push];
         () = msg![env; transition setSubtype:from_bottom];
+        let initial: f64 = msg![env; transition repeatDuration];
+        assert_eq!(initial, 0.0);
+        () = msg![env; transition setRepeatDuration:300.25f64];
         let copy: id = msg![env; transition copy];
+        let seconds: f64 = msg![env; copy repeatDuration];
+        assert_eq!(seconds, 300.25);
         let copied_type: id = msg![env; copy type];
         let copied_subtype: id = msg![env; copy subtype];
         let copied_type_matches: bool = msg![env; copied_type isEqual:push];

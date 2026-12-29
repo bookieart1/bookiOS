@@ -768,6 +768,7 @@ pub(crate) fn run_with_timer_mode(
         }
 
         if is_main_run_loop {
+            crate::libc::dispatch::run_due_blocks(env);
             media_player::handle_players(env);
             release(env, pool);
         }

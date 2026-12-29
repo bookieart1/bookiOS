@@ -97,6 +97,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.dealloc_object(this, &mut env.mem)
 }
 
+- (id)gestureRecognizers {
+    let view = env.objc.borrow::<UITouchHostObject>(this).view;
+    super::ui_gesture_recognizer::recognizers_for_touch(env, view)
+}
+
 - (CGPoint)locationInView:(id)that_view { // UIView*
     let &UITouchHostObject { location, window, .. } = env.objc.borrow(this);
     let (location_in_window, converted) =
@@ -645,6 +650,40 @@ fn handle_touches_up(env: &mut Environment, map: HashMap<FingerId, Coords>) {
 mod development_256_tests {
     use super::*;
     use crate::frameworks::core_graphics::CGSize;
+
+    #[test]
+    fn gesture_recognizers_follow_touch_target_and_enabled_ancestors() {
+        let mut env = crate::Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        let env = &mut env;
+        let stack = env.mem.alloc(0x10000).cast::<u8>();
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = (stack + 0x10000).to_bits();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let parent: id = msg_class![env; UIView new];
+        let child: id = msg_class![env; UIView new];
+        () = msg![env; parent addSubview:child];
+        let touch: id = msg_class![env; UITouch alloc];
+        retain(env, child);
+        env.objc.borrow_mut::<UITouchHostObject>(touch).view = child;
+        let none: id = msg![env; touch gestureRecognizers];
+        assert_eq!(none, nil);
+        let tap: id = msg_class![env; UITapGestureRecognizer new];
+        let pan: id = msg_class![env; UIPanGestureRecognizer new];
+        () = msg![env; parent addGestureRecognizer:tap];
+        () = msg![env; child addGestureRecognizer:pan];
+        let both: id = msg![env; touch gestureRecognizers];
+        let count: u32 = msg![env; both count];
+        assert_eq!(count, 2);
+        () = msg![env; pan setEnabled:false];
+        let active: id = msg![env; touch gestureRecognizers];
+        let count: u32 = msg![env; active count];
+        let first: id = msg![env; active objectAtIndex:0u32];
+        assert_eq!((count, first), (1, tap));
+        for object in [touch, tap, pan, child, parent] {
+            release(env, object);
+        }
+        () = msg![env; pool drain];
+    }
 
     #[test]
     fn development_256_uitouch_converts_locations_after_target_view_is_detached() {

@@ -176,6 +176,11 @@ fn phase25_integer_point_and_line_queries_are_pairs() {
     }
 }
 
+#[test]
+fn blend_equation_query_returns_one_enum() {
+    assert_eq!(GET_PARAMS.get_type_info(0x8009), (ParamType::Int, 1));
+}
+
 /// Table of `glGet` parameters shared by OpenGL ES 1.1 and OpenGL 2.1.
 const GET_PARAMS: ParamTable = ParamTable(&[
     (gl21::ACTIVE_TEXTURE, ParamType::Int, 1),
@@ -188,6 +193,7 @@ const GET_PARAMS: ParamTable = ParamTable(&[
     (gl21::ARRAY_BUFFER_BINDING, ParamType::Int, 1),
     (gl21::BLEND, ParamType::Boolean, 1),
     (gl21::BLEND_DST, ParamType::Int, 1),
+    (gl21::BLEND_EQUATION, ParamType::Int, 1),
     (gl21::BLEND_SRC, ParamType::Int, 1),
     (gl21::BLUE_BITS, ParamType::Int, 1),
     (gl21::CLIENT_ACTIVE_TEXTURE, ParamType::Int, 1),

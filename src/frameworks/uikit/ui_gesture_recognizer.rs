@@ -198,6 +198,28 @@ pub(super) fn set_view(env: &mut Environment, recognizer: id, view: id) {
         .view = view;
 }
 
+/// Match the hit view and ancestor walk used by process_touches.
+pub(super) fn recognizers_for_touch(env: &mut Environment, mut view: id) -> id {
+    let mut result = Vec::new();
+    while view != nil {
+        let host = env.objc.borrow::<super::ui_view::UIViewHostObject>(view);
+        for &recognizer in &host.gesture_recognizers {
+            if env.objc.borrow::<UIGestureRecognizerHostObject>(recognizer).enabled {
+                result.push(recognizer);
+            }
+        }
+        view = msg![env; view superview];
+    }
+    if result.is_empty() {
+        return nil;
+    }
+    for &item in &result {
+        crate::objc::retain(env, item);
+    }
+    let array = crate::frameworks::foundation::ns_array::from_vec(env, result);
+    crate::objc::autorelease(env, array)
+}
+
 pub(super) fn view_requires_multiple_touches(env: &mut Environment, view: id) -> bool {
     let recognizers = env
         .objc

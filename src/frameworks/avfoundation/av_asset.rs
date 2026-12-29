@@ -36,6 +36,11 @@ struct AVPlayerItemHostObject {
 }
 impl HostObject for AVPlayerItemHostObject {}
 
+struct AVPlayerHostObject {
+    item: id,
+}
+impl HostObject for AVPlayerHostObject {}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -84,6 +89,46 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.diagnostic_media_event("asset-dealloc", this, url, options.to_bits());
     release(env, url);
     release(env, options);
+    env.objc.dealloc_object(this, &mut env.mem)
+}
+
+@end
+
+// Construct the player and manage its current item independently of decoding.
+// Do not report readiness, elapsed time or end-of-playback without a decoder.
+@implementation AVPlayer: NSObject
+
++ (id)allocWithZone:(NSZonePtr)_zone {
+    env.objc.alloc_object(this, Box::new(AVPlayerHostObject { item: nil }), &mut env.mem)
+}
+
++ (id)playerWithPlayerItem:(id)item {
+    let player: id = msg![env; this alloc];
+    let player: id = msg![env; player initWithPlayerItem:item];
+    autorelease(env, player)
+}
+
+- (id)initWithPlayerItem:(id)item {
+    let item = retain(env, item);
+    env.objc.borrow_mut::<AVPlayerHostObject>(this).item = item;
+    env.diagnostic_media_event("player-init", this, item, 0);
+    this
+}
+
+- (id)currentItem {
+    env.objc.borrow::<AVPlayerHostObject>(this).item
+}
+
+- (())replaceCurrentItemWithPlayerItem:(id)item {
+    let item = retain(env, item);
+    let host = env.objc.borrow_mut::<AVPlayerHostObject>(this);
+    let old = std::mem::replace(&mut host.item, item);
+    release(env, old);
+}
+
+- (())dealloc {
+    let item = env.objc.borrow::<AVPlayerHostObject>(this).item;
+    release(env, item);
     env.objc.dealloc_object(this, &mut env.mem)
 }
 
@@ -203,6 +248,34 @@ mod tests {
         assert_eq!(returned_url, url);
         release(env, pool);
         release(env, url);
+    }
+
+    #[test]
+    fn player_owns_only_the_current_item() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let asset: id = msg_class![env; AVAsset new];
+        let item: id = msg_class![env; AVPlayerItem alloc];
+        let item: id = msg![env; item initWithAsset:asset];
+        let before: NSUInteger = msg![env; item retainCount];
+        let player: id = msg_class![env; AVPlayer playerWithPlayerItem:item];
+        let current: id = msg![env; player currentItem];
+        assert_eq!(current, item);
+        let _: () = msg![env; player replaceCurrentItemWithPlayerItem:item];
+        let held: NSUInteger = msg![env; item retainCount];
+        assert_eq!(held, before + 1);
+        let _: () = msg![env; player replaceCurrentItemWithPlayerItem:nil];
+        let empty: id = msg![env; player currentItem];
+        assert_eq!(empty, nil);
+        let cleared: NSUInteger = msg![env; item retainCount];
+        assert_eq!(cleared, before);
+        let _: () = msg![env; player replaceCurrentItemWithPlayerItem:item];
+        release(env, pool);
+        let after: NSUInteger = msg![env; item retainCount];
+        assert_eq!(after, before);
+        release(env, item);
+        release(env, asset);
     }
 
     #[test]

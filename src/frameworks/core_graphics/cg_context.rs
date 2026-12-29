@@ -548,8 +548,7 @@ fn CGContextSetGrayFillColor(
 ) {
     // A rejected empty bitmap has no drawing state. Never substitute
     // the parent context, and leave non-null invalid handles strict.
-    #[cfg(windows)]
-    if context.is_null() && env.options.compare_null_setters {
+    if context.is_null() {
         return;
     }
     let color = (gray, gray, gray, alpha);
@@ -1016,8 +1015,7 @@ pub fn CGContextRotateCTM(env: &mut Environment, context: CGContextRef, angle: C
 }
 pub fn CGContextScaleCTM(env: &mut Environment, context: CGContextRef, x: CGFloat, y: CGFloat) {
     log_dbg!("CGContextScaleCTM({:?})", (x, y));
-    #[cfg(windows)]
-    if context.is_null() && env.options.compare_null_setters {
+    if context.is_null() {
         return;
     }
     let host_obj = env.objc.borrow_mut::<CGContextHostObject>(context);
@@ -1030,8 +1028,7 @@ pub fn CGContextTranslateCTM(
     ty: CGFloat,
 ) {
     log_dbg!("CGContextTranslateCTM({:?})", (tx, ty));
-    #[cfg(windows)]
-    if context.is_null() && env.options.compare_null_setters {
+    if context.is_null() {
         return;
     }
     let host_obj = env.objc.borrow_mut::<CGContextHostObject>(context);
@@ -1144,11 +1141,16 @@ fn CGContextSetAlpha(env: &mut Environment, context: CGContextRef, alpha: CGFloa
     }
 }
 
-fn CGContextBeginTransparencyLayer(env: &mut Environment, context: CGContextRef, _info: CFTypeRef) {
+pub(crate) fn CGContextMultiplyAlpha(env: &mut Environment, ctx: CGContextRef, opacity: CGFloat) {
+    let alpha = env.objc.borrow::<CGContextHostObject>(ctx).global_alpha;
+    CGContextSetAlpha(env, ctx, alpha * opacity);
+}
+
+pub(crate) fn CGContextBeginTransparencyLayer(env: &mut Environment, context: CGContextRef, _info: CFTypeRef) {
     cg_bitmap_context::begin_group(env, context);
 }
 
-fn CGContextEndTransparencyLayer(env: &mut Environment, context: CGContextRef) {
+pub(crate) fn CGContextEndTransparencyLayer(env: &mut Environment, context: CGContextRef) {
     cg_bitmap_context::end_group(env, context);
 }
 
@@ -1756,19 +1758,16 @@ mod dev_246_graphics_state_tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn phase16_empty_bitmap_setup_does_not_mutate_parent() {
         use crate::frameworks::uikit::ui_graphics::{
             UIGraphicsGetCurrentContext, UIGraphicsPopContext, UIGraphicsPushContext,
         };
         let env = &mut Environment::new_fake_for_test_with_thread();
-        assert!(!env.options.compare_null_setters);
-        assert_eq!(env.options.parse_argument("--compare-null-setters"), Ok(true));
-        assert!(env.options.compare_null_setters);
         let parent = CGBitmapContextCreate(
             env, Ptr::null(), 3, 5, 8, 0, Ptr::null(), kCGImageAlphaOnly,
         );
         UIGraphicsPushContext(env, parent);
+        CGContextSetGrayFillColor(env, parent, 0.25, 0.5);
         let saved = CGContextGetCTM(env, parent);
         let empty = CGBitmapContextCreate(
             env, Ptr::null(), 0, 0, 8, 0, Ptr::null(), kCGImageAlphaOnly,
@@ -1782,6 +1781,10 @@ mod dev_246_graphics_state_tests {
         UIGraphicsPopContext(env);
         assert_eq!(UIGraphicsGetCurrentContext(env), parent);
         assert_eq!(CGContextGetCTM(env, parent), saved);
+        assert_eq!(
+            env.objc.borrow::<CGContextHostObject>(parent).rgb_fill_color,
+            (0.25, 0.25, 0.25, 0.5)
+        );
         UIGraphicsPopContext(env);
         CGContextRelease(env, parent);
     }

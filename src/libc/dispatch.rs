@@ -24,6 +24,7 @@ pub struct State {
     global_queues: HashMap<i32, MutVoidPtr>,
     copied_blocks: HashMap<u32, OwnedBlock>,
     synchronous_queue_stack: Vec<(usize, MutVoidPtr)>,
+    delayed: Vec<(u64, MutVoidPtr, MutPtr<BlockLiteral>)>,
 }
 
 struct OwnedBlock {
@@ -224,7 +225,7 @@ fn new_queue_object(env: &mut Environment, global: bool) -> MutVoidPtr {
     queue.cast()
 }
 
-fn get_main_queue(env: &mut Environment) -> MutVoidPtr {
+pub(crate) fn get_main_queue(env: &mut Environment) -> MutVoidPtr {
     let existing = env.libc_state.dispatch.main_queue;
     if !existing.is_null() {
         return existing;
@@ -438,6 +439,32 @@ fn dispatch_once(env: &mut Environment, predicate: MutPtr<i32>, block: MutPtr<Bl
 // absolute clock. Reserve zero for NOW and all ones for FOREVER.
 const FOREVER: u64 = u64::MAX;
 
+fn dispatch_after(env: &mut Environment, when: u64, queue: MutVoidPtr, block: MutPtr<BlockLiteral>) {
+    if when == FOREVER { return; }
+    assert!(when <= i64::MAX as u64, "unsupported dispatch wall clock");
+    dispatch_retain(env, queue);
+    let owned = copy_objc_block(env, block);
+    let pending = &mut env.libc_state.dispatch.delayed;
+    // Insert after equal deadlines to preserve submission order.
+    let at = pending.partition_point(|entry| entry.0 <= when);
+    pending.insert(at, (when, queue, owned));
+}
+
+/// Like the existing queue fallback, non-main queues currently execute
+/// cooperatively. Never invoke inline or let callbacks extend this batch.
+pub(crate) fn run_due_blocks(env: &mut Environment) {
+    if env.libc_state.dispatch.delayed.is_empty() { return; }
+    let now = super::mach::time::mach_absolute_time(env);
+    let pending = &mut env.libc_state.dispatch.delayed;
+    let count = pending.partition_point(|entry| entry.0 <= now);
+    let ready: Vec<_> = pending.drain(..count).collect();
+    for (_, queue, block) in ready {
+        with_queue(env, queue, |env| invoke_block_synchronously(env, block));
+        release_objc_block(env, block);
+        dispatch_release(env, queue);
+    }
+}
+
 fn dispatch_time(env: &mut Environment, when: u64, delta: i64) -> u64 {
     if when == FOREVER {
         return FOREVER;
@@ -544,6 +571,7 @@ pub const CONSTANTS: ConstantExports = &[(
 
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(dispatch_time(_, _)),
+    export_c_func!(dispatch_after(_, _, _)),
     export_c_func!(dispatch_semaphore_create(_)),
     export_c_func!(dispatch_semaphore_wait(_, _)),
     export_c_func!(dispatch_semaphore_signal(_)),
@@ -842,6 +870,14 @@ mod tests {
             _descriptor: descriptor.cast(),
         });
 
+        // Capturing a block in another block must not alias the stack slot.
+        let slot = env.mem.alloc_and_write(ConstVoidPtr::null());
+        crate::objc::_Block_object_assign(&mut env, slot, block.cast_const().cast(), 7);
+        let nested = env.mem.read(slot);
+        assert_ne!(nested.to_bits(), block.to_bits());
+        assert_eq!(env.libc_state.dispatch.copied_blocks.len(), 1);
+        crate::objc::_Block_object_dispose(&mut env, nested, 7);
+        assert!(env.libc_state.dispatch.copied_blocks.is_empty());
         assert_eq!(try_objc_block_message(&mut env, block, "copy"), Some(true));
         let copied = MutPtr::<BlockLiteral>::from_bits(env.cpu.regs()[0]);
         assert_ne!(copied, block);
@@ -963,6 +999,93 @@ mod tests {
             .dispatch
             .synchronous_queue_stack
             .is_empty());
+        });
+    }
+
+    #[test]
+    fn dispatch_operation_completion_survives_stack_and_cancellation() {
+        use crate::objc::{id, msg, msg_class, release, nil};
+        with_guest_test(|env| {
+            for index in 0..3 {
+                let marker = env.mem.alloc_and_write(0u8).cast();
+                env.objc.set_block_marker(index, marker);
+            }
+            let code = env.mem.alloc(16).cast::<u32>();
+            for (i, word) in [0xe5901014u32, 0xe5902018, 0xe5812000, 0xe12fff1e].into_iter().enumerate() {
+                env.mem.write(code + i as u32, word);
+            }
+            let result = env.mem.alloc_and_write(0u32);
+            let desc = env.mem.alloc(8).cast::<u32>();
+            env.mem.write(desc, 0);
+            env.mem.write(desc + 1, 28);
+            let block = env.mem.alloc(28).cast::<BlockLiteral>();
+            env.mem.write(block, BlockLiteral {
+                _isa: env.objc.block_marker(0).cast(), _flags: 0, _reserved: 0,
+                invoke: GuestFunction::from_addr_with_thumb_bit(code.to_bits()),
+                _descriptor: desc.cast(),
+            });
+            let captures = block.cast::<u32>();
+            env.mem.write(captures + 5, result.to_bits());
+            for cancel in [false, true] {
+                let op: id = msg_class![env; NSOperation new];
+                env.mem.write(captures + 6, 7);
+                let source: id = block.cast();
+                () = msg![env; op setCompletionBlock:source];
+                env.mem.write(captures + 6, 42);
+                if cancel { () = msg![env; op cancel]; }
+                () = msg![env; op start];
+                assert_eq!(env.mem.read(result), 7);
+                let done: id = msg![env; op completionBlock];
+                assert_eq!(done, nil);
+                env.mem.write(result, 0);
+                () = msg![env; op start];
+                assert_eq!(env.mem.read(result), 0);
+                release(env, op);
+                assert!(env.libc_state.dispatch.copied_blocks.is_empty());
+            }
+        });
+    }
+
+    #[test]
+    fn dispatch_after_copies_captures_and_runs_once_after_deadline() {
+        with_guest_test(|env| {
+            for index in 0..3 {
+                let marker = env.mem.alloc_and_write(0u8).cast();
+                env.objc.set_block_marker(index, marker);
+            }
+            let queue = new_queue_object(env, false);
+            let code = env.mem.alloc(16).cast::<u32>();
+            for (i, word) in [0xe5901014u32, 0xe5902018, 0xe5812000, 0xe12fff1e].into_iter().enumerate() {
+                env.mem.write(code + i as u32, word);
+            }
+            let result = env.mem.alloc_and_write(0u32);
+            let desc = env.mem.alloc(8).cast::<u32>();
+            env.mem.write(desc, 0);
+            env.mem.write(desc + 1, 28);
+            let block = env.mem.alloc(28).cast::<BlockLiteral>();
+            env.mem.write(block, BlockLiteral {
+                _isa: env.objc.block_marker(0).cast(), _flags: 0, _reserved: 0,
+                invoke: GuestFunction::from_addr_with_thumb_bit(code.to_bits()),
+                _descriptor: desc.cast(),
+            });
+            let captures = block.cast::<u32>();
+            env.mem.write(captures + 5, result.to_bits());
+            env.mem.write(captures + 6, 7);
+            dispatch_after(env, i64::MAX as u64, queue, block);
+            run_due_blocks(env);
+            assert_eq!(env.mem.read(result), 0);
+            env.mem.write(captures + 6, 19);
+            dispatch_after(env, 0, queue, block);
+            dispatch_release(env, queue);
+            env.mem.write(captures + 6, 42);
+            assert_eq!(env.mem.read(result), 0);
+            run_due_blocks(env);
+            assert_eq!(env.mem.read(result), 19);
+            env.libc_state.dispatch.delayed[0].0 = 0;
+            run_due_blocks(env);
+            assert_eq!(env.mem.read(result), 7);
+            assert!(env.libc_state.dispatch.copied_blocks.is_empty());
+            assert!(env.libc_state.dispatch.delayed.is_empty());
         });
     }
 

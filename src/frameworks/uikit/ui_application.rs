@@ -499,6 +499,21 @@ pub(super) fn UIApplicationMain(
                 release(env, ns_main_nib_filename);
                 let _: id = msg![env; nib instantiateWithOwner:ui_application
                                                options:nil];
+                // A main nib may supply the only application window before
+                // the delegate asks for keyWindow to install its root view.
+                let windows = &env.framework_state.uikit.ui_view.ui_window;
+                if let [window] = windows.windows.as_slice() {
+                    let window = *window;
+                    let has_key = windows.key_window.is_some();
+                    let count = windows.windows.len();
+                    {
+                        let level: f32 = msg![env; window windowLevel];
+                        let hidden: bool = msg![env; window isHidden];
+                        if main_nib_needs_key(has_key, count, level, hidden) {
+                            () = msg![env; window makeKeyWindow];
+                        }
+                    }
+                }
             } else {
                 log!(
                     "Warning: couldn't load main nib file {:?}",
@@ -969,4 +984,18 @@ mod tests {
         release(env, notification);
         release(env, pool);
     }
+}
+
+fn main_nib_needs_key(has_key: bool, count: usize, level: f32, hidden: bool) -> bool {
+    !has_key && count == 1 && level == 0.0 && !hidden
+}
+
+#[test]
+fn phase32_main_nib_key_only_for_single_normal_visible_window() {
+    assert!(main_nib_needs_key(false, 1, 0.0, false));
+    assert!(!main_nib_needs_key(true, 1, 0.0, false));
+    assert!(!main_nib_needs_key(false, 2, 0.0, false));
+    assert!(!main_nib_needs_key(false, 0, 0.0, false));
+    assert!(!main_nib_needs_key(false, 1, 1000.0, false));
+    assert!(!main_nib_needs_key(false, 1, 0.0, true));
 }

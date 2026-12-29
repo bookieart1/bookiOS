@@ -124,6 +124,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 };
 
 pub const CONSTANTS: ConstantExports = &[
+    ("_NSURLErrorKey", HostConstant::NSString("NSURL")),
     (
         "_NSLocalizedDescriptionKey",
         HostConstant::NSString(NSLocalizedDescriptionKey),
@@ -155,6 +156,13 @@ mod tests {
     use super::*;
     use crate::objc::{msg_class, release};
     use crate::Environment;
+
+    #[test]
+    fn url_error_key_uses_foundation_user_info_spelling() {
+        let mut keys = CONSTANTS.iter().filter(|(name, _)| *name == "_NSURLErrorKey");
+        assert!(matches!(keys.next(), Some((_, HostConstant::NSString("NSURL")))));
+        assert!(keys.next().is_none());
+    }
 
     #[test]
     fn phase28_posix_domain_round_trips_separately_from_cocoa() {

@@ -13,6 +13,7 @@ use crate::frameworks::foundation::ns_run_loop::{
     add_perform_request, cancel_perform_requests,
 };
 use crate::libc::sys::socket::sockaddr;
+use crate::libc::dispatch::{dispatch_release, dispatch_retain, with_queue};
 use crate::mem::{ConstPtr, MutPtr, MutVoidPtr, Ptr, SafeRead};
 use crate::objc::{id, msg, nil, objc_classes, Class, ClassExports, HostObject, SEL};
 use crate::Environment;
@@ -34,6 +35,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())_touchHLE_deliverOfflineCallback:(id)_unused {
     deliver_offline_callback(env, this)
 }
+
+- (())dealloc {
+    let queue = env.objc.borrow::<SCNetworkReachabilityHostObject>(this).queue;
+    dispatch_release(env, queue);
+    env.objc.dealloc_object(this, &mut env.mem)
+}
 @end
 
 };
@@ -43,6 +50,7 @@ struct SCNetworkReachabilityHostObject {
     callback: Option<(GuestFunction, MutVoidPtr)>,
     delivered_offline_callback: bool,
     offline_callback_pending: bool,
+    queue: MutVoidPtr,
 }
 impl HostObject for SCNetworkReachabilityHostObject {}
 
@@ -82,6 +90,7 @@ fn SCNetworkReachabilityCreateWithName(
         isa,
         Box::new(SCNetworkReachabilityHostObject {
             address: None,
+            queue: MutVoidPtr::null(),
             callback: None,
             delivered_offline_callback: false,
             offline_callback_pending: false,
@@ -112,6 +121,7 @@ fn SCNetworkReachabilityCreateWithAddress(
         isa,
         Box::new(SCNetworkReachabilityHostObject {
             address: Some(address_val.to_sockaddr_v4()),
+            queue: MutVoidPtr::null(),
             callback: None,
             delivered_offline_callback: false,
             offline_callback_pending: false,
@@ -246,6 +256,31 @@ fn SCNetworkReachabilitySetCallback(
     true
 }
 
+fn SCNetworkReachabilitySetDispatchQueue(
+    env: &mut Environment,
+    target: SCNetworkReachabilityRef,
+    queue: MutVoidPtr,
+) -> bool {
+    if target == nil || env.options.network_access { return false; }
+    let host = env.objc.borrow::<SCNetworkReachabilityHostObject>(target);
+    let previous = host.queue;
+    if previous.is_null() && host.offline_callback_pending { return false; }
+    if !queue.is_null() && host.callback.is_none() { return false; }
+    if queue.is_null() && previous.is_null() { return true; }
+    let loop_id: id = crate::msg_class![env; NSRunLoop mainRunLoop];
+    if queue != previous {
+        dispatch_retain(env, queue);
+        env.objc.borrow_mut::<SCNetworkReachabilityHostObject>(target).queue = queue;
+        dispatch_release(env, previous);
+    }
+    if queue.is_null() {
+        SCNetworkReachabilityUnscheduleFromRunLoop(env, target, loop_id, nil)
+    } else {
+        // Use the same one-shot asynchronous offline event as run-loop clients.
+        SCNetworkReachabilityScheduleWithRunLoop(env, target, loop_id, nil)
+    }
+}
+
 fn SCNetworkReachabilityScheduleWithRunLoop(
     env: &mut Environment,
     target: SCNetworkReachabilityRef,
@@ -335,7 +370,17 @@ fn deliver_offline_callback(env: &mut Environment, target: SCNetworkReachability
                 0,
             ],
         );
-        () = callback.call_from_host(env, (target, 0_u32, info));
+        let queue = env.objc.borrow::<SCNetworkReachabilityHostObject>(target).queue;
+        if queue.is_null() {
+            () = callback.call_from_host(env, (target, 0_u32, info));
+        } else {
+            // The callback can unschedule itself.
+            dispatch_retain(env, queue);
+            with_queue(env, queue, |env| {
+                () = callback.call_from_host(env, (target, 0_u32, info));
+            });
+            dispatch_release(env, queue);
+        }
     }
 }
 
@@ -364,6 +409,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(SCNetworkReachabilityCreateWithAddress(_, _)),
     export_c_func!(SCNetworkReachabilityGetFlags(_, _)),
     export_c_func!(SCNetworkReachabilitySetCallback(_, _, _)),
+    export_c_func!(SCNetworkReachabilitySetDispatchQueue(_, _)),
     export_c_func!(SCNetworkReachabilityScheduleWithRunLoop(_, _, _)),
     export_c_func!(SCNetworkReachabilityUnscheduleFromRunLoop(_, _, _)),
 ];
@@ -382,12 +428,32 @@ mod tests {
             class,
             Box::new(SCNetworkReachabilityHostObject {
                 address: None,
+                queue: MutVoidPtr::null(),
                 callback: None,
                 delivered_offline_callback: false,
                 offline_callback_pending: false,
             }),
             &mut env.mem,
         )
+    }
+
+    #[test]
+    fn reachability_dispatch_defers_deduplicates_and_cancels() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        env.options.network_access = false;
+        let target = new_test_target(env);
+        let queue = crate::libc::dispatch::get_main_queue(env);
+        let run_loop: id = msg_class![env; NSRunLoop mainRunLoop];
+        let selector = offline_callback_selector(env);
+        let callback = GuestFunction::from_addr_with_thumb_bit(0x1001);
+        assert!(SCNetworkReachabilitySetCallback(env, target, callback, Ptr::null()));
+        for _ in 0..2 {
+            assert!(SCNetworkReachabilitySetDispatchQueue(env, target, queue));
+        }
+        assert_eq!(pending_perform_request_count(env, run_loop, target, selector), 1);
+        assert!(SCNetworkReachabilitySetDispatchQueue(env, target, MutVoidPtr::null()));
+        assert_eq!(pending_perform_request_count(env, run_loop, target, selector), 0);
+        release(env, target);
     }
 
     #[test]

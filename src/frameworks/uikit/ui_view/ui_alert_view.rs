@@ -60,6 +60,27 @@ mod tests {
     }
 
     #[test]
+    fn buttonless_progress_returns_to_guest_until_programmatic_dismissal() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let title = ns_string::get_static_str(env, "Progress");
+        let alert: id = msg_class![env; UIAlertView alloc];
+        let alert: id = msg![env; alert initWithTitle:title message:nil delegate:nil
+            defaultButton:nil cancelButton:nil otherButtons:nil];
+        () = msg![env; alert show];
+        () = msg![env; alert show];
+        let visible: bool = msg![env; alert isVisible];
+        assert!(visible);
+        assert!(env.objc.borrow::<UIAlertViewHostObject>(alert).presentation_owned);
+        () = msg![env; alert dismissWithClickedButtonIndex:(-1i32) animated:false];
+        assert!(env.objc.borrow::<UIAlertViewHostObject>(alert).dismissal_scheduled);
+        release(env, alert);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
     fn historical_initializer_accepts_one_other_button_title() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let env = &mut env;
@@ -490,6 +511,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<UIAlertViewHostObject>(this).cancel_button_index = index;
 }
 
+- (bool)isVisible {
+    env.objc.borrow::<UIAlertViewHostObject>(this).shown
+}
+
 - (())show {
     if env.objc.borrow::<UIAlertViewHostObject>(this).shown {
         return;
@@ -532,13 +557,17 @@ pub const CLASSES: ClassExports = objc_classes! {
     // loop/autorelease pool, so take that ownership before crossing into host
     // UI. The delayed delegate callback releases it after dismissal.
     retain(env, this); // UIKit presentation ownership.
-    retain(env, this); // Keep the object alive across the synchronous host bridge.
 
     let cancel_button = usize::try_from(cancel_index)
         .ok()
         .filter(|&i| i < buttons.len());
     let mut text_fields = Vec::new();
     collect_text_fields(env, this, &mut text_fields);
+    // Progress alerts have no user action. Let the guest dismiss them.
+    if !is_action_sheet && buttons.is_empty() && text_fields.is_empty() {
+        return;
+    }
+    retain(env, this); // Keep the object alive across the synchronous host bridge.
     let index = if text_fields.is_empty() {
         env.on_parent_stack_in_coroutine(|window, _| {
             window.show_alert(&title, &message, &buttons, cancel_button)
@@ -588,6 +617,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dismissWithClickedButtonIndex:(NSInteger)index animated:(bool)_animated {
     let count = env.objc.borrow::<UIAlertViewHostObject>(this).button_titles.len() as NSInteger;
+    if count == 0 && (index == -1 || index == 0) {
+        schedule_dismissal(env, this, index);
+        return;
+    }
     if index < 0 || index >= count {
         return;
     }
@@ -625,6 +658,10 @@ pub const CLASSES: ClassExports = objc_classes! {
             ]
         };
         for name in names {
+            if name.contains(":clickedButtonAtIndex:")
+                && env.objc.borrow::<UIAlertViewHostObject>(this).button_titles.is_empty() {
+                continue;
+            }
             let sel: SEL = env.objc.register_host_selector(name.to_string(), &mut env.mem);
             let responds: bool = msg![env; delegate respondsToSelector:sel];
             if responds {
@@ -671,9 +708,6 @@ destructiveButtonTitle:(id)destructive_title
 
 - (NSInteger)destructiveButtonIndex {
     env.objc.borrow::<UIAlertViewHostObject>(this).destructive_button_index
-}
-- (bool)isVisible {
-    env.objc.borrow::<UIAlertViewHostObject>(this).shown
 }
 - (())showInView:(id)_view { () = msg![env; this show]; }
 - (())showFromToolbar:(id)_toolbar { () = msg![env; this show]; }

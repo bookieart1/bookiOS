@@ -450,7 +450,7 @@ fn phase28_escaping_byref_shares_forwarding_and_outlives_stack() {
 /// could still be called on even if minimal iOS version is set to 3.x?
 ///
 /// ref. <https://clang.llvm.org/docs/Block-ABI-Apple.html#runtime-helper-functions>
-fn _Block_object_assign(
+pub(crate) fn _Block_object_assign(
     env: &mut Environment,
     dest: MutPtr<ConstVoidPtr>,
     object: ConstVoidPtr,
@@ -462,7 +462,16 @@ fn _Block_object_assign(
         return;
     }
     const BLOCK_FIELD_IS_OBJECT: i32 = 3;
+    const BLOCK_FIELD_IS_BLOCK: i32 = 7;
     let kind = flags & 0xff;
+    if kind == BLOCK_FIELD_IS_BLOCK && !object.is_null() {
+        // Nested stack blocks must outlive their defining frame, including
+        // captures retained by their own compiler-generated copy helpers.
+        let source: id = object.cast_mut().cast();
+        let owned: id = msg![env; source copy];
+        env.mem.write(dest, owned.cast_const().cast());
+        return;
+    }
     if kind == BLOCK_FIELD_IS_OBJECT && !object.is_null() {
         retain(env, object.cast_mut().cast());
     }
@@ -475,14 +484,15 @@ fn _Block_object_assign(
     );
 }
 
-fn _Block_object_dispose(env: &mut Environment, object: ConstVoidPtr, flags: i32) {
+pub(crate) fn _Block_object_dispose(env: &mut Environment, object: ConstVoidPtr, flags: i32) {
     if flags & 0xf == 8 && !object.is_null() {
         dispose_byref(env, object);
         return;
     }
     const BLOCK_FIELD_IS_OBJECT: i32 = 3;
     let kind = flags & 0xff;
-    if kind == BLOCK_FIELD_IS_OBJECT && !object.is_null() {
+    const BLOCK_FIELD_IS_BLOCK: i32 = 7;
+    if matches!(kind, BLOCK_FIELD_IS_OBJECT | BLOCK_FIELD_IS_BLOCK) && !object.is_null() {
         release(env, object.cast_mut().cast());
     }
     log_dbg!(

@@ -155,6 +155,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     ],
     constant_exports: &[
         ns_error::CONSTANTS,
+        ns_stream::CONSTANTS,
         ns_calendar::CONSTANTS,
         ns_exception::CONSTANTS,
         ns_file_manager::CONSTANTS,

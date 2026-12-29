@@ -113,11 +113,25 @@ fn objc_retain(env: &mut Environment, object: id) -> id {
     retain(env, object)
 }
 
+fn objc_retainBlock(env: &mut Environment, block: id) -> id {
+    // ARC must move stack captures to owned storage. A plain retain would
+    // leave the caller with a dangling pointer after the stack unwinds.
+    if block == nil { return nil; }
+    crate::msg![env; block copy]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::frameworks::foundation::ns_string;
     use crate::{msg, msg_class};
+
+    #[test]
+    fn dispatch_arc_retain_block_exports_and_handles_nil() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        assert!(FUNCTIONS.iter().any(|(name, _)| *name == "_objc_retainBlock"));
+        assert_eq!(objc_retainBlock(&mut env, nil), nil);
+    }
 
     #[test]
     fn class_from_string_returns_known_class_or_nil() {
@@ -212,4 +226,5 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(objc_release(_)),
     export_c_func!(objc_autoreleaseReturnValue(_)),
     export_c_func!(objc_retain(_)),
+    export_c_func!(objc_retainBlock(_)),
 ];

@@ -9,7 +9,7 @@ use crate::abi::{CallFromHost, GuestFunction};
 use crate::dyld::{ConstantExports, HostConstant};
 use crate::frameworks::foundation::{ns_string, NSInteger};
 use crate::mem::{MutPtr, MutVoidPtr, SafeRead};
-use crate::objc::{id, msg, msg_class, nil, objc_classes, release, ClassExports, HostObject, NSZonePtr};
+use crate::objc::{id, msg, msg_class, msg_super, nil, objc_classes, release, ClassExports, HostObject, NSZonePtr};
 use crate::Environment;
 
 const GK_ERROR_DOMAIN: &str = "GKErrorDomain";
@@ -122,7 +122,50 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 @end
 
+@implementation GKAchievementViewController: UINavigationController
+
+// Non-retaining, distinct from the navigation controller's delegate.
+- (())setAchievementDelegate:(id)delegate {
+    let delegates = &mut env.framework_state.game_kit.achievement_delegates;
+    if delegate == nil {
+        delegates.remove(&this);
+    } else {
+        delegates.insert(this, delegate);
+    }
+}
+
+- (id)achievementDelegate {
+    env.framework_state.game_kit.achievement_delegates.get(&this).copied().unwrap_or(nil)
+}
+
+- (())dealloc {
+    env.framework_state.game_kit.achievement_delegates.remove(&this);
+    msg_super![env; this dealloc]
+}
+
+@end
+
 };
+
+#[test]
+fn achievement_controller_delegate_is_assigned_and_cleared() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let controller: id = msg_class![env; GKAchievementViewController new];
+    let other: id = msg_class![env; NSObject new];
+    let before = env.objc.get_refcount(other).get();
+    for value in [other, nil, other] {
+        () = msg![env; controller setAchievementDelegate:value];
+        let read: id = msg![env; controller achievementDelegate];
+        assert_eq!(read, value);
+        assert_eq!(env.objc.get_refcount(other).get(), before);
+    }
+    release(env, controller);
+    assert!(env.framework_state.game_kit.achievement_delegates.is_empty());
+    release(env, other);
+    env.mem.free(stack);
+}
 
 pub const CONSTANTS: ConstantExports = &[(
     "_GKErrorDomain",

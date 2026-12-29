@@ -951,19 +951,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
     let path = ns_string::to_rust_string(env, path);
-    let tmp = deserialize_plist_from_file(
-        env,
-        GuestPath::new(&path),
-        /* array_expected: */ false
-    );
-    if tmp == nil {
-        return nil;
-    }
-    // We should respect mutability of the top most container!
-    let res = msg_class![env; NSMutableDictionary alloc];
-    let res = msg![env; res initWithDictionary:tmp];
-    release(env, tmp);
-    res
+    use super::ns_property_list_serialization as plist;
+    plist::deserialize_plist_from_file_with_mutability(
+        env, GuestPath::new(&path), false, plist::NSPropertyListMutableContainers,
+    )
 }
 - (id)initWithContentsOfURL:(id)url { // NSURL*
     release(env, this);

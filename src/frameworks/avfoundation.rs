@@ -23,6 +23,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     ],
     constant_exports: &[
         av_asset::CONSTANTS,
+        av_player_layer::CONSTANTS,
         av_audio_session::CONSTANTS,
         av_capture::CONSTANTS,
     ],

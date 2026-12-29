@@ -44,6 +44,7 @@ struct NSOperationHostObject {
     invocation: id,
     /// NSBlockOperation owns a copy because the source can be a stack block.
     block: Option<CopiedBlock>,
+    completion: id,
     cancelled: bool,
     executing: bool,
     finished: bool,
@@ -79,6 +80,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         argument_is_word: false,
         invocation: nil,
         block: None,
+        completion: nil,
         cancelled: false,
         executing: false,
         finished: false,
@@ -91,15 +93,30 @@ pub const CLASSES: ClassExports = objc_classes! {
     if env.objc.borrow::<NSOperationHostObject>(this).finished {
         return;
     }
-    if env.objc.borrow::<NSOperationHostObject>(this).cancelled {
-        env.objc.borrow_mut::<NSOperationHostObject>(this).finished = true;
-        return;
+    if !env.objc.borrow::<NSOperationHostObject>(this).cancelled {
+        env.objc.borrow_mut::<NSOperationHostObject>(this).executing = true;
+        let _: () = msg![env; this main];
     }
-    env.objc.borrow_mut::<NSOperationHostObject>(this).executing = true;
-    let _: () = msg![env; this main];
     let host_object = env.objc.borrow_mut::<NSOperationHostObject>(this);
     host_object.executing = false;
     host_object.finished = true;
+    // Detach before invoking guest code, which can clear its own completion.
+    let completion = std::mem::replace(&mut host_object.completion, nil);
+    if completion != nil {
+        invoke_block_synchronously(env, completion.cast());
+        release(env, completion);
+    }
+}
+
+- (id)completionBlock {
+    env.objc.borrow::<NSOperationHostObject>(this).completion
+}
+
+- (())setCompletionBlock:(id)block {
+    let owned: id = msg![env; block copy];
+    let host = env.objc.borrow_mut::<NSOperationHostObject>(this);
+    let old = std::mem::replace(&mut host.completion, owned);
+    release(env, old);
 }
 
 - (())main {}
@@ -135,6 +152,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())removeDependency:(id)_operation {}
 
 - (())dealloc {
+    let completion = env.objc.borrow::<NSOperationHostObject>(this).completion;
+    release(env, completion);
     let (target, object, invocation, word) = {
         let host_object = env.objc.borrow::<NSOperationHostObject>(this);
         (host_object.target, host_object.object, host_object.invocation, host_object.argument_is_word)

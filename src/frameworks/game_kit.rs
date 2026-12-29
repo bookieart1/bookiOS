@@ -18,6 +18,8 @@ mod gk_matchmaker;
 
 #[derive(Default)]
 pub(super) struct State {
+    leaderboards: std::collections::HashMap<crate::objc::id, gk_leaderboard::Presentation>,
+    achievement_delegates: std::collections::HashMap<crate::objc::id, crate::objc::id>,
     local: Option<crate::objc::id>,
     matchmaker: Option<crate::objc::id>,
     pending: Vec<crate::libc::dispatch::CopiedBlock>,

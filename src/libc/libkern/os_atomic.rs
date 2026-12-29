@@ -49,6 +49,25 @@ fn OSAtomicCompareAndSwap32(
     OSAtomicCompareAndSwap32Barrier(env, old_value, new_value, the_value)
 }
 
+fn OSAtomicCompareAndSwapInt(
+    env: &mut Environment,
+    old_value: i32,
+    new_value: i32,
+    the_value: MutPtr<i32>,
+) -> bool {
+    OSAtomicCompareAndSwap32(env, old_value, new_value, the_value)
+}
+
+#[test]
+fn atomic_int_checks_old_value_before_writing() {
+    let mut env = Environment::new_fake_for_test();
+    let slot = env.mem.alloc_and_write(-1i32);
+    assert!(!OSAtomicCompareAndSwapInt(&mut env, 0, 5, slot));
+    assert_eq!(env.mem.read(slot), -1);
+    assert!(OSAtomicCompareAndSwapInt(&mut env, -1, 5, slot));
+    assert_eq!(env.mem.read(slot), 5);
+}
+
 fn OSAtomicCompareAndSwapIntBarrier(
     env: &mut Environment,
     old_value: i32,
@@ -127,6 +146,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(OSAtomicOr32(_, _)),
     export_c_func!(OSAtomicOr32Barrier(_, _)),
     export_c_func!(OSAtomicCompareAndSwap32(_, _, _)),
+    export_c_func!(OSAtomicCompareAndSwapInt(_, _, _)),
     export_c_func!(OSAtomicCompareAndSwapIntBarrier(_, _, _)),
     export_c_func!(OSAtomicCompareAndSwap32Barrier(_, _, _)),
     export_c_func!(OSAtomicCompareAndSwapPtr(_, _, _)),

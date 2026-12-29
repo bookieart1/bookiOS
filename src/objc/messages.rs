@@ -35,6 +35,48 @@ pub(super) struct ThreadInitializer {
     waiters: u32,
 }
 
+fn literal_fits(start: u32, size: u32, address: u32) -> bool {
+    address % 4 == 0 && address.checked_sub(start)
+        .and_then(|offset| offset.checked_add(20)).is_some_and(|end| end <= size)
+}
+
+// Guest-linked Blocks runtimes supply their own Objective-C classes and
+// methods. Static global literals never went through NSObject allocation.
+// Initialize their class and leave dispatch, copying and ownership to it.
+fn guest_block_instance(env: &Environment, receiver: id, class: Class) -> bool {
+    if env.objc.get_host_object(receiver).is_some() { return false; }
+    // PLBlocks also owns its stack and heap representations, including
+    // the transitions between them. Dispatch only for real linked classes.
+    if env.objc.get_host_object(class).is_some_and(|host|
+        host.as_any().is::<super::ClassHostObject>())
+        && env.objc.classes.get("PLBlock").is_some_and(|&base|
+            env.objc.class_is_subclass_of(class, base))
+    {
+        return true;
+    }
+    let address = receiver.to_bits();
+    env.bins.iter().any(|bin| {
+        let in_section = |name: &str, addr: u32, bytes: u32| bin.sections.iter().any(|s|
+            s.name == name && addr.checked_sub(s.addr)
+                .and_then(|off| off.checked_add(bytes)).is_some_and(|end| end <= s.size));
+        bin.sections.iter().any(|s| matches!(s.name.as_str(), "__data" | "__const")
+            && literal_fits(s.addr, s.size, address))
+            && in_section("__objc_data", class.to_bits(), 20)
+            && env.objc.try_get_class_name(class).is_some()
+            && env.mem.read(receiver.cast::<u32>() + 1) & (1 << 28) != 0
+            && in_section("__text", env.mem.read(receiver.cast::<u32>() + 3) & !1, 2)
+    })
+}
+
+#[test]
+fn static_literal_fits_entire_header() {
+    assert!(literal_fits(0x1000, 24, 0x1004));
+    assert!(!literal_fits(0x1000, 23, 0x1004));
+    assert!(!literal_fits(0x1000, 24, 0xffc));
+    assert!(!literal_fits(0x1000, 24, 0x1001));
+    assert!(!literal_fits(0, 24, u32::MAX - 3));
+}
+
 pub fn maybe_initialize_class(env: &mut Environment, receiver: id) {
     if env.objc.get_host_object(receiver).is_none() {
         let isa = ObjC::try_read_isa(receiver, &env.mem).unwrap_or(nil);
@@ -411,7 +453,8 @@ fn objc_msgSend_inner(
     if !skip_initialize {
         // Block literals can reside on a guest stack or in static storage.
         // Their class is registered, but they are not alloc-created objects.
-        let target = if env.objc.is_block_marker(orig_class) { orig_class } else { receiver };
+        let target = if env.objc.is_block_marker(orig_class)
+            || guest_block_instance(env, receiver, orig_class) { orig_class } else { receiver };
         maybe_initialize_class(env, target);
     }
 

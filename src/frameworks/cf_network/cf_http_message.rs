@@ -14,7 +14,7 @@ use crate::frameworks::core_foundation::cf_url::CFURLRef;
 use crate::frameworks::core_foundation::{CFOptionFlags, CFTypeRef};
 use crate::frameworks::foundation::ns_string;
 use crate::mem::{MutVoidPtr, Ptr};
-use crate::objc::msg;
+use crate::objc::{id, msg, msg_class};
 use crate::Environment;
 
 // Note: on iOS SDK side this type is defined as a pointer to an opaque struct
@@ -29,14 +29,15 @@ fn CFHTTPMessageCreateRequest(
     http_version: CFStringRef,
 ) -> CFHTTPMessageRef {
     assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default()); // unimplemented
-    let url_desc = msg![env; url description];
-    log!(
-        "TODO: CFHTTPMessageCreateRequest({}, '{}', {}) -> NULL",
-        ns_string::to_rust_string(env, request_method),
-        ns_string::to_rust_string(env, url_desc),
-        ns_string::to_rust_string(env, http_version),
-    );
-    Ptr::null()
+    if url.is_null() || request_method.is_null() {
+        return Ptr::null();
+    }
+    // No wire format is generated while transport is offline.
+    let _ = http_version;
+    let request: id = msg_class![env; NSMutableURLRequest alloc];
+    let request: id = msg![env; request initWithURL:url];
+    () = msg![env; request setHTTPMethod:request_method];
+    request
 }
 
 fn CFHTTPMessageSetHeaderFieldValue(
@@ -46,18 +47,13 @@ fn CFHTTPMessageSetHeaderFieldValue(
     value: CFStringRef,
 ) {
     if !message.is_null() {
-        todo!(
-            "CFHTTPMessageSetHeaderFieldValue({:?}, {}, {})",
-            message,
-            ns_string::to_rust_string(env, header_field),
-            ns_string::to_rust_string(env, value)
-        );
+        () = msg![env; message setValue:value forHTTPHeaderField:header_field];
     }
 }
 
-fn CFHTTPMessageSetBody(_env: &mut Environment, message: CFHTTPMessageRef, body_data: CFDataRef) {
+fn CFHTTPMessageSetBody(env: &mut Environment, message: CFHTTPMessageRef, body_data: CFDataRef) {
     if !message.is_null() {
-        todo!("CFHTTPMessageSetBody({:?}, {:?})", message, body_data);
+        () = msg![env; message setHTTPBody:body_data];
     }
 }
 
@@ -67,14 +63,12 @@ fn CFReadStreamCreateForHTTPRequest(
     message: CFHTTPMessageRef,
 ) -> CFReadStreamRef {
     assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default()); // unimplemented
-    if !message.is_null() {
-        todo!(
-            "CFReadStreamCreateForHTTPRequest({:?}, {:?})",
-            allocator,
-            message,
-        );
+    if message.is_null() {
+        return Ptr::null();
     }
-    Ptr::null()
+    // Construction is local. Opening reports the same finite network error
+    // as a socket stream, even if the caller releases the request immediately.
+    crate::frameworks::core_foundation::cf_socket_stream::new_offline_stream(env)
 }
 
 fn CFReadStreamSetProperty(
@@ -129,6 +123,10 @@ const kCFStreamPropertySSLSettings: &str = "kCFStreamPropertySSLSettings";
 const kCFStreamPropertyHTTPResponseHeader: &str = "kCFStreamPropertyHTTPResponseHeader";
 
 pub const CONSTANTS: ConstantExports = &[
+    (
+        "_kCFStreamPropertyHTTPShouldAutoredirect",
+        HostConstant::NSString("kCFStreamPropertyHTTPShouldAutoredirect"),
+    ),
     (
         "_kCFNetworkProxiesHTTPEnable",
         HostConstant::NSString("HTTPEnable"),
@@ -193,9 +191,38 @@ mod proxy_constant_tests {
     use super::*;
 
     #[test]
-    fn http_proxy_dictionary_keys_are_exported() {
+    fn offline_http_stream_survives_request_release_and_reports_error() {
+        use crate::frameworks::core_foundation::cf_socket_stream;
+        use crate::objc::release;
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let text = ns_string::get_static_str(env, "https://offline.invalid/");
+        let url: id = msg_class![env; NSURL alloc];
+        let url: id = msg![env; url initWithString:text];
+        let method = ns_string::get_static_str(env, "GET");
+        let request = CFHTTPMessageCreateRequest(env, kCFAllocatorDefault, method, url, Ptr::null());
+        let key = ns_string::get_static_str(env, "X-Test");
+        CFHTTPMessageSetHeaderFieldValue(env, request, key, method);
+        let stream = CFReadStreamCreateForHTTPRequest(env, kCFAllocatorDefault, request);
+        release(env, request);
+        release(env, url);
+        assert!(cf_socket_stream::is_socket(env, stream));
+        () = msg![env; stream open];
+        let code = cf_socket_stream::error(env, stream).error;
+        assert_eq!(code, crate::libc::errno::ENETUNREACH);
+        () = msg![env; stream close];
+        release(env, stream);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
+    fn http_stream_and_proxy_keys_are_exported() {
         let names: Vec<_> = CONSTANTS.iter().map(|(name, _)| *name).collect();
         for required in [
+            "_kCFStreamPropertyHTTPShouldAutoredirect",
             "_kCFNetworkProxiesHTTPEnable",
             "_kCFNetworkProxiesHTTPProxy",
             "_kCFNetworkProxiesHTTPPort",

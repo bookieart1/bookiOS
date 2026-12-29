@@ -73,6 +73,7 @@ pub(super) struct CALayerHostObject {
     /// the storage so AVFoundation subclasses keep the exact CALayer host
     /// representation required by inherited layer behavior.
     media_player: id,
+    video_gravity: id,
     /// For CAEAGLLayer only
     pub(super) drawable_properties: id,
     /// Last storage allocation in guest pixels, for the opt-in launch check.
@@ -215,6 +216,58 @@ impl CALayerHostObject {
     }
 }
 
+// Snapshot the model tree in the receiver's own coordinates. GPU-only
+// surfaces have no bitmap backing here. Do not read the host framebuffer.
+fn snapshot_layer(env: &mut Environment, layer: id, ctx: CGContextRef, root: bool) {
+    use crate::frameworks::core_graphics::{
+        cg_bitmap_context::CGBitmapContextCreateImage, cg_context::*, cg_image::CGImageRelease,
+    };
+    let model = env.objc.borrow::<CALayerHostObject>(layer);
+    if model.hidden || model.opacity <= 0.0 { return; }
+    () = msg![env; layer displayIfNeeded];
+    let model = env.objc.borrow::<CALayerHostObject>(layer).clone();
+    CGContextSaveGState(env, ctx);
+    if !root {
+        CGContextConcatCTM(env, ctx, model.superlayer_to_layer_transform());
+    }
+    if model.masks_to_bounds {
+        CGContextClipToRect(env, ctx, model.bounds);
+    }
+    let group = model.opacity < 1.0;
+    if group {
+        CGContextMultiplyAlpha(env, ctx, model.opacity);
+        CGContextBeginTransparencyLayer(env, ctx, Ptr::null());
+    }
+    let bounds = model.bounds;
+    if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
+        if let Some(ref c) = model.background_color {
+            CGContextSetRGBFillColor(env, ctx, c.r, c.g, c.b, c.a);
+            CGContextFillRect(env, ctx, bounds);
+        }
+        if model.contents != nil {
+            CGContextDrawImage(env, ctx, bounds, model.contents);
+        } else if let Some(source) = model.cg_context {
+            let image = CGBitmapContextCreateImage(env, source);
+            if !image.is_null() {
+                CGContextDrawImage(env, ctx, bounds, image);
+                CGImageRelease(env, image);
+            }
+        }
+    }
+    CGContextConcatCTM(env, ctx, model.child_space());
+    let mut children = model.sublayers;
+    // Drawing callbacks may detach siblings.
+    for &child in &children { retain(env, child); }
+    children.sort_by(|a,b| env.objc.borrow::<CALayerHostObject>(*a).z_position
+        .total_cmp(&env.objc.borrow::<CALayerHostObject>(*b).z_position));
+    for child in children {
+        snapshot_layer(env, child, ctx, false);
+        release(env, child);
+    }
+    if group { CGContextEndTransparencyLayer(env, ctx); }
+    CGContextRestoreGState(env, ctx);
+}
+
 fn layer_filter(env: &mut Environment, filter: id) -> &'static str {
     if filter == nil { return kCAFilterLinear; }
     match to_rust_string(env, filter).as_ref() {
@@ -315,6 +368,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         min_filter: kCAFilterLinear,
         mag_filter: kCAFilterLinear,
         media_player: nil,
+        video_gravity: nil,
         drawable_properties: nil,
         launch_storage: None,
         presented_pixels: None,
@@ -338,6 +392,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         drawable_properties,
         contents,
         media_player,
+        video_gravity,
         superlayer,
         cg_context,
         ref mut sublayers,
@@ -364,6 +419,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if media_player != nil {
         release(env, media_player);
     }
+    release(env, video_gravity);
 
     if let Some(cg_context) = cg_context {
         CGContextRelease(env, cg_context);
@@ -766,6 +822,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<CALayerHostObject>(this).needs_display_on_bounds_change = value;
 }
 
+- (())renderInContext:(CGContextRef)context {
+    if !context.is_null() {
+        snapshot_layer(env, this, context, true);
+    }
+}
+
 - (())drawInContext:(CGContextRef)context {
     let delegate = env.objc.borrow::<CALayerHostObject>(this).delegate;
     if has_draw_delegate(env, delegate) {
@@ -1066,6 +1128,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 };
 
+pub(crate) fn video_gravity(env: &Environment, layer: id) -> id {
+    env.objc.borrow::<CALayerHostObject>(layer).video_gravity
+}
+
+pub(crate) fn set_video_gravity(env: &mut Environment, layer: id, owned: id) {
+    let host = env.objc.borrow_mut::<CALayerHostObject>(layer);
+    let old = std::mem::replace(&mut host.video_gravity, owned);
+    release(env, old);
+}
+
 pub(crate) fn media_player(env: &Environment, layer: id) -> id {
     env.objc.borrow::<CALayerHostObject>(layer).media_player
 }
@@ -1329,6 +1401,44 @@ mod tests {
         assert_eq!(child.apply_to_point(CGPoint { x: 60.0, y: 24.0 }), CGPoint { x: 70.0, y: 28.0 });
         release(env, layer);
         release(env, pool);
+    }
+
+    #[test]
+    fn phase30_snapshot_offsets_child_clips_and_restores_state() {
+        use crate::frameworks::core_graphics::{cg_color::from_rgba, cg_image::kCGImageAlphaOnly};
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let data = env.mem.calloc(4);
+        let ctx = CGBitmapContextCreate(env, data, 4, 1, 8, 4, Ptr::null(), kCGImageAlphaOnly);
+        let parent: id = msg_class![env; CALayer new];
+        let child: id = msg_class![env; CALayer new];
+        let color = from_rgba(env, (1., 0., 0., 1.));
+        () = msg![env; child setBackgroundColor:color];
+        release(env, color);
+        () = msg![env; parent addSublayer:child];
+        let layer = env.objc.borrow_mut::<CALayerHostObject>(parent);
+        layer.bounds.size = CGSize { width: 2., height: 1. };
+        layer.masks_to_bounds = true;
+        layer.opacity = 0.5;
+        let sub = env.objc.borrow_mut::<CALayerHostObject>(child);
+        sub.bounds.size = CGSize { width: 2., height: 1. };
+        sub.position = CGPoint { x: 2., y: 0.5 };
+        CGContextTranslateCTM(env, ctx, 1., 0.);
+        let initial = CGContextGetCTM(env, ctx);
+        () = msg![env; parent renderInContext:ctx];
+        assert_eq!(env.mem.bytes_at(data.cast(), 4), [0, 0, 127, 0]);
+        assert_eq!(CGContextGetCTM(env, ctx), initial);
+        () = msg![env; child setHidden:true];
+        () = msg![env; parent renderInContext:ctx];
+        assert_eq!(env.mem.bytes_at(data.cast(), 4), [0, 0, 127, 0]);
+        release(env, child);
+        release(env, parent);
+        CGContextRelease(env, ctx);
+        env.mem.free(data);
+        release(env, pool);
+        env.mem.free(stack);
     }
 
     #[test]

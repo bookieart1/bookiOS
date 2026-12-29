@@ -122,6 +122,19 @@ fn phase24_drawable_scale_is_applied_once_per_dimension() {
     }
 }
 
+// A render thread can dispatch drawable setup synchronously to the main
+// thread. Use the receiver for that call when the thread has no binding.
+// Never install it as the guest thread's current context for later GL calls.
+fn storage_context(current: &Option<id>, receiver: id) -> id {
+    current.unwrap_or(receiver)
+}
+
+fn storage_gl(env: &mut Environment, receiver: id) -> Option<Box<dyn GLES + '_>> {
+    let current = env.framework_state.opengles.current_ctx_for_thread(env.current_thread);
+    let ctx = env.objc.borrow_mut::<EAGLContextHostObject>(storage_context(current, receiver));
+    Some(ctx.gles_ctx.as_deref_mut()?.make_current(env.window.as_mut()?))
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -281,13 +294,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     // currently bound renderbuffer. It must not allocate new storage.
     if drawable == nil {
         let renderbuffer = {
-            let window = env.window.as_mut().expect("OpenGL ES is not supported in headless mode");
-            let mut gles = super::sync_context(
-                &mut env.framework_state.opengles,
-                &mut env.objc,
-                window,
-                env.current_thread,
-            );
+            let Some(mut gles) = storage_gl(env, this) else { return false; };
             let mut renderbuffer = 0;
             unsafe {
                 gles.GetIntegerv(gles11::RENDERBUFFER_BINDING_OES, &mut renderbuffer);
@@ -341,17 +348,13 @@ pub const CLASSES: ClassExports = objc_classes! {
         size
     };
 
-    let window = env.window.as_mut().expect("OpenGL ES is not supported in headless mode");
-
     let (renderbuffer, framebuffer) = {
-        // Unclear from documentation if this method requires an appropriate
-        // context to already be active, but that seems to be the case
-        // in practice?
-        let mut gles = super::sync_context(&mut env.framework_state.opengles, &mut env.objc, window, env.current_thread);
+        let Some(mut gles) = storage_gl(env, this) else { return false; };
         unsafe {
-            gles.RenderbufferStorageOES(target, internalformat, width.try_into().unwrap(), height.try_into().unwrap());
             let mut renderbuffer = 0;
             gles.GetIntegerv(gles11::RENDERBUFFER_BINDING_OES, &mut renderbuffer);
+            if renderbuffer == 0 { return false; }
+            gles.RenderbufferStorageOES(target, internalformat, width.try_into().unwrap(), height.try_into().unwrap());
             let mut framebuffer = 0;
             gles.GetIntegerv(gles11::FRAMEBUFFER_BINDING_OES, &mut framebuffer);
             (renderbuffer as _, framebuffer as GLuint)
@@ -1201,6 +1204,17 @@ unsafe fn present_renderbuffer(env: &mut Environment, _context: id) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawable_setup_preserves_thread_binding() {
+        let receiver = id::from_bits(0x1000);
+        let other = id::from_bits(0x2000);
+        let unbound = None;
+        assert_eq!(storage_context(&unbound, receiver), receiver);
+        assert_eq!(unbound, None);
+        assert_eq!(storage_context(&Some(other), receiver), other);
+        assert_eq!(storage_context(&Some(receiver), receiver), receiver);
+    }
 
     #[test]
     fn eagl_get_version_reports_opengles_one_and_accepts_null_outputs() {

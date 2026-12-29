@@ -100,18 +100,9 @@ impl State {
             }
 
             let repeat_count: f32 = msg![env; animation repeatCount];
-            assert!(repeat_count >= 0.0);
-            // Setting [repeatCount] to greatestFiniteMagnitude will cause
-            // the animation to repeat forever.
-            let effective_repeat_count = if repeat_count == f32::MAX {
-                f32::INFINITY
-            } else if repeat_count == 0.0 {
-                1.0
-            } else {
-                repeat_count
-            };
-
             let duration: CFTimeInterval = msg![env; animation duration];
+            let limit: CFTimeInterval = msg![env; animation repeatDuration];
+            let effective_repeat_count = cycles(repeat_count, limit, duration);
             let current_repeat = (((current_time - effective_begin_time).max(0.0) / duration)
                 as f32)
                 .min(effective_repeat_count);
@@ -403,6 +394,28 @@ fn apply_animation(
     }
 }
 
+fn cycles(count: f32, limit: CFTimeInterval, duration: CFTimeInterval) -> f32 {
+    if count == 0.0 && limit > 0.0 && duration > 0.0 {
+        (limit / duration) as f32
+    } else if count == f32::MAX {
+        f32::INFINITY
+    } else if count > 0.0 {
+        count
+    } else {
+        1.0
+    }
+}
+
+#[test]
+fn repeat_duration_preserves_fractional_endpoints_and_default_count() {
+    assert_eq!(cycles(0., 0., 2.), 1.);
+    assert_eq!(cycles(0., 5., 2.), 2.5);
+    assert_eq!(repeat_progress(2.5, cycles(0., 5., 2.), false), 0.5);
+    assert_eq!(cycles(0., 300., 0.), 1.);
+    assert_eq!(cycles(f32::MAX, 0., 2.), f32::INFINITY);
+    assert_eq!(cycles(3., 0., 2.), 3.);
+}
+
 /// Progress through the current repeat (0 to 1), from the number of repeats
 /// done so far (with a fraction) and the number to do.
 fn repeat_progress(current_repeat: f32, repeat_count: f32, autoreverses: bool) -> f32 {
@@ -446,11 +459,8 @@ fn apply_group_child(
         group_duration
     };
     let repeat_count: f32 = msg![env; child repeatCount];
-    let repeat_count = if repeat_count == 0.0 {
-        1.0
-    } else {
-        repeat_count
-    };
+    let limit: CFTimeInterval = msg![env; child repeatDuration];
+    let repeat_count = cycles(repeat_count, limit, duration);
     let fill_mode: CAMediaTimingFillMode = msg![env; child fillMode];
     let fill_mode = to_rust_string(env, fill_mode);
     let fills_backwards = fill_mode == kCAFillModeBackwards || fill_mode == kCAFillModeBoth;
@@ -500,8 +510,8 @@ where
         (from_value.to_owned(), by_value.to_owned())
     } else {
         // TODO: All properties are nil. Interpolates between the previous
-        // value of keyPath in the target layer’s presentation layer and the
-        // current value of keyPath in the target layer’s presentation layer.
+        // value of keyPath in the target layerâ€™s presentation layer and the
+        // current value of keyPath in the target layerâ€™s presentation layer.
         unimplemented!()
     }
 }

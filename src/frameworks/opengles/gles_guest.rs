@@ -194,7 +194,29 @@ fn glGetBooleanv(env: &mut Environment, pname: GLenum, params: MutPtr<GLboolean>
         unsafe { gles.GetBooleanv(pname, params) };
     });
 }
+// Model a 2048-class ES1 device without
+// modifying texture uploads or advertising more than the driver supports.
+fn legacy_texture_limit(driver: GLint) -> GLint {
+    driver.min(2048)
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_texture_limit_preserves_smaller_hosts() {
+    for (driver, expected) in [(0,0), (1024,1024), (2048,2048), (4096,2048), (16384,2048)] {
+        assert_eq!(legacy_texture_limit(driver), expected);
+    }
+}
+
 fn glGetFloatv(env: &mut Environment, pname: GLenum, params: MutPtr<GLfloat>) {
+    if pname == 0x0d33 {
+        return with_ctx_and_mem(env, |gles, mem| {
+            let mut driver = 0;
+            unsafe { gles.GetIntegerv(pname, &mut driver) };
+            let reported = legacy_texture_limit(driver);
+            mem.write(params, reported as GLfloat);
+        });
+    }
     assert_ne!(gles11::NUM_COMPRESSED_TEXTURE_FORMATS, pname);
     assert_ne!(gles11::COMPRESSED_TEXTURE_FORMATS, pname);
     with_ctx_and_mem(env, |gles, mem| {
@@ -220,6 +242,14 @@ fn glGetFixedv(env: &mut Environment, pname: GLenum, params: MutPtr<GLfixed>) {
     });
 }
 fn glGetIntegerv(env: &mut Environment, pname: GLenum, params: MutPtr<GLint>) {
+    if pname == 0x0d33 {
+        return with_ctx_and_mem(env, |gles, mem| {
+            let mut driver = 0;
+            unsafe { gles.GetIntegerv(pname, &mut driver) };
+            let reported = legacy_texture_limit(driver);
+            mem.write(params, reported as GLint);
+        });
+    }
     with_ctx_and_mem(env, |gles, mem| {
         match pname {
             gles11::NUM_COMPRESSED_TEXTURE_FORMATS => {

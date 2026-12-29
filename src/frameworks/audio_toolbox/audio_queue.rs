@@ -556,6 +556,49 @@ fn AudioQueueGetProperty(
     0 // success
 }
 
+// The mixer already renders mono and interleaved left/right in this order.
+// Do not acknowledge layouts that would require reordering or downmixing.
+fn native_queue_layout(bytes: &[u8], channels: u32) -> OSStatus {
+    if bytes.len() < 12 {
+        return kAudioQueueErr_InvalidPropertySize;
+    }
+    let word = |i: usize| u32::from_le_bytes(bytes[i..i+4].try_into().unwrap());
+    let (tag, bitmap, count) = (word(0), word(4), word(8));
+    let supported = match tag {
+        0 => {
+            if count as usize > (bytes.len() - 12) / 20 {
+                return kAudioQueueErr_InvalidPropertySize;
+            }
+            match (channels, count) {
+                (1, 1) => matches!(word(12), 3 | 42),
+                (2, 2) => word(12) == 1 && word(32) == 2,
+                _ => false,
+            }
+        }
+        0x10000 => matches!((channels, bitmap), (1, 4) | (2, 3)),
+        0x640001 => channels == 1,
+        0x650002 => channels == 2,
+        _ => false,
+    };
+    if supported { 0 } else { kAudioQueueErr_InvalidProperty }
+}
+
+#[test]
+fn native_layout_checks_order_channel_count_and_description_bounds() {
+    let check = |words: &[u32], channels| {
+        let data: Vec<_> = words.iter().flat_map(|n| n.to_le_bytes()).collect();
+        native_queue_layout(&data, channels)
+    };
+    assert_eq!(check(&[0x640001, 0, 0], 1), 0);
+    assert_eq!(check(&[0x650002, 0, 0], 2), 0);
+    assert_eq!(check(&[0x650002, 0, 0], 1), kAudioQueueErr_InvalidProperty);
+    assert_eq!(check(&[0x10000, 3, 0], 2), 0);
+    assert_eq!(check(&[0, 0, 2, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0], 2), 0);
+    assert_ne!(check(&[0, 0, 2, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0], 2), 0);
+    assert_eq!(check(&[0, 0, u32::MAX], 1), kAudioQueueErr_InvalidPropertySize);
+    assert_eq!(check(&[], 1), kAudioQueueErr_InvalidPropertySize);
+}
+
 fn AudioQueueSetProperty(
     env: &mut Environment,
     in_aq: AudioQueueRef,
@@ -565,6 +608,22 @@ fn AudioQueueSetProperty(
 ) -> OSStatus {
     return_if_null!(in_aq);
 
+    if in_property_id == fourcc(b"aqcl") {
+        if in_property_data.is_null() || !(12..=52).contains(&in_data_size) {
+            return kAudioQueueErr_InvalidPropertySize;
+        }
+        let Some(queue) = State::get(&mut env.framework_state).audio_queues.get(&in_aq) else {
+            return kAudioQueueErr_InvalidDevice;
+        };
+        let channels = queue.format.channels_per_frame;
+        let bytes = env.mem.bytes_at(in_property_data.cast(), in_data_size);
+        let result = native_queue_layout(bytes, channels);
+        log_dbg!("Queue layout for {channels} channels: {result}");
+        if result != 0 {
+            log!("Unsupported audio layout header {:?}, channels={channels}", &bytes[..12]);
+        }
+        return result;
+    }
     if in_property_id == kAudioQueueProperty_MagicCookie && !in_property_data.is_null() {
         let cookie = env
             .mem

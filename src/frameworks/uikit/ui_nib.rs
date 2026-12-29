@@ -332,6 +332,26 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 };
 
+fn receives_nib_awake(env: &Environment, owner: id, object: id) -> bool {
+    object != owner && crate::objc::ObjC::try_read_isa(object, &env.mem)
+        .and_then(|class| env.objc.try_get_class_name(class)) != Some("UIProxyObject")
+}
+
+#[test]
+fn nib_awake_excludes_existing_owner_and_proxies_only() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let owner: id = msg_class![env; NSObject new];
+    let child: id = msg_class![env; NSObject new];
+    let proxy: id = msg_class![env; UIProxyObject new];
+    assert!(!receives_nib_awake(env, owner, owner));
+    assert!(!receives_nib_awake(env, owner, proxy));
+    assert!(receives_nib_awake(env, owner, child));
+    assert!(receives_nib_awake(env, child, owner));
+    release(env, proxy);
+    release(env, child);
+    release(env, owner);
+}
+
 /// Takes a [GuestPathBuf] where a nib file is located and deserializes it.
 /// Returns an empty [Err] if the file couldn't be loaded or an [Ok] wrapping
 /// an instance of NSCoder (NSKeyedUnarchiver or _touchHLE_NIBArchiveDecoder
@@ -382,14 +402,18 @@ fn load_nib_file(env: &mut Environment, ui_nib: id, path: GuestPathBuf) -> Resul
         () = msg![env; conn connect];
     }
 
-    // Sending awakeFromNib for all objects
+    // UIKit wakes objects created by this archive. The owner has already
+    // replaced its proxy for outlet connections and may load a nested nib.
+    let owner = env.objc.borrow::<UINibHostObject>(ui_nib).file_owner;
     let enumerator: id = msg![env; objects objectEnumerator];
     loop {
         let next: id = msg![env; enumerator nextObject];
         if next == nil {
             break;
         }
-        () = msg![env; next awakeFromNib];
+        if receives_nib_awake(env, owner, next) {
+            () = msg![env; next awakeFromNib];
+        }
     }
 
     {
