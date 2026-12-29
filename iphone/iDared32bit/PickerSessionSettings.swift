@@ -20,71 +20,66 @@ struct PickerQuickOption: Decodable {
         let action: String
     }
     let tests: [Comparison]
+    var pickerDefault: Int { tests.isEmpty ? defaultValue : 1 }
+    func accepts(_ value: Int) -> Bool {
+        if let choices = choices { return choices.indices.contains(value) }
+        return value == 0 || value == 1
+    }
 }
 
 /// Main-thread picker state. Keyed by the fixed labels in this binary so that
 /// a new picker or a reordered option list cannot reset or shift selections.
 /// Store only nondefault values and never retain a picker, library or icon.
 final class PickerSessionSettings: ObservableObject {
-    static let shared = PickerSessionSettings(defaults: .standard)
-    private static let savedKey = "iDared.enabledExperiments.v1"
-    private let defaults: UserDefaults?
-    private var experimentLabels: Set<String> = []
-    private var restored = false
+    static let shared = PickerSessionSettings()
+    private static let key = "iDared.picker.gameSettings.v1"
+    private static let network = "Network access"
+    private let defaults: UserDefaults
+    @Published private(set) var overrides: [String: Int]
 
-    init(defaults: UserDefaults? = nil) {
+    init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        var saved = defaults.dictionary(forKey: Self.key) as? [String: Int] ?? [:]
+        saved.removeValue(forKey: Self.network)
+        self.overrides = saved
     }
 
-    // Whitelist the current binary's experimental switches. A stale label
-    // must never change a regular setting or enable network access.
-    func restoreExperiments(_ options: [PickerQuickOption]) {
-        guard !restored, !options.isEmpty else { return }
-        restored = true
-        experimentLabels = Set(options.filter {
-            !$0.tests.isEmpty && $0.choices == nil && $0.defaultValue == 0
-        }.map(\.label))
-        let saved = defaults?.stringArray(forKey: Self.savedKey) ?? []
-        var next = overrides
-        for label in saved where experimentLabels.contains(label) {
-            next[label] = 1
-        }
-        if next != overrides { overrides = next }
-    }
-
-    private func saveExperiments() {
-        guard restored else { return }
-        let enabled = experimentLabels.filter { overrides[$0] == 1 }
-        if enabled.isEmpty {
-            defaults?.removeObject(forKey: Self.savedKey)
+    private func save(_ next: [String: Int]) {
+        var persistent = next
+        // Network access remains explicit for each process.
+        persistent.removeValue(forKey: Self.network)
+        if persistent.isEmpty {
+            defaults.removeObject(forKey: Self.key)
         } else {
-            defaults?.set(enabled.sorted(), forKey: Self.savedKey)
+            defaults.set(persistent, forKey: Self.key)
         }
+        overrides = next
     }
-    @Published private(set) var overrides: [String: Int] = [:]
 
     func value(for option: PickerQuickOption) -> Int {
-        overrides[option.label] ?? option.defaultValue
+        guard let saved = overrides[option.label], option.accepts(saved) else {
+            return option.pickerDefault
+        }
+        return saved
     }
 
     func set(_ option: PickerQuickOption, to value: Int) {
-        guard self.value(for: option) != value else { return }
-        overrides[option.label] = value == option.defaultValue ? nil : value
-        if !option.tests.isEmpty { saveExperiments() }
+        guard option.accepts(value), self.value(for: option) != value else { return }
+        var next = overrides
+        next[option.label] = value == option.pickerDefault ? nil : value
+        save(next)
     }
 
     func setExperiments(_ options: [PickerQuickOption], enabled: Bool) {
         var next = overrides
         for option in options where !option.tests.isEmpty {
-            next[option.label] = enabled ? 1 : nil
+            next[option.label] = enabled ? nil : 0
         }
-        overrides = next
-        saveExperiments()
+        save(next)
     }
 
     func reset() {
-        overrides = [:]
-        defaults?.removeObject(forKey: Self.savedKey)
+        save([:])
     }
 
     func launchValues(_ options: [PickerQuickOption], identifier: String) -> [Int] {

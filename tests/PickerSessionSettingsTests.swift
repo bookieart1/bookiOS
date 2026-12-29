@@ -12,7 +12,7 @@ struct PickerSessionSettingsTests {
         // ordinary switch and a choice that must not be affected by bulk edits.
         let data = Data("""
         [
-          {"label":"Network","footer":"","choices":null,"defaultValue":0,"tests":[]},
+          {"label":"Network access","footer":"","choices":null,"defaultValue":0,"tests":[]},
           {"label":"Height","footer":"","choices":null,"defaultValue":0,
            "tests":[{"name":"A","identifier":"a","action":"open"}]},
           {"label":"Scale","footer":"","choices":["1","2","3"],"defaultValue":0,"tests":[]},
@@ -21,36 +21,18 @@ struct PickerSessionSettingsTests {
         ]
         """.utf8)
         let options = try JSONDecoder().decode([PickerQuickOption].self, from: data)
-        let suite = "PickerTests." + UUID().uuidString
-        let store = UserDefaults(suiteName: suite)!
-        defer { store.removePersistentDomain(forName: suite) }
-        func reopened() -> PickerSessionSettings {
-            let result = PickerSessionSettings(defaults: store)
-            result.restoreExperiments(options)
-            return result
+        let suite = "picker-test-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func reopen() -> PickerSessionSettings {
+            PickerSessionSettings(defaults: UserDefaults(suiteName: suite)!)
         }
-        let first = reopened()
-        first.set(options[0], to: 1)
-        first.set(options[2], to: 2)
-        first.setExperiments(options, enabled: true)
-        let second = reopened()
-        precondition(second.launchValues(options, identifier: "a") == [0, 1, 0, 1])
-        precondition(second.launchValues(options, identifier: "other") == [0, 0, 0, 0])
-        second.set(options[1], to: 0)
-        precondition(reopened().launchValues(options, identifier: "a") == [0, 0, 0, 1])
-        second.setExperiments(options, enabled: false)
-        precondition(reopened().overrides.isEmpty)
-        second.setExperiments(options, enabled: true)
-        second.reset()
-        precondition(reopened().overrides.isEmpty)
-        store.set(["Network", "Scale", "retired", "Height"], forKey: "iDared.enabledExperiments.v1")
-        precondition(reopened().launchValues(options, identifier: "a") == [0, 1, 0, 0])
-        let session = PickerSessionSettings()
+        let session = reopen()
         precondition(session.overrides.isEmpty)
         func launch(_ game: String) -> [Int] {
             session.launchValues(options, identifier: game)
         }
-        precondition(launch("a") == [0, 0, 0, 0])
+        precondition(launch("a") == [0, 1, 0, 1])
         session.set(options[2], to: 2)
         session.set(options[1], to: 1)
         session.set(options[3], to: 1)
@@ -60,6 +42,9 @@ struct PickerSessionSettingsTests {
         precondition(launch("a") == [0, 1, 2, 1])
         session.set(options[3], to: 0)
         precondition(launch("a") == [0, 1, 2, 0])
+        precondition(reopen().launchValues(options, identifier: "a") == [0, 1, 2, 0])
+        session.set(options[2], to: 99)
+        precondition(session.value(for: options[2]) == 2)
         session.setExperiments(options, enabled: true)
         precondition(launch("a") == [0, 1, 2, 1])
         session.set(options[0], to: 1)
@@ -68,13 +53,16 @@ struct PickerSessionSettingsTests {
         precondition(session.launchValues(reordered, identifier: "b") == [1, 2, 0, 1])
         session.setExperiments(options, enabled: false)
         precondition(launch("a") == [1, 0, 2, 0])
-        precondition(PickerSessionSettings().launchValues(options, identifier: "a") == [0, 0, 0, 0])
+        precondition(reopen().launchValues(options, identifier: "a") == [0, 0, 2, 0])
+        precondition(reopen().launchValues(reordered, identifier: "b") == [0, 2, 0, 0])
         session.setExperiments(options, enabled: true)
+        precondition(reopen().launchValues(options, identifier: "a") == [0, 1, 2, 1])
         session.reset()
-        precondition(launch("a") == [0, 0, 0, 0])
+        precondition(reopen().launchValues(options, identifier: "a") == [0, 1, 0, 1])
+        precondition(launch("a") == [0, 1, 0, 1])
         let tilt = PickerQuickOption(label: "Tilt", footer: "", choices: nil, defaultValue: 1, tests: [])
         session.set(tilt, to: 0)
-        precondition(session.value(for: tilt) == 0)
+        precondition(reopen().value(for: tilt) == 0)
         session.reset()
         precondition(session.value(for: tilt) == 1)
         precondition(session.overrides.isEmpty)

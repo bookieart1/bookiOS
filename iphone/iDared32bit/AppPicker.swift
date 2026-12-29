@@ -747,7 +747,6 @@ final class PickerModel: ObservableObject {
             ?? 0
         gamesFolderContents = Self.contents(of: input.appsFolder)
         looseGames = Self.looseGames(beside: input.appsFolder)
-        PickerSessionSettings.shared.restoreExperiments(input.quickOptions)
         PickerSessionSettings.shared.trace("picker-open", input: input)
     }
 
@@ -2037,7 +2036,7 @@ struct ButtonRow: View {
     }
 }
 
-/// Ordinary game options last for one session. Experiments and theme choices are saved separately.
+/// Game options persist across launches except for Network access.
 struct SettingsView: View {
     @ObservedObject var model: PickerModel
     @ObservedObject private var settings = PickerSessionSettings.shared
@@ -2075,28 +2074,30 @@ struct SettingsView: View {
                 }
                 Section {
                     Button("Reset all game settings") { settings.reset() }
-                        .disabled(settings.overrides.isEmpty)
+                        .disabled(!model.input.quickOptions.contains { settings.value(for: $0) != $0.pickerDefault })
                 } footer: {
-                    Text("Regular game settings reset when you quit iDared. Experiments stay on when you reopen it. Reset turns off all experiments and restores regular settings. Your theme, game tags and saves stay unchanged.")
+                    Text("Your game settings are saved between launches, except Network access. Reset restores the defaults. It leaves your theme, game tags and saves unchanged.")
                 }
                 ForEach(model.input.quickOptions.indices, id: \.self) { i in
                     if model.input.quickOptions[i].tests.isEmpty {
                         section(i)
                     }
                 }
-                Section {
-                    NavigationLink {
-                        comparisonPage
-                    } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Label("Experimental settings", systemImage: "switch.2")
-                            Text(experimentCount)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                if !experiments.isEmpty {
+                    Section {
+                        NavigationLink {
+                            comparisonPage
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Label("Experimental settings", systemImage: "switch.2")
+                                Text(experimentCount)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
+                    } footer: {
+                        Text("Experiments start on. Each applies only to the listed games. iDared remembers your changes when you reopen it.")
                     }
-                } footer: {
-                    Text("Experiments stay on until you turn them off or reset game settings. Each applies only to its listed games.")
                 }
                 Section {
                     NavigationLink {
@@ -2292,7 +2293,7 @@ struct SettingsView: View {
                 }
                 .disabled(enabledCount == 0)
             } footer: {
-                Text("Only listed games use each switch. Your choices are saved when you quit iDared. To compare results, change one switch and repeat the same action.")
+                Text("Only listed games use each switch. Your choices are saved automatically. If a game has a problem, turn off the relevant switch and repeat the same action.")
             }
             ForEach(model.input.quickOptions.indices, id: \.self) { i in
                 if !model.input.quickOptions[i].tests.isEmpty {
