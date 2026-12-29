@@ -319,6 +319,30 @@ fn phase4_npot_exact_capability_tokens() {
     assert!(!supports_limited_npot(b""));
 }
 
+fn limited_texture_profile(base: &[u8], driver: &[u8]) -> Option<Vec<u8>> {
+    if !supports_limited_npot(driver) || supports_limited_npot(base) {
+        return None;
+    }
+    let mut result = base.to_vec();
+    if !result.is_empty() && !result.last().unwrap().is_ascii_whitespace() {
+        result.push(b' ');
+    }
+    result.extend_from_slice(b"GL_APPLE_texture_2D_limited_npot ");
+    Some(result)
+}
+
+#[test]
+fn phase28_limited_texture_profile_requires_host_support() {
+    let base = b"GL_X ";
+    assert!(limited_texture_profile(base, b"").is_none());
+    assert!(limited_texture_profile(base, b"GL_OES_texture_npot_extra").is_none());
+    let host = b"GL_OES_texture_npot";
+    let profile = limited_texture_profile(base, host).unwrap();
+    assert_eq!(profile, b"GL_X GL_APPLE_texture_2D_limited_npot ");
+    assert!(limited_texture_profile(&profile, host).is_none());
+    assert_eq!(limited_texture_profile(b"GL_X", host).unwrap(), profile);
+}
+
 // Keep the rest of the emulated profile intact, including extension order.
 fn without_palette(extensions: &[u8]) -> Vec<u8> {
     extensions
@@ -369,11 +393,12 @@ fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
             };
             if limited {
                 let ptr = unsafe { gles.GetString(gles11::EXTENSIONS) };
-                if !ptr.is_null() && supports_limited_npot(unsafe {
-                    std::ffi::CStr::from_ptr(ptr.cast()).to_bytes()
-                }) {
-                    let mut profile = s.to_vec();
-                    profile.extend_from_slice(b" GL_APPLE_texture_2D_limited_npot ");
+                let driver = if ptr.is_null() {
+                    &[][..]
+                } else {
+                    unsafe { std::ffi::CStr::from_ptr(ptr.cast()).to_bytes() }
+                };
+                if let Some(profile) = limited_texture_profile(s, driver) {
                     log!("Limited non-power-of-two texture profile enabled");
                     return mem.alloc_and_write_cstr(&profile).cast_const();
                 }
