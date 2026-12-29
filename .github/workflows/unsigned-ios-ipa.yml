@@ -55,7 +55,7 @@ jobs:
   build-unsigned-ipa:
     name: Build unsigned IPA on macOS
     # Use Apple silicon with the same pinned Xcode 26.3 and iOS SDK.
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     env:
       IOS_CARGO_TARGET_DIR: ${{ github.workspace }}/.cargo-target/ios
