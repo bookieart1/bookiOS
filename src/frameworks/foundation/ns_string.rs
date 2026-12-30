@@ -183,6 +183,15 @@ impl StringHostObject {
     /// semantics for malformed UTF-8. Other encodings still use the existing
     /// decoder until their error handling is made failable as well.
     fn try_decode(bytes: Cow<[u8]>, encoding: NSStringEncoding) -> Option<StringHostObject> {
+        if encoding == NSASCIIStringEncoding {
+            // A caller can retry a failed conversion using a different encoding.
+            if !bytes.is_ascii() {
+                return None;
+            }
+            return Some(StringHostObject::Utf8(Cow::Owned(
+                String::from_utf8(bytes.into_owned()).ok()?,
+            )));
+        }
         if encoding == NSNonLossyASCIIStringEncoding {
             return decode_non_lossy_ascii(&bytes)
                 .map(|string| StringHostObject::Utf8(Cow::Owned(string)));
@@ -205,12 +214,6 @@ impl StringHostObject {
         // TODO: error handling
 
         match encoding {
-            NSASCIIStringEncoding => {
-                assert!(bytes.iter().all(|byte| byte.is_ascii()));
-                // Safety: guaranteed by above assertion
-                let string = unsafe { String::from_utf8_unchecked(bytes.into_owned()) };
-                StringHostObject::Utf8(Cow::Owned(string))
-            }
             NSMacOSRomanStringEncoding => {
                 let (cow, encoding_used, had_errors) = MACINTOSH.decode(&bytes);
                 assert_eq!(encoding_used, MACINTOSH);
@@ -3335,6 +3338,17 @@ mod ns_string_tests {
                 ("bare".to_owned(), "value".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn ascii_rejects_high_bytes_without_breaking_other_encodings() {
+        let decode = |bytes: &'static [u8], enc| StringHostObject::try_decode(Cow::Borrowed(bytes), enc);
+        assert!(decode(b"abc\x80", NSASCIIStringEncoding).is_none());
+        assert!(decode(b"\xc3\xa9", NSASCIIStringEncoding).is_none());
+        assert!(decode(b"\xc3\xa9", NSUTF8StringEncoding).is_some());
+        assert!(decode(b"\xe9", NSISOLatin1StringEncoding).is_some());
+        assert!(decode(b"", NSASCIIStringEncoding).is_some());
+        assert!(decode(b"abc\x00\x7f", NSASCIIStringEncoding).is_some());
     }
 
     #[test]
