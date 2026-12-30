@@ -64,6 +64,12 @@ def audit(ref):
     checks['Zero stroke width preserves positive width on both hosts']=0<width.find('if width == 0.0 {')<width.find('return;')<width.find('assert!(width > 0.0)') and not any(x in width for x in ('cfg(', 'automated()', 'test_zero_width')) and 'CGContextSetLineWidth(env, ctx, 0.0);' in cg
     nsb=source('frameworks/foundation/ns_bundle')
     checks['Packaged bundles share bounded lifetime on both hosts']=all(x in nsb for x in ['relative.ends_with(".bundle")','if recent.len() > 12','packaged_bundle_identity_is_bounded_and_excludes_ordinary_directories']) and 'test_bundle_cache' not in nsb
+    ur=source('frameworks/core_foundation/cf_url')
+    opts=source('options')
+    nil_order=source('frameworks/foundation/ns_string').partition('- (NSComparisonResult)compare:(id)other {')[2].partition('\n}')[0]
+    checks['Default nil string comparison uses descending order']='compare_missing_string: true,' in opts and 'if other == nil && env.options.compare_missing_string {' in nil_order and 'return NSOrderedDescending;' in nil_order and 'cfg(' not in nil_order and 'nil_probe' not in nil_order
+    checks['Default launch landscape respects declared conflicts']='keep_launch_landscape: true,' in opts and 'if env.options.keep_launch_landscape' in win and '|| explicit_launch_conflict(device, supports,' in win and '&& !env.framework_state.uikit.ui_view.ui_window.launch_layout_closed' in win
+    checks['Bundle directory URL keeps escaped separator without test cwd']='initFileURLWithPath:bundle_path isDirectory:true' in nsb.partition('- (id)bundleURL {')[2].partition('\n}')[0] and 'return from_rust_string(env, component.to_owned());' in ur.partition('fn CFURLCopyPath(')[2].partition('\n}')[0] and '("/A B.app/", true, "/A%20B.app/")' in ur and 'test_resource_cwd: false,' in opts
     net=source('frameworks/cf_network/cf_host')
     streams=source('frameworks/foundation/ns_stream')
     checks['Constructed requests have proxy discovery and memory streams']='export_c_func!(CFNetworkCopyProxiesForURL(_, _))' in net and 'kCFProxyTypeNone' in net and '+ (id)inputStreamWithData:(id)data' in streams and 'fn CFHTTPMessageCreateRequest(' in source('frameworks/cf_network/cf_http_message')
@@ -94,6 +100,10 @@ def audit(ref):
     gl=source('frameworks/opengles/gles_guest')
     profile=re.search(r'const GUEST_EXTENSIONS: .*?= b"([^"]+)"',gl)
     native=source('gles/gles1_native')
+    sensor=source('window').partition('pub fn get_acceleration(')[2].partition('\n    }')[0]
+    checks['Physical tilt precedes simulated controller offsets']=0<sensor.find('accelerometer.get_data()')<sensor.find('return (x, y, z);')<sensor.find('options.x_tilt_offset')<sensor.find('options.y_tilt_offset')
+    desktop=source('gles/gles1_on_gl2').partition('fn palette_entry_points_available(')[2].partition('\n    }')[0]
+    checks['Translated palette checks real buffer capabilities']=all('gl21::'+k+'::is_loaded()' in desktop for k in ['BindBuffer','GetBufferParameteriv','GetBufferSubData']) and 'test_palette: false,' in opts and '!software_palette && !gles.palette_entry_points_available()' in gl
     checks['Check all four native palette functions before advertising']=all('gles11::'+key+'::is_loaded()' in native for key in ['CurrentPaletteMatrixOES','LoadPaletteFromModelViewMatrixOES','MatrixIndexPointerOES','WeightPointerOES']) and 'fn palette_entry_points_available(&self) -> bool;' in source('gles/gles_generic')
     checks['Avoid offering missing draw texture calls']=bool(profile and 'GL_OES_draw_texture' not in profile[1].split() and 'GL_OES_matrix_palette' in profile[1].split() and 'display-trace graphics palette=' in gl)
     checks['Single sample storage reported on both hosts']=bool(profile and 'GL_APPLE_framebuffer_multisample' not in profile[1].split() and 'GL_OES_framebuffer_object' in profile[1].split() and 'gles11::EXTENSIONS => GUEST_EXTENSIONS,' in gl)
