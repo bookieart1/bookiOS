@@ -718,7 +718,7 @@ pub struct Window {
     video_ctx: sdl2::VideoSubsystem,
     window: sdl2::video::Window,
     event_pump: sdl2::EventPump,
-    event_queue: VecDeque<Event>,
+    event_queue: VecDeque<(Event, Instant)>,
     pending_home: PendingHome,
     last_polled: Instant,
     /// Separate queue for extremely high-priority events (e.g. app about to
@@ -808,6 +808,23 @@ const HOME_BUTTON_RADIUS: f32 = 22.0;
 const HOME_BUTTON_MIN_RADIUS: f32 = 12.0;
 /// Its largest radius relative to the width of the bar it's in.
 const HOME_BUTTON_BAR_RATIO: f32 = 0.35;
+
+fn sample_time(now: Instant, ticks: u32, sample: u32) -> Instant {
+    let age = ticks.wrapping_sub(sample);
+    if age > i32::MAX as u32 {
+        return now; // A future timestamp must not turn into weeks of queueing.
+    }
+    now.checked_sub(Duration::from_millis(age.into())).unwrap_or(now)
+}
+
+#[test]
+fn queued_input_keeps_hold_across_tick_wrap() {
+    let now = Instant::now();
+    let down = sample_time(now, 6000, u32::MAX - 199);
+    let up = sample_time(now, 6000, 4100);
+    assert_eq!(up.duration_since(down), Duration::from_millis(4300));
+    assert_eq!(sample_time(now, 20, 21), now);
+}
 
 impl Window {
     // Timestamp completed swaps. An EAGL submit may be composited later, and
@@ -1086,7 +1103,7 @@ impl Window {
             if NATIVE_HOME_BUTTON_TAPPED.swap(false, Ordering::AcqRel) {
                 echo!("Native on-screen Home button touched, HomeButton event queued.");
                 self.pending_home.request(now);
-                self.event_queue.push_back(Event::HomeButton);
+                self.event_queue.push_back((Event::HomeButton, now));
             }
         }
 
@@ -1174,7 +1191,17 @@ impl Window {
                 _ => {}
             }
 
-            self.event_queue.push_back(match event {
+            // SDL timestamps originate in SDL_PushEvent. Translate the wrapping
+            // millisecond clock before waiting for the guest run loop.
+            let sampled = match &event {
+                E::FingerDown { .. } | E::FingerMotion { .. } | E::FingerUp { .. }
+                | E::MouseButtonDown { .. } | E::MouseMotion { .. } | E::MouseButtonUp { .. } => {
+                    let ticks = unsafe { sdl2_sys::SDL_GetTicks() };
+                    sample_time(Instant::now(), ticks, event.get_timestamp())
+                }
+                _ => Instant::now(),
+            };
+            self.event_queue.push_back((match event {
                 E::Quit { .. } => Event::Quit,
                 E::MouseButtonDown {
                     x,
@@ -1583,13 +1610,13 @@ impl Window {
                     Event::TextInput(TextInputEvent::Text(text))
                 }
                 _ => continue,
-            })
+            }, sampled))
         }
 
         if home_tapped && self.enable_event_polling {
             echo!("On-screen Home button touched, HomeButton event queued.");
             self.pending_home.request(now);
-            self.event_queue.push_back(Event::HomeButton);
+            self.event_queue.push_back((Event::HomeButton, now));
         }
 
         if let Some(since) = self.controller_back_held_since {
@@ -1598,7 +1625,7 @@ impl Window {
                 self.controller_back_held_since = None;
                 echo!("Controller Back button held, HomeButton event queued.");
                 self.pending_home.request(now);
-                self.event_queue.push_back(Event::HomeButton);
+                self.event_queue.push_back((Event::HomeButton, now));
             }
         }
 
@@ -1611,13 +1638,13 @@ impl Window {
                 transform_input_coords(self,(vx as f32+x*w as f32/480.,vy as f32+y*h as f32/320.),false)
             });
             if !events.is_empty() || crate::pilot_keys::tilt().is_some(){crate::phase1::manual_keys();}
-            self.event_queue.extend(events);
+            self.event_queue.extend(events.into_iter().map(|e| (e, Instant::now())));
         }
         if controller_updated {
             let (new_x, new_y, pressed, pressed_changed, moved) =
                 self.update_virtual_cursor(options);
             self.event_queue
-                .push_back(match (pressed, pressed_changed, moved) {
+                .push_back((match (pressed, pressed_changed, moved) {
                     (true, true, _) => {
                         let coords = transform_input_coords(self, (new_x, new_y), false);
                         Event::TouchesDown(HashMap::from([(FingerId::VirtualCursor, coords)]))
@@ -1631,7 +1658,7 @@ impl Window {
                         Event::TouchesMove(HashMap::from([(FingerId::VirtualCursor, coords)]))
                     }
                     _ => return,
-                });
+                }, Instant::now()));
         }
     }
 
@@ -1954,9 +1981,9 @@ impl Window {
 
     /// Pop an event from the queue (in FIFO order, except for high priority
     /// events)
-    pub fn pop_event(&mut self) -> Option<Event> {
-        let event = self.high_priority_event.take().or_else(|| self.event_queue.pop_front());
-        if matches!(event, Some(Event::HomeButton)) {
+    pub fn pop_event(&mut self) -> Option<(Event, Instant)> {
+        let event = self.high_priority_event.take().map(|e| (e, Instant::now())).or_else(|| self.event_queue.pop_front());
+        if matches!(event, Some((Event::HomeButton, _))) {
             self.pending_home.delivered();
         }
         event

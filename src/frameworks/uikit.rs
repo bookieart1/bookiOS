@@ -160,7 +160,9 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
     }
     // NSRunLoop will never call this function in headless mode.
     loop {
-        let event = env.window_mut().pop_event();
+        let queued = env.window_mut().pop_event();
+        let sampled = queued.as_ref().map(|(_, time)| *time);
+        let event = queued.map(|(event, _)| event);
         #[cfg(windows)]
         let event = crate::phase1::poll(event,env.window_mut().size_unrotated_unscaled());
         let Some(event) = event else { break };
@@ -171,7 +173,7 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
                 ui_application::exit(env);
             }
             Event::TouchesDown(..) | Event::TouchesMove(..) | Event::TouchesUp(..) => {
-                ui_touch::handle_event(env, event);
+                ui_touch::handle_sample(env, event, sampled.unwrap_or_else(Instant::now));
                 #[cfg(windows)]
                 crate::phase1::returned();
             }

@@ -31,7 +31,7 @@ def boundaries(files):
 def signature(seen):
     return hashlib.sha256(repr(sorted(seen.items())).encode()).hexdigest()
 
-REVIEWED_HOST_SIGNATURE='74fc37349f62cb9602f263e0e826833b51f7c36f216ecc3681b26a9022a34c69'
+REVIEWED_HOST_SIGNATURE='376b7530deb0a7992059c791d4e332c2af74ed0322b3e3cc00d29722014fd9bd'
 def read(ref,file):
     return subprocess.check_output(['git','-C',repo,'show',ref+':src/frameworks/foundation/ns_'+file+'.rs'],text=True)
 def shared_first_layout(win,app):
@@ -52,6 +52,16 @@ def launch_lifetime(window):
         and art.count('self.swap_surface();')==1 and 'self.swap_window();' not in art
         and 'self.splash_image = None;' not in art and 'if self.splash_image.is_some()' in rotate
         and 'self.display_splash();' in rotate and '#[cfg' not in swap)
+
+def queued_samples(w,u,t):
+    return ('sample_time(Instant::now(), ticks, event.get_timestamp())' in w
+        and 'ticks.wrapping_sub(sample)' in w and '}, sampled))' in w
+        and 'let sampled = queued.as_ref().map(|(_, time)| *time);' in u
+        and 'ui_touch::handle_sample(env, event, sampled.unwrap_or_else(Instant::now))' in u
+        and 'sampled.saturating_duration_since(env.startup_time)' in t
+        and 'dispatch_sample(env, event, timestamp);' in t
+        and all('handle_touches_'+phase+'(env, map, timestamp)' in t for phase in ['down','move','up'])
+        and t.count('ui_event::new_event(env, all_touches, timestamp)')==3)
 
 def audit(ref):
     r=read(ref,'property_list_serialization')
@@ -192,7 +202,8 @@ def audit(ref):
     gestures=source('frameworks/uikit/ui_gesture_recognizer')
     checks['Moving contact and pinch sample']=gestures.count('event_touch_for_view(env, event, view, delivered_phase)')==2 and 'if host.phase != phase' in gestures and 'env.objc.borrow::<UIEventHostObject>(event).timestamp' in gestures
     checks['Pan vectors use consistent coordinates']=all('vector_in_view(env, view, '+key+')' in gestures for key in ('translation','velocity'))
-    checks['Mixed finger batch']='handle_event(env, Event::TouchesDown(starts))' in source('frameworks/uikit/ui_touch')
+    checks['Mixed finger batch']='dispatch_sample(env, Event::TouchesDown(starts), timestamp)' in source('frameworks/uikit/ui_touch')
+    checks['Queued samples survive delivery']=queued_samples(window,source('frameworks/uikit'),source('frameworks/uikit/ui_touch'))
     checks['Playback signal and timing']='game-audio starts=' in window and 'meter::output(out);' in source('audio/openal')
     checks['AudioUnit drain resumes at fresh samples']='context.append_audio_unit_buffer(al_source, al_buffer)' in source('frameworks/audio_toolbox/audio_unit') and all(x in source('audio/openal') for x in ['fn append_audio_unit_buffer(', 'fn audio_unit_refill_after_drain_starts_at_fresh_samples(', 'fn audio_unit_refill_preserves_active_cursor_and_recycles_once('])
     player=source('frameworks/avfoundation/av_audio_player')

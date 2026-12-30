@@ -29,6 +29,7 @@ pub struct State {
     pub(super) current_touches: HashMap<FingerId, id>,
     implode_coordinate_events: u8,
     holds: HoldTrace,
+    last_sample: NSTimeInterval,
 }
 
 #[derive(Default)]
@@ -260,21 +261,36 @@ pub const CLASSES: ClassExports = objc_classes! {
 };
 
 /// [super::handle_events] will forward touch events to this function.
-pub fn handle_event(env: &mut Environment, event: Event) {
+#[cfg(test)]
+fn handle_event(env: &mut Environment, event: Event) {
+    handle_sample(env, event, std::time::Instant::now());
+}
+
+pub(super) fn handle_sample(env: &mut Environment, event: Event, sampled: std::time::Instant) {
+    // Use the same time base as NSProcessInfo.systemUptime. Keep all parts
+    // of a mixed batch together, even across nested guest callbacks.
+    let state = &mut env.framework_state.uikit.ui_touch;
+    let timestamp = sampled.saturating_duration_since(env.startup_time)
+        .as_secs_f64().max(state.last_sample);
+    state.last_sample = timestamp;
+    dispatch_sample(env, event, timestamp);
+}
+
+fn dispatch_sample(env: &mut Environment, event: Event, timestamp: NSTimeInterval) {
     // before processing anything, we mark all current touches as stationary
     let current_touches = &env.framework_state.uikit.ui_touch.current_touches;
     for &touch in (*current_touches).values() {
         env.objc.borrow_mut::<UITouchHostObject>(touch).phase = UITouchPhaseStationary;
     }
     match event {
-        Event::TouchesDown(map) => handle_touches_down(env, map),
-        Event::TouchesMove(map) => handle_touches_move(env, map),
-        Event::TouchesUp(map) => handle_touches_up(env, map),
+        Event::TouchesDown(map) => handle_touches_down(env, map, timestamp),
+        Event::TouchesMove(map) => handle_touches_move(env, map, timestamp),
+        Event::TouchesUp(map) => handle_touches_up(env, map, timestamp),
         _ => unreachable!(),
     }
 }
 
-fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
+fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>, timestamp: NSTimeInterval) {
     // A repeated down is movement of the existing finger. Split before
     // allocating new UITouches so map iteration order cannot discard a
     // different finger that started in the same batch.
@@ -282,9 +298,9 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
     if !current.is_empty() && map.keys().any(|finger| current.contains_key(finger)) {
         let (moves, starts): (HashMap<_, _>, HashMap<_, _>) =
             map.into_iter().partition(|(finger, _)| current.contains_key(finger));
-        handle_touches_move(env, moves);
+        handle_touches_move(env, moves, timestamp);
         if !starts.is_empty() {
-            handle_event(env, Event::TouchesDown(starts));
+            dispatch_sample(env, Event::TouchesDown(starts), timestamp);
         }
         return;
     }
@@ -301,15 +317,6 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
 
     // UIKit creates and drains autorelease pools when handling events.
     let pool: id = msg_class![env; NSAutoreleasePool new];
-
-    // Note: if the emulator is heavily lagging, this timestamp is going
-    // to be far off from the truth, since it should represent the
-    // time when the event actually happened, not the time when the
-    // event was dispatched. Maybe we'll need to fix this eventually.
-    let timestamp: NSTimeInterval = {
-        let process_info = msg_class![env; NSProcessInfo processInfo];
-        msg![env; process_info systemUptime]
-    };
 
     let touches: id = msg_class![env; NSMutableSet allocWithZone:(MutVoidPtr::null())];
     autorelease(env, touches);
@@ -553,13 +560,8 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
     release(env, pool);
 }
 
-fn handle_touches_move(env: &mut Environment, map: HashMap<FingerId, Coords>) {
+fn handle_touches_move(env: &mut Environment, map: HashMap<FingerId, Coords>, timestamp: NSTimeInterval) {
     let pool: id = msg_class![env; NSAutoreleasePool new];
-
-    let timestamp: NSTimeInterval = {
-        let process_info = msg_class![env; NSProcessInfo processInfo];
-        msg![env; process_info systemUptime]
-    };
 
     let touches: id = msg_class![env; NSMutableSet allocWithZone:(MutVoidPtr::null())];
     autorelease(env, touches);
@@ -666,13 +668,8 @@ fn handle_touches_move(env: &mut Environment, map: HashMap<FingerId, Coords>) {
     release(env, pool);
 }
 
-fn handle_touches_up(env: &mut Environment, map: HashMap<FingerId, Coords>) {
+fn handle_touches_up(env: &mut Environment, map: HashMap<FingerId, Coords>, timestamp: NSTimeInterval) {
     let pool: id = msg_class![env; NSAutoreleasePool new];
-
-    let timestamp: NSTimeInterval = {
-        let process_info = msg_class![env; NSProcessInfo processInfo];
-        msg![env; process_info systemUptime]
-    };
 
     let touches: id = msg_class![env; NSMutableSet allocWithZone:(MutVoidPtr::null())];
     autorelease(env, touches);
@@ -1180,6 +1177,24 @@ mod phase1_ownership {
             assert!(env.framework_state.uikit.ui_touch.holds.active.is_empty());
             assert_eq!(env.framework_state.uikit.ui_touch.holds.started, if exclusive { 5 } else { 10 });
         }
+    }
+
+    #[test]
+    fn queued_input_uses_sample_time_and_does_not_rewind() {
+        use std::time::Duration;
+        let (mut e, _, _) = setup();
+        let a = FingerId::Touch(1);
+        let at = |x| HashMap::from([(a, (x, 35.))]);
+        let start = e.startup_time;
+        handle_sample(&mut e, Event::TouchesDown(at(20.)), start);
+        let touch = e.framework_state.uikit.ui_touch.current_touches[&a];
+        assert_eq!(e.objc.borrow::<UITouchHostObject>(touch).timestamp, 0.);
+        handle_sample(&mut e, Event::TouchesMove(at(40.)), start + Duration::from_millis(4300));
+        assert_eq!(e.objc.borrow::<UITouchHostObject>(touch).timestamp, 4.3);
+        handle_sample(&mut e, Event::TouchesMove(at(30.)), start);
+        assert_eq!(e.objc.borrow::<UITouchHostObject>(touch).timestamp, 4.3);
+        handle_sample(&mut e, Event::TouchesUp(at(30.)), start + Duration::from_secs(5));
+        assert!(e.framework_state.uikit.ui_touch.current_touches.is_empty());
     }
 
     #[test]
