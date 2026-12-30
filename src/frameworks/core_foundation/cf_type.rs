@@ -22,6 +22,7 @@ pub type CFTypeID = u32;
 pub(crate) const CF_STRING_TYPE_ID: CFTypeID = 0x5354_5201;
 /// Stable, opaque identity for the toll-free bridged CFNumber/NSNumber family.
 pub(crate) const CF_NUMBER_TYPE_ID: CFTypeID = 0x4E55_4D01;
+pub(crate) const CF_BOOLEAN_TYPE_ID: CFTypeID = 0x424F_4F01;
 
 /// Core Foundation type identifiers are opaque and process-local. Toll-free
 /// bridged class clusters must share one identity even when their concrete
@@ -30,6 +31,9 @@ pub(crate) const CF_NUMBER_TYPE_ID: CFTypeID = 0x4E55_4D01;
 /// stable dynamic class as their process-local identity.
 pub fn CFGetTypeID(env: &mut Environment, object: CFTypeRef) -> CFTypeID {
     assert!(!object.is_null());
+    if crate::frameworks::foundation::ns_value::is_cf_boolean(env, object) {
+        return CF_BOOLEAN_TYPE_ID;
+    }
     let object_class = ObjC::read_isa(object, &env.mem);
     let string_class = env.objc.get_known_class("NSString", &mut env.mem);
     if env.objc.class_is_subclass_of(object_class, string_class) {

@@ -9,7 +9,7 @@
 //! Here it is the same type.
 
 use super::cf_allocator::{kCFAllocatorDefault, CFAllocatorRef};
-use super::cf_type::{CFTypeID, CF_NUMBER_TYPE_ID};
+use super::cf_type::{CFTypeID, CF_BOOLEAN_TYPE_ID, CF_NUMBER_TYPE_ID};
 use super::{CFComparisonResult, CFIndex, CFTypeRef};
 use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant};
 use crate::frameworks::foundation::ns_value::{cf_number_type, is_conversion_lossless};
@@ -143,6 +143,10 @@ fn CFNumberGetType(env: &mut Environment, num: CFNumberRef) -> CFNumberType {
     cf_number_type(env, num)
 }
 
+fn CFBooleanGetTypeID(_env: &mut Environment) -> CFTypeID {
+    CF_BOOLEAN_TYPE_ID
+}
+
 fn CFNumberGetTypeID(_env: &mut Environment) -> CFTypeID {
     CF_NUMBER_TYPE_ID
 }
@@ -211,6 +215,7 @@ pub const CONSTANTS: ConstantExports = &[
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFNumberCreate(_, _, _)),
     export_c_func!(CFNumberGetTypeID()),
+    export_c_func!(CFBooleanGetTypeID()),
     export_c_func!(CFNumberGetType(_)),
     export_c_func!(CFNumberGetValue(_, _, _)),
     export_c_func!(CFNumberCompare(_, _, _)),
@@ -220,6 +225,24 @@ pub const FUNCTIONS: FunctionExports = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn development_cf_boolean_identity_is_distinct_from_numeric_zero_and_one() {
+        use super::super::cf_type::CFGetTypeID;
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let boolean = CFBooleanGetTypeID(env);
+        let number = CFNumberGetTypeID(env);
+        assert_ne!(boolean, number);
+        for value in [false, true] {
+            let flag: id = msg_class![env; NSNumber numberWithBool:value];
+            let integer: id = msg_class![env; NSNumber numberWithInt:(i32::from(value))];
+            let byte: id = msg_class![env; NSNumber numberWithChar:(i8::from(value))];
+            assert_eq!(CFGetTypeID(env, flag), boolean);
+            assert_eq!(CFBooleanGetValue(env, flag), value);
+            assert_eq!(CFGetTypeID(env, integer), number);
+            assert_eq!(CFGetTypeID(env, byte), number);
+        }
+    }
 
     #[test]
     fn get_type_reports_canonical_storage_categories() {

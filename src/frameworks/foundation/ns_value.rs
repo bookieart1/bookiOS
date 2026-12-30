@@ -211,6 +211,12 @@ fn replace_with_cached_boolean(env: &mut Environment, this: id, value: bool) -> 
     Some(cached)
 }
 
+/// Only the two canonical booleans carry CFBoolean identity. In particular,
+/// do not infer it from an NSNumber's value, class or signed-char encoding.
+pub(crate) fn is_cf_boolean(env: &Environment, object: id) -> bool {
+    env.framework_state.foundation.ns_value.boolean_cache.contains(&Some(object))
+}
+
 /// Return the canonical Core Foundation storage type for this NSNumber.
 ///
 /// CFNumber does not preserve all of the type aliases supplied at creation
