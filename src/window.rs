@@ -608,11 +608,18 @@ pub enum GLVersion {
     GL21Compat,
 }
 
-pub struct GLContext(sdl2::video::GLContext);
+// A guest context can outlive Environment.window. SDL_GL_DeleteContext
+// silently returns once the video subsystem has shut down. Keep the native
+// window (which owns a video reference) until after the context is released.
+// Rust drops fields in declaration order.
+pub struct GLContext {
+    handle: sdl2::video::GLContext,
+    _window: sdl2::video::Window,
+}
 
 impl GLContext {
     pub fn is_current(&self) -> bool {
-        self.0.is_current()
+        self.handle.is_current()
     }
 }
 
@@ -2317,7 +2324,10 @@ impl Window {
 
         let gl_ctx = self.window.gl_create_context()?;
 
-        Ok(GLContext(gl_ctx))
+        Ok(GLContext {
+            handle: gl_ctx,
+            _window: self.window.clone(),
+        })
     }
 
     pub fn gl_get_proc_address(&self, procname: &str) -> *const std::ffi::c_void {
@@ -2333,7 +2343,7 @@ impl Window {
     }
 
     pub unsafe fn make_gl_context_current(&self, gl_ctx: &GLContext) {
-        self.window.gl_make_current(&gl_ctx.0).unwrap();
+        self.window.gl_make_current(&gl_ctx.handle).unwrap();
     }
 
     /// Make the internal OpenGL ES context (for splash screen and UI rendering)
@@ -2348,7 +2358,7 @@ impl Window {
                 .as_mut()
                 .unwrap()
                 .make_current_unchecked_for_window(
-                    &mut |gl_ctx| self.window.gl_make_current(&gl_ctx.0).unwrap(),
+                    &mut |gl_ctx| self.window.gl_make_current(&gl_ctx.handle).unwrap(),
                     &mut |s| self.video_ctx.gl_get_proc_address(s) as *const _,
                 )
         };
@@ -2380,7 +2390,7 @@ impl Window {
                 .as_mut()
                 .unwrap()
                 .make_current_unchecked_for_window(
-                    &mut |gl_ctx| self.window.gl_make_current(&gl_ctx.0).unwrap(),
+                    &mut |gl_ctx| self.window.gl_make_current(&gl_ctx.handle).unwrap(),
                     &mut |s| self.video_ctx.gl_get_proc_address(s) as *const _,
                 );
 

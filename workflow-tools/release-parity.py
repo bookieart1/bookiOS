@@ -63,6 +63,14 @@ def queued_samples(w,u,t):
         and all('handle_touches_'+phase+'(env, map, timestamp)' in t for phase in ['down','move','up'])
         and t.count('ui_event::new_event(env, all_touches, timestamp)')==3)
 
+def graphics_lifetime(s):
+    fields=s.partition('pub struct GLContext {')[2].partition('}')[0].split()
+    factory=s.partition('pub fn create_gl_context(')[2].partition('pub fn gl_get_proc_address')[0]
+    return (fields==['handle:', 'sdl2::video::GLContext,', '_window:', 'sdl2::video::Window,']
+            and s.count('gl_create_context()')==1
+            and 'let gl_ctx = self.window.gl_create_context()?;' in factory
+            and 'Ok(GLContext{handle:gl_ctx,_window:self.window.clone(),})' in ''.join(factory.split()))
+
 def motion_schedule(s):
     d=s.partition('setDelegate:(id)delegate {')[2].partition('\n}')[0]
     first=s.partition('fn handle_accelerometer(')[2].partition('let pool:')[0]
@@ -204,6 +212,7 @@ def audit(ref):
         elif token.startswith('("_kCF'):
             body=body.partition('pub const CONSTANTS: ConstantExports = &[')[2].partition('];')[0]
         checks[title]=token in body
+    checks['Graphics release before window destruction']=graphics_lifetime(source('window'))
     checks['Motion receiver schedules and delivery']=motion_schedule(source('frameworks/uikit/ui_accelerometer'))
     motion=source('frameworks/uikit/ui_accelerometer').partition('fn handle_accelerometer(')[2]
     checks['Stop motion before teardown']='if env.quit_deadline.is_some() || env.return_to_app_picker' in motion.partition('let delegate =')[0]
