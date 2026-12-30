@@ -21,7 +21,7 @@ def verify_names(exe):
  return len(REVIEWED_NAMES)
 
 def validate(data,defaults,commit,run,version,resources,face_files):
- check(re.fullmatch('[0-9a-f]{40}',commit) and run.isdigit(),'bad source identity')
+ check(re.fullmatch('[0-9a-f]{40}',commit) and (run.isdigit() or re.fullmatch('[a-f0-9]{24}',run)),'bad source identity')
  with ZipFile(BytesIO(data)) as z:
   paths=z.namelist()
   check(len(paths)==len(set(paths)) and z.testzip() is None,'duplicate or unreadable files')
@@ -41,7 +41,7 @@ def validate(data,defaults,commit,run,version,resources,face_files):
    check(commit=='51ab682b62f6763da1ad3f53442d7fb93948812b' and sha256(data).hexdigest()=='341bd3afbfd29a746f151083f83ff3ac8d7270f2c2319d716f97b727a2b26a01','wrong historical artifact')
   else:
    check(commit.encode() in exe,'missing full revision')
-  for marker in [run,'display-trace swap=','display diagnostic enabled',version]:
+  for marker in [('Codemagic build '+run if len(run)==24 else run),'display-trace swap=','display diagnostic enabled',version]:
    check(marker.encode() in exe,'missing executable evidence '+marker)
   check(b'--phase1=' not in exe,'desktop harness linked')
   if version=='2.62':
