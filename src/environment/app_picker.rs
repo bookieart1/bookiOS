@@ -838,6 +838,7 @@ fn inspect_app_package(
 const DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS: &[(&str, u64)] = &[
     ("COMNEXTFLOOR1MINUTERPG", 5_446_113),
     ("DECODINSOFTOHCHAMBERS", 85_616_726),
+    ("COMTOBIAPPSHUNDREDROOMS", 154_842_853),
     ("COMGLUTHOUSAND", 9_554_988),
     ("COMAGHARTASTUDIOPROJECT1112E01", 79_708_737),
     ("COMDOGBYTE8BITNINJA", 9_860_873),
@@ -949,6 +950,7 @@ const DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS: &[(&str, u64)] = &[
     ("COMFREEVERSENINJA", 8_297_431),
     ("COMFDGMOBILEGAMESGBRPARACHUTEPANIC", 18_363_654),
     ("COMPOPCAPPEGGLE", 117_035_879),
+    ("COMREIGNDESIGNPIGRUSH", 33_687_396),
     ("COMBLITWISEPTDELUXEHD", 34_612_387),
     ("COMYOYOGAMESPOLLUSHOT", 26_237_897),
     ("COMCHILLINGOPREDATORS", 112_681_037),
@@ -3184,6 +3186,7 @@ mod tests {
         let campaign = [
             ("com.NextFloor.1MinuteRPG", "1 Minute RPG"),
             ("de.codinsoft.ohChambers", "100 Chambers"),
+            ("com.tobiapps.hundred-rooms", "100 Floors"),
             ("com.glu.thousand", "1000:Find'Em"),
             ("com.aghartastudio.project1112e01", "1112 ep.01"),
             ("com.dogbyte.8bitninja", "8bit Ninja"),
@@ -3295,6 +3298,7 @@ mod tests {
             ("com.freeverse.ninja", "Parachute Ninja"),
             ("com.FDGMobileGamesGbR.ParachutePanic", "ParaPanicHD"),
             ("com.popcap.Peggle", "Peggle"),
+            ("com.reigndesign.Pigrush", "Pig Rush"),
             ("com.blitwise.ptdeluxehd", "Pocket Tanks"),
             ("com.yoyogames.pollushot", "Pollushot"),
             ("com.chillingo.predators", "PREDATORS"),
@@ -3348,7 +3352,7 @@ mod tests {
             ("com.MikaMobile.Zombieville2", "Zombieville USA 2"),
             ("com.popcap.ios.ZumaHD", "Zuma HD"),
         ];
-        assert_eq!(campaign.len(), 165);
+        assert_eq!(campaign.len(), 167);
         assert_eq!(
             DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS.len(),
             campaign.len()
