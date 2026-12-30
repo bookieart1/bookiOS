@@ -72,6 +72,16 @@ def audit(ref):
     checks['Bundle directory URL keeps escaped separator without test cwd']='initFileURLWithPath:bundle_path isDirectory:true' in nsb.partition('- (id)bundleURL {')[2].partition('\n}')[0] and 'return from_rust_string(env, component.to_owned());' in ur.partition('fn CFURLCopyPath(')[2].partition('\n}')[0] and '("/A B.app/", true, "/A%20B.app/")' in ur and 'test_resource_cwd: false,' in opts
     net=source('frameworks/cf_network/cf_host')
     streams=source('frameworks/foundation/ns_stream')
+    http=source('frameworks/cf_network/cf_http_message')
+    body=http.partition('fn CFHTTPMessageCreateRequest(')[2].partition('\n}')[0]
+    checks['Valid offline request is built and returned']=(
+        'export_c_func!(CFHTTPMessageCreateRequest(_, _, _, _))' in http
+        and 0<body.find('if url.is_null() || request_method.is_null()')<body.find('NSMutableURLRequest alloc')<body.find('request initWithURL:url')<body.find('request setHTTPMethod:request_method')
+        and body.rstrip().endswith('\n    request') and body.count('Ptr::null()')==1 and 'cfg(' not in body)
+    checks['OpenFeint baseline substitution shared']=(
+        'openfeint_compatibility_profile: OpenFeintCompatibilityProfile::Baseline,' in opts
+        and '(name.starts_with("OpenFeint") && !allow_guest_openfeint)' in source('objc/classes')
+        and '.guest_local_init();' in source('environment'))
     checks['Constructed requests have proxy discovery and memory streams']='export_c_func!(CFNetworkCopyProxiesForURL(_, _))' in net and 'kCFProxyTypeNone' in net and '+ (id)inputStreamWithData:(id)data' in streams and 'fn CFHTTPMessageCreateRequest(' in source('frameworks/cf_network/cf_http_message')
     arrays=source('frameworks/foundation/ns_array')
     objc=source('objc')
