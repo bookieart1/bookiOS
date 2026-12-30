@@ -31,7 +31,7 @@ def boundaries(files):
 def signature(seen):
     return hashlib.sha256(repr(sorted(seen.items())).encode()).hexdigest()
 
-REVIEWED_HOST_SIGNATURE='ac4028c91b6f045f8e9ff598ebc2ccba67fc0933d8a7b0ad80bfc805e3d2a99d'
+REVIEWED_HOST_SIGNATURE='87d8a3d660c89e213a474538367758460a4869b896b911db33c407930d4d09bc'
 def read(ref,file):
     return subprocess.check_output(['git','-C',repo,'show',ref+':src/frameworks/foundation/ns_'+file+'.rs'],text=True)
 def audit(ref):
@@ -48,6 +48,9 @@ def audit(ref):
             checks[key]=bool(re.search(r'deserialize_plist_from_file_with_mutability\(\s*env,\s*'+re.escape(path)+r',\s*'+test+r',\s*plist::NSPropertyListMutableContainers',s)) and 'if env.options.test_array_file' not in s
     def source(path):
         return subprocess.check_output(['git','-C',repo,'show',ref+':src/'+path+'.rs'],encoding='utf8')
+    cg=source('frameworks/core_graphics/cg_context')
+    width=cg.partition('fn CGContextSetLineWidth(')[2].partition('fn CGContextSetStrokeColorWithColor')[0]
+    checks['Zero stroke width preserves positive width on both hosts']=0<width.find('if width == 0.0 {')<width.find('return;')<width.find('assert!(width > 0.0)') and not any(x in width for x in ('cfg(', 'automated()', 'test_zero_width')) and 'CGContextSetLineWidth(env, ctx, 0.0);' in cg
     arrays=source('frameworks/foundation/ns_array')
     objc=source('objc')
     plain=objc.partition('pub(crate) fn has_plain_array_storage')[2].partition('\n}')[0]

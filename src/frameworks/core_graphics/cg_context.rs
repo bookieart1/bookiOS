@@ -1694,6 +1694,8 @@ mod dev_246_graphics_state_tests {
         assert_eq!(env.objc.borrow::<CGContextHostObject>(ctx).line_width, 1.0);
         CGContextSaveGState(env, ctx);
         CGContextSetLineWidth(env, ctx, 0.375);
+        CGContextSetLineWidth(env, ctx, 0.0);
+        assert_eq!(env.objc.borrow::<CGContextHostObject>(ctx).line_width, 0.375);
         CGContextSaveGState(env, ctx);
         CGContextSetLineWidth(env, ctx, 2.0);
         CGContextRestoreGState(env, ctx);
@@ -2061,13 +2063,9 @@ fn CGContextSetRenderingIntent(
 fn CGContextSetLineWidth(env: &mut Environment, context: CGContextRef, width: CGFloat) {
     log_dbg!("CGContextSetLineWidth({:?}, {})", context, width);
 
-    #[cfg(windows)]
-    if width == 0.0 && env.options.test_zero_width && crate::phase1::automated() {
-        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
-            let old = env.objc.borrow::<CGContextHostObject>(context);
-            log!("width28 zero {context:?} previous={} mode={} lr={:#x}",old.line_width,old.text_drawing_mode,env.cpu.regs()[14]);
-        }
+    // Preserve the last usable stroke width for zero-width requests. This
+    // matches the tested fallback without changing positive fractional widths.
+    if width == 0.0 {
         return;
     }
     assert!(width > 0.0);
