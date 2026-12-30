@@ -451,6 +451,7 @@ fn fwrite(
         }
         STDERR_FILENO => {
             let buffer_slice = env.mem.bytes_at(buffer.cast(), total_size);
+            env.libc_state.posix_io.observe_guest_stderr(buffer_slice);
             match std::io::stderr().write(buffer_slice) {
                 Ok(bytes_written) => (bytes_written / (item_size as usize)) as GuestUSize,
                 Err(_err) => 0,

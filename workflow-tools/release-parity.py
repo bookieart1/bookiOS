@@ -67,6 +67,8 @@ def audit(ref):
     checks['Initial swapped GL surface shared before first presentation']=all(x in launch for x in ['initial_landscape_pair','first_game_present','[false, false, true, true]','CAEAGLLayer']) and 'cfg' not in launch and 'fn initial_gl_requires_exact_swap' in win
     checks['Late rotation recorded, consumed and cleared across hosts']=all(t in body for body,t in [(source('frameworks/uikit/ui_application'),'state.late_rotation = Some(current)'),(win,'state.late_rotation.take()'),(source('frameworks/opengles/eagl'),'ui_window.late_rotation = None')]) and 'cfg' not in win.partition('// Check the first game view')[2].partition('let pending')[0]
     checks['Shared Boolean type distinguishes numeric zero and one']='export_c_func!(CFBooleanGetTypeID())' in source('frameworks/core_foundation/cf_number') and 'ns_value::is_cf_boolean(env, object)' in source('frameworks/core_foundation/cf_type') and 'boolean_cache.contains(&Some(object))' in source('frameworks/foundation/ns_value')
+    checks['Shared stderr category across all three writers']=all('observe_guest_stderr(' in source(f) for f in ['libc/stdio','libc/stdio/printf','libc/posix_io'])
+    checks['Registered interface comparison']='fn development_windows_registered_interfaces()' in source('dyld')
     sec=source('frameworks/security/sec_item').partition('pub const CONSTANTS:')[2].partition('];')[0]
     checks['Six security constants from Windows are present in the registered table']='sec_item::CONSTANTS' in source('frameworks/security') and all('"_kSec'+v+'"' in sec for v in ['AttrApplicationTag','AttrDescription','AttrKeyType','AttrKeyTypeRSA','ReturnPersistentRef','ReturnRef'])
     checks['Invalid ASCII returns failure']= 'fn ascii_rejects_high_bytes' in source('frameworks/foundation/ns_string') and 'if !bytes.is_ascii()' in source('frameworks/foundation/ns_string')
@@ -295,4 +297,3 @@ def audit(ref):
 if __name__=='__main__':
     outcomes=[audit(ref) for ref in sys.argv[1:] or ['HEAD']]
     sys.exit(0 if all(outcomes) else 1)
-

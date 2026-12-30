@@ -978,6 +978,41 @@ impl Dyld {
 mod tests {
     use super::*;
 
+    // Freeze the registered interfaces independently of the phone archive.
+    #[test]
+    fn development_windows_registered_interfaces() {
+        use std::collections::BTreeSet;
+        macro_rules! compare {
+            ($field:ident, $file:literal) => {{
+                let mut expected: BTreeSet<_> =
+                    include_str!($file).split_ascii_whitespace().collect();
+                if stringify!($field) == "class_exports" {
+                    // Test-only probes are registered only under cfg(test).
+                    expected.extend([
+                        "DrainTestDelegate", "LaunchRotationProbe", "Phase28MoveView",
+                        "PhaseEightReplacingController", "PhaseEightSource", "PhaseFiveProxy",
+                        "PhaseFiveSink", "PhaseSevenFieldDelegate", "PhaseSevenNavigationProbe",
+                        "RootAppearanceProbe",
+                    ]);
+                }
+                let registered: BTreeSet<_> = DYLIB_LIST
+                    .iter()
+                    .flat_map(|d| d.$field.iter().copied().flatten())
+                    .map(|entry| entry.0)
+                    .collect();
+                let missing: Vec<_> = expected.difference(&registered).collect();
+                let added: Vec<_> = registered.difference(&expected).collect();
+                assert!(
+                    missing.is_empty() && added.is_empty(),
+                    "missing {missing:?}, unreviewed {added:?}"
+                );
+            }};
+        }
+        compare!(class_exports, "dyld/reviewed-classes.txt");
+        compare!(constant_exports, "dyld/reviewed-constants.txt");
+        compare!(function_exports, "dyld/reviewed-functions.txt");
+    }
+
     fn diagnostic_test_function(_env: &mut Environment) -> u32 {
         0
     }

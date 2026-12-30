@@ -27,6 +27,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 pub struct State {
     /// File descriptors _other than stdin, stdout, and stderr_
     files: Vec<Option<PosixFileHostObject>>,
+    exception_prefix: Vec<u8>,
+    reported_exception: bool,
     file_creation_mask: mode_t,
     // Completed requests live until aio_return consumes their result.
     completed_reads: std::collections::HashMap<u32, (i32, GuestISize)>,
@@ -35,12 +37,88 @@ impl Default for State {
     fn default() -> Self {
         Self {
             files: Vec::new(),
+            exception_prefix: Vec::new(),
+            reported_exception: false,
             file_creation_mask: 0o022,
             completed_reads: Default::default(),
         }
     }
 }
+// Guest stderr is separate from Log.txt. Only emit fixed labels, never
+// exception messages, paths or stack text. Handle fragmented writes.
+fn exception_label(prefix: &mut Vec<u8>, bytes: &[u8]) -> Option<&'static str> {
+    const HEADER: &[u8] = b"Unhandled Exception:";
+    const TYPES: &[&str] = &[
+        "System.NullReferenceException",
+        "System.IndexOutOfRangeException",
+        "System.ArgumentException",
+        "System.ArgumentNullException",
+        "System.InvalidOperationException",
+        "System.IO.FileNotFoundException",
+        "System.IO.IOException",
+        "System.OutOfMemoryException",
+        "System.DllNotFoundException",
+        "System.EntryPointNotFoundException",
+        "System.TypeInitializationException",
+        "System.NotSupportedException",
+    ];
+    for &byte in bytes {
+        if prefix.len() < HEADER.len() {
+            if byte == HEADER[prefix.len()] {
+                prefix.push(byte);
+            } else {
+                prefix.clear();
+                if byte == HEADER[0] {
+                    prefix.push(byte);
+                }
+            }
+        } else if prefix.len() == HEADER.len() && byte.is_ascii_whitespace() {
+            continue;
+        } else if byte == b':' || byte.is_ascii_whitespace() || prefix.len() >= 96 {
+            let name = &prefix[HEADER.len()..];
+            let label = TYPES.iter().copied().find(|t| t.as_bytes() == name);
+            prefix.clear();
+            return Some(label.unwrap_or("other"));
+        } else {
+            prefix.push(byte);
+        }
+    }
+    None
+}
+
+#[test]
+fn fragmented_guest_exception_diagnostic() {
+    let data = b"noiseUUnhandled Exception:\r\nSystem.NullReferenceException: private";
+    for i in 0..=data.len() {
+        let mut prefix = Vec::new();
+        let label = exception_label(&mut prefix, &data[..i])
+            .or_else(|| exception_label(&mut prefix, &data[i..]));
+        assert_eq!(label, Some("System.NullReferenceException"));
+    }
+    let mut prefix = Vec::new();
+    assert_eq!(
+        exception_label(&mut prefix, b"Handled Exception: message"),
+        None
+    );
+    assert_eq!(
+        exception_label(&mut prefix, b"Unhandled Exception: secret: details"),
+        Some("other")
+    );
+    assert_eq!(exception_label(&mut prefix, b"Unhandled Exception:"), None);
+    assert_eq!(exception_label(&mut prefix, &[b'x'; 1024]), Some("other"));
+    assert!(prefix.is_empty());
+}
+
 impl State {
+    pub(super) fn observe_guest_stderr(&mut self, bytes: &[u8]) {
+        if !self.reported_exception {
+            if let Some(label) = exception_label(&mut self.exception_prefix, bytes) {
+                self.reported_exception = true;
+                log!("Guest reported unhandled exception type={}", label);
+            }
+        }
+    }
+
     fn file_for_fd(&mut self, fd: FileDescriptor) -> Option<&mut PosixFileHostObject> {
         self.files
             .get_mut(fd_to_file_idx(fd))
@@ -537,6 +615,7 @@ pub fn write(
         let result = if fd == STDOUT_FILENO {
             std::io::stdout().write(buffer_slice)
         } else {
+            env.libc_state.posix_io.observe_guest_stderr(buffer_slice);
             std::io::stderr().write(buffer_slice)
         };
         return match result {
