@@ -124,6 +124,7 @@ pub struct UIViewHostObject {
     view_controller: id,
     /// A UIWindow has begun appearance for this attachment and controller.
     window_appearance: bool,
+    launch_quarter_turn: Option<CGAffineTransform>,
     /// Weak storage used by UIWebView's assign delegate property. Keeping this
     /// on the common view host object avoids a parallel side table for the
     /// subclass while leaving ordinary UIViews at nil.
@@ -158,6 +159,7 @@ impl Default for UIViewHostObject {
             superview: nil,
             view_controller: nil,
             window_appearance: false,
+            launch_quarter_turn: None,
             ui_web_view_delegate: nil,
             web_view_detectors: 1,
             tag: 0,
@@ -322,6 +324,7 @@ pub fn set_view_controller(env: &mut Environment, view: id, controller: id) {
     let host_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
     if host_obj.view_controller != controller {
         host_obj.window_appearance = false;
+        host_obj.launch_quarter_turn = None;
         host_obj.view_controller = controller;
     }
 }
@@ -1520,6 +1523,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
     env.objc.borrow_mut::<UIViewHostObject>(this).window_appearance = false;
+    env.objc.borrow_mut::<UIViewHostObject>(this).launch_quarter_turn = None;
     () = msg![env; this_layer removeFromSuperlayer];
 
     let UIViewHostObject { ref mut subviews, .. } = env.objc.borrow_mut(superview);
@@ -1540,6 +1544,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         subviews,
         view_controller,
         window_appearance: _,
+        launch_quarter_turn: _,
         ui_web_view_delegate: _,
         web_view_detectors: _,
         tag: _,
@@ -1564,6 +1569,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         let child = env.objc.borrow_mut::<UIViewHostObject>(subview);
         child.superview = nil;
         child.window_appearance = false;
+        child.launch_quarter_turn = None;
         release(env, subview);
     }
     for recognizer in gesture_recognizers {
@@ -1728,6 +1734,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg![env; layer affineTransform]
 }
 - (())setTransform:(CGAffineTransform)transform {
+    env.objc.borrow_mut::<UIViewHostObject>(this).launch_quarter_turn = None;
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
     msg![env; layer setAffineTransform:transform]
 }

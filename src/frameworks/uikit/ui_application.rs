@@ -205,7 +205,9 @@ pub const CLASSES: ClassExports = objc_classes! {
             state.late_rotation = Some(current);
         }
     }
-    if prev_orientation != env.window().current_rotation() {
+    let current = env.window().current_rotation();
+    if prev_orientation != current {
+        super::ui_view::ui_window::reconcile_launch_drawable(env, prev_orientation, current);
         generate_device_orientation_notification(env);
     }
 }

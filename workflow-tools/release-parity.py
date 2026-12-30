@@ -49,6 +49,12 @@ def audit(ref):
     def source(path):
         return subprocess.check_output(['git','-C',repo,'show',ref+':src/'+path+'.rs'],encoding='utf8')
     win=source('frameworks/uikit/ui_view/ui_window')
+    turn=win.partition('fn reversed_launch_turn(')[2].partition('fn restore_self_rotation(')[0]
+    checks['Initial landscape reversal follows the owned drawable']=(
+        'super::ui_view::ui_window::reconcile_launch_drawable(env, prev_orientation, current);' in source('frameworks/uikit/ui_application')
+        and 'launch_quarter_turn = Some(transform)' in win and 'launch_quarter_turn = None' in source('frameworks/uikit/ui_view')
+        and 'cfg(' not in turn and all(x in turn for x in ('state.first_game_present || state.launch_layout_closed','installed == Some(actual)','rotated_wrapper_matches','view setTransform:turn','phase28_launch_reversal_preserves_custom_and_unowned_transforms')))
+
     launch=win.partition('// A legacy nib')[2].partition('let current_orientation')[0]
     checks['Initial swapped GL surface shared before first presentation']=all(x in launch for x in ['initial_landscape_pair','first_game_present','[false, false, true, true]','CAEAGLLayer']) and 'cfg' not in launch and 'fn initial_gl_requires_exact_swap' in win
     checks['Late rotation recorded, consumed and cleared across hosts']=all(t in body for body,t in [(source('frameworks/uikit/ui_application'),'state.late_rotation = Some(current)'),(win,'state.late_rotation.take()'),(source('frameworks/opengles/eagl'),'ui_window.late_rotation = None')]) and 'cfg' not in win.partition('// Check the first game view')[2].partition('let pending')[0]

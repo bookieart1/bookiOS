@@ -164,6 +164,62 @@ fn controller_orientation(
     }
 }
 
+// With both landscapes supported, the controller can be mounted before
+// the app chooses its initial direction. Honor a reversal only while the
+// single full-screen drawable still has UIKit's own initial quarter turn.
+fn reversed_launch_turn(
+    before: crate::window::DeviceOrientation,
+    after: crate::window::DeviceOrientation,
+    installed: Option<CGAffineTransform>,
+    actual: CGAffineTransform,
+) -> Option<CGAffineTransform> {
+    use crate::window::DeviceOrientation::{LandscapeLeft, LandscapeRight};
+    let angle = match (before, after) {
+        (LandscapeRight, LandscapeLeft) => std::f32::consts::FRAC_PI_2,
+        (LandscapeLeft, LandscapeRight) => -std::f32::consts::FRAC_PI_2,
+        _ => return None,
+    };
+    (installed == Some(actual) && actual == CGAffineTransform::make_rotation(-angle))
+        .then(|| CGAffineTransform::make_rotation(angle))
+}
+
+pub(crate) fn reconcile_launch_drawable(
+    env: &mut crate::Environment,
+    before: crate::window::DeviceOrientation,
+    after: crate::window::DeviceOrientation,
+) {
+    use crate::frameworks::core_animation::ca_layer::mount_geometry;
+    let state = &env.framework_state.uikit.ui_view.ui_window;
+    if state.first_game_present || state.launch_layout_closed { return; }
+    let Some(window) = state.key_window else { return; };
+    let root = env.objc.borrow::<UIViewHostObject>(window);
+    let &[view] = root.subviews.as_slice() else { return; };
+    let host = env.objc.borrow::<UIViewHostObject>(view);
+    if host.launch_quarter_turn.is_none() || host.view_controller == nil
+        || env.objc.try_get_class_name(crate::objc::ObjC::read_isa(host.layer, &env.mem)) != Some("CAEAGLLayer")
+    { return; }
+    let (bounds, actual) = mount_geometry(env, host.layer);
+    let size = mount_geometry(env, root.layer).0;
+    if !rotated_wrapper_matches((size.width, size.height), (bounds.width, bounds.height)) { return; }
+    if let Some(turn) = reversed_launch_turn(before, after, host.launch_quarter_turn, actual) {
+        if env.options.display_trace { echo!("display-trace realigned initial landscape drawable"); }
+        () = msg![env; view setTransform:turn];
+    }
+}
+
+#[test]
+fn phase28_launch_reversal_preserves_custom_and_unowned_transforms() {
+    use crate::window::DeviceOrientation::*;
+    let r = CGAffineTransform::make_rotation(std::f32::consts::FRAC_PI_2);
+    let l = CGAffineTransform::make_rotation(-std::f32::consts::FRAC_PI_2);
+    assert_eq!(reversed_launch_turn(LandscapeRight, LandscapeLeft, Some(l), l), Some(r));
+    assert_eq!(reversed_launch_turn(LandscapeLeft, LandscapeRight, Some(r), r), Some(l));
+    assert_eq!(reversed_launch_turn(LandscapeLeft, LandscapeRight, None, r), None);
+    assert_eq!(reversed_launch_turn(LandscapeLeft, LandscapeRight, Some(r), l), None);
+    assert_eq!(reversed_launch_turn(LandscapeLeft, LandscapeLeft, Some(r), r), None);
+    assert_eq!(reversed_launch_turn(Portrait, LandscapeRight, Some(r), r), None);
+}
+
 fn restore_self_rotation(
     initial: crate::window::DeviceOrientation,
     requested: Option<crate::window::DeviceOrientation>,
@@ -618,6 +674,13 @@ fn mount_window_child(
                     let view_frame: CGRect = msg![env; view frame];
                     log_dbg!("Old view frame after transform: {view_frame:?}");
 
+                    if device == crate::window::DeviceOrientation::Portrait
+                        && supports == [false, false, true, true]
+                        && !env.framework_state.uikit.ui_view.ui_window.launch_layout_closed
+                        && !env.framework_state.uikit.ui_view.ui_window.first_game_present
+                    {
+                        env.objc.borrow_mut::<UIViewHostObject>(view).launch_quarter_turn = Some(transform);
+                    }
                     () = msg![env; view setFrame:window_frame];
 
                     if !mounted(env) { return; }
