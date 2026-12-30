@@ -179,6 +179,22 @@ fn initial_landscape_pair(window: (f32, f32), surface: (f32, f32)) -> bool {
     window.0 > 0.0 && window.1 > window.0 && surface == (window.1, window.0)
 }
 
+fn rotated_wrapper_matches(old: (f32, f32), wrapper: (f32, f32)) -> bool {
+    old.0 > 0.0 && old.1 > old.0
+        && (wrapper.0 - old.1).abs() < 0.01
+        && (wrapper.1 - old.0).abs() < 0.01
+}
+
+#[test]
+fn rotated_wrapper_excludes_portrait_and_partial_surfaces() {
+    assert!(rotated_wrapper_matches((320., 480.), (480., 320.)));
+    assert!(rotated_wrapper_matches((320., 480.), (480.001, 320.)));
+    assert!(!rotated_wrapper_matches((320., 480.), (320., 480.)));
+    assert!(!rotated_wrapper_matches((320., 480.), (480., 300.)));
+    assert!(!rotated_wrapper_matches((480., 320.), (320., 480.)));
+    assert!(!rotated_wrapper_matches((0., 480.), (480., 0.)));
+}
+
 #[test]
 fn initial_gl_requires_exact_swap_and_matching_rotation_request_for_late_override() {
     use crate::window::DeviceOrientation::{LandscapeLeft, LandscapeRight};
@@ -607,7 +623,6 @@ fn mount_window_child(
                     if !mounted(env) { return; }
                     // During initial controller rotation, a single fullscreen GL
                     // surface can still occupy its wrapper's old portrait bounds.
-                    #[cfg(windows)]
                     if !env.framework_state.uikit.ui_view.ui_window.first_game_present
                         && !env.framework_state.uikit.ui_view.ui_window.launch_layout_closed
                         && env.objc.borrow::<UIViewHostObject>(this).subviews.as_slice() == [view]
@@ -621,8 +636,8 @@ fn mount_window_child(
                             if wrapper.autoresizes_subviews && surface.autoresizing_mask == 0
                                 && env.objc.try_get_class_name(crate::objc::ObjC::read_isa(surface.layer,&env.mem)) == Some("CAEAGLLayer")
                                 && origin_aligned_size(env,surface.layer).is_some_and(|old|
-                                    old == window_frame.size && old.height > old.width
-                                    && (size.width-old.height).abs()<0.01 && (size.height-old.width).abs()<0.01)
+                                    old == window_frame.size
+                                    && rotated_wrapper_matches((old.width, old.height), (size.width, size.height)))
                             {
                                 let mut frame = window_frame;
                                 frame.size.width = window_frame.size.height;

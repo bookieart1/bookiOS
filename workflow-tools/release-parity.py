@@ -31,7 +31,7 @@ def boundaries(files):
 def signature(seen):
     return hashlib.sha256(repr(sorted(seen.items())).encode()).hexdigest()
 
-REVIEWED_HOST_SIGNATURE='08b5675d358eb1717be0ad546d2a4355cecc0849d5442aec6696d235562f8afe'
+REVIEWED_HOST_SIGNATURE='d890cf3ce8cab6f51285d539f520a786e5922bfdce050b3a94dedd7e5379e9fc'
 def read(ref,file):
     return subprocess.check_output(['git','-C',repo,'show',ref+':src/frameworks/foundation/ns_'+file+'.rs'],text=True)
 def audit(ref):
@@ -53,6 +53,8 @@ def audit(ref):
     checks['Initial swapped GL surface shared before first presentation']=all(x in launch for x in ['initial_landscape_pair','first_game_present','[false, false, true, true]','CAEAGLLayer']) and 'cfg' not in launch and 'fn initial_gl_requires_exact_swap' in win
     checks['Late rotation recorded, consumed and cleared across hosts']=all(t in body for body,t in [(source('frameworks/uikit/ui_application'),'state.late_rotation = Some(current)'),(win,'state.late_rotation.take()'),(source('frameworks/opengles/eagl'),'ui_window.late_rotation = None')]) and 'cfg' not in win.partition('// Check the first game view')[2].partition('let pending')[0]
     checks['Invalid ASCII returns failure']= 'fn ascii_rejects_high_bytes' in source('frameworks/foundation/ns_string') and 'if !bytes.is_ascii()' in source('frameworks/foundation/ns_string')
+    wrapper=win.partition('// During initial controller rotation')[2].partition('// A GL root can cache')[0]
+    checks['Single full-screen child follows initial rotation on both hosts']=all(x in wrapper for x in ['rotated_wrapper_matches','surface.autoresizing_mask == 0','child setFrame:frame']) and 'cfg' not in wrapper
     cg=source('frameworks/core_graphics/cg_context')
     width=cg.partition('fn CGContextSetLineWidth(')[2].partition('fn CGContextSetStrokeColorWithColor')[0]
     checks['Zero stroke width preserves positive width on both hosts']=0<width.find('if width == 0.0 {')<width.find('return;')<width.find('assert!(width > 0.0)') and not any(x in width for x in ('cfg(', 'automated()', 'test_zero_width')) and 'CGContextSetLineWidth(env, ctx, 0.0);' in cg
