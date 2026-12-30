@@ -232,8 +232,8 @@ def audit(ref):
     checks['Common gzip stream for block and byte reads']=all(x in streams for x in ('export_c_func!(gzgetc(_))','export_c_func!(gzread(_, _, _))','stream.data.get(stream.position)','stream.position += 1;')) and 'zlib::FUNCTIONS' in source('libc')
     picker=source('environment/app_picker')
     priority=picker.partition('const DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS:')[2].partition('];')[0]
-    checks['Reviewed picker identities and preferred copies']=hashlib.sha256(priority.encode()).hexdigest()=='4e601a710ac0a204da98295af7689f0909e76ef0120f4e1e7d3e79d9e4f91790'
-    checks['Priority group in both library paths']=picker.count('sort_picker_apps(&mut apps, timing);')==2 and 'assert_eq!(campaign.len(), 135);' in picker and '(!promoted.contains(&app.path), app.display_name.to_uppercase())' in picker
+    checks['Reviewed picker identities and preferred copies']=hashlib.sha256(priority.encode()).hexdigest()=='50002d5dd4025ba75f22a152927e5f5f1681af977ddc36df2c6602797ef3a660'
+    checks['Priority group in both library paths']=picker.count('sort_picker_apps(&mut apps, timing);')==2 and 'assert_eq!(campaign.len(), 147);' in picker and '(!promoted.contains(&app.path), app.display_name.to_uppercase())' in picker
     checks['Picker values independent of game identity']='settings.launchValues(input.quickOptions)' in swift and 'func launchValues(_ options: [PickerQuickOption]) -> [Int]' in preferences and 'options.map { value(for: $0) }' in preferences and 'identifier' not in preferences and 'comparison_games' not in picker+bridge and 'Experimental settings' not in swift and '.tests' not in swift
     ui=source('frameworks/uikit')
     loop=read(ref,'run_loop')
