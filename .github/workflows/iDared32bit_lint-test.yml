@@ -1,481 +1,269 @@
-name: Lint and test
-
-# Slimmed-down CI for the iDared 32bit fork: formatting, lint (clippy) and the
-# test suite only. This fork does not build or publish desktop/Android binary
-# artifacts (its release is the iOS app), so no build/bundle/upload steps.
-
-on:
+name: Verify and package iDared 2.62 on one Mac
+'on':
   push:
-    branches: [ "idared32bit", "ci/unsigned-ipa-baseline", "phase2/persistent-cold-start-index", "compatibility/development-2.62-display-diagnostic-intel" ]
-  pull_request:
-    branches: [ "idared32bit" ]
-  workflow_dispatch:
-    inputs:
-      native_reference_only:
-        description: Run only the native Foundation contract reference
-        type: boolean
-        default: false
-      force_preflight_failure:
-        description: Test the preflight gate without starting an IPA
-        type: boolean
-        default: false
-      build_ipa:
-        description: Build an IPA after a successful manual preflight
-        type: boolean
-        default: false
-      cold_cargo_cache:
-        description: Bypass Cargo cache restore/save for a diagnostic cold run
-        type: boolean
-        default: false
-      artifact_role:
-        description: Artifact role when build_ipa is enabled
-        type: choice
-        options:
-          - replacement
-          - lifecycle-diagnostic
-        default: replacement
-
-# A newer ordinary development commit supersedes every job from an older one,
-# including queued/running preflight, IPA, Windows and Android work. Manual and
-# release-oriented runs receive unique groups and are never auto-cancelled.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/ci/unsigned-ipa-baseline' || github.ref == 'refs/heads/phase2/persistent-cold-start-index') }}
-
+    branches:
+    - compatibility/development-2.62-display-diagnostic-intel-single
+permissions:
+  contents: read
 env:
   CARGO_TERM_COLOR: always
-
+  CMAKE: ${{ github.workspace }}/vendor/cmake/bin/cmake
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+  DEV_BUNDLE_ID: com.bookieart1.idared32bit.dev
+  DEV_DISPLAY_NAME: iDared Dev
 jobs:
-  candidate-scope:
-    name: Identify workflow-only setup commits
-    if: ${{ !inputs.native_reference_only }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      workflow_only: ${{ steps.scope.outputs.workflow_only }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 2
-      - name: Classify candidate scope conservatively
-        id: scope
-        shell: bash
-        env:
-          BASE_SHA: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          workflow_only=false
-          if [[ "$GITHUB_EVENT_NAME" == "push" && -n "${BASE_SHA:-}" && ! "$BASE_SHA" =~ ^0+$ ]]; then
-            if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-              git fetch --no-tags --depth=1 origin "$BASE_SHA" || true
-            fi
-            if git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-              mapfile -t changed_files < <(git diff --name-only "$BASE_SHA" "$GITHUB_SHA")
-              if (( ${#changed_files[@]} > 0 )); then
-                workflow_only=true
-                for path in "${changed_files[@]}"; do
-                  if [[ "$path" != .github/workflows/* ]]; then
-                    workflow_only=false
-                    break
-                  fi
-                done
-              fi
-            fi
-          fi
-          echo "workflow_only=$workflow_only" | tee -a "$GITHUB_OUTPUT"
-
-  fast-preflight-macos:
-    name: Fast macOS preflight
-    if: ${{ !inputs.native_reference_only && (github.ref == 'refs/heads/ci/unsigned-ipa-baseline' || github.ref == 'refs/heads/phase2/persistent-cold-start-index' || github.ref == 'refs/heads/compatibility/development-2.62-display-diagnostic-intel') }}
+  verify-and-build:
     runs-on: macos-15-intel
-    timeout-minutes: 30
+    timeout-minutes: 90
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/.cargo-target/host
+      IOS_CARGO_TARGET_DIR: ${{ github.workspace }}/.cargo-target/ios
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          submodules: recursive
-          fetch-depth: 1
-      - name: Verify the exact candidate commit
-        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Exercise the failure gate when explicitly requested
-        if: ${{ inputs.force_preflight_failure }}
-        run: |
-          echo "Intentional preflight-gate test: the IPA job must remain skipped."
-          exit 1
-      - name: Identify the host Rust cache boundary
-        id: host-rust
-        run: |
-          set -euo pipefail
-          rust_release="$(rustc -vV | awk '/^release:/ { print $2 }')"
-          test -n "$rust_release"
-          echo "release=$rust_release" | tee -a "$GITHUB_OUTPUT"
-      - name: Start host Cargo cache restore timer
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.cold_cargo_cache }}
-        run: echo "HOST_CACHE_RESTORE_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
-      - name: Restore host Cargo cache
-        id: host-cache-restore
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.cold_cargo_cache }}
-        continue-on-error: true
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            .cargo-target/host
-          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.host-rust.outputs.release }}-x86_64-apple-darwin-test-default-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'src/**/Cargo.toml', '.cargo/config.toml') }}-${{ github.sha }}
-          restore-keys: |
-            cargo-v1-${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.host-rust.outputs.release }}-x86_64-apple-darwin-test-default-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'src/**/Cargo.toml', '.cargo/config.toml') }}-
-            cargo-v1-${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.host-rust.outputs.release }}-x86_64-apple-darwin-test-default-
-      - name: Report host Cargo cache restore
-        if: ${{ always() && (github.event_name != 'workflow_dispatch' || !inputs.cold_cargo_cache) }}
-        env:
-          CACHE_HIT: ${{ steps.host-cache-restore.outputs.cache-hit }}
-          MATCHED_KEY: ${{ steps.host-cache-restore.outputs.cache-matched-key }}
-          PRIMARY_KEY: ${{ steps.host-cache-restore.outputs.cache-primary-key }}
-          RESTORE_OUTCOME: ${{ steps.host-cache-restore.outcome }}
-        run: |
-          set -euo pipefail
-          elapsed=$(($(date +%s) - HOST_CACHE_RESTORE_STARTED_AT))
-          if [[ "$RESTORE_OUTCOME" != "success" ]]; then
-            status="restore-error (cold recovery)"
-            rm -rf "$CARGO_TARGET_DIR" "$HOME/.cargo/registry" "$HOME/.cargo/git"
-          elif [[ "$CACHE_HIT" == "true" ]]; then
-            status="exact-hit"
-          elif [[ -n "$MATCHED_KEY" ]]; then
-            status="restore-prefix-hit"
-          else
-            status="miss"
-          fi
-          echo "Host Cargo cache: $status; restore ${elapsed}s"
-          echo "Requested key: $PRIMARY_KEY"
-          echo "Matched key: ${MATCHED_KEY:-<none>}"
-          {
-            echo "### Host Cargo cache restore"
-            echo "- Status: $status"
-            echo "- Duration: ${elapsed}s"
-            echo "- Requested: \`$PRIMARY_KEY\`"
-            echo "- Matched: \`${MATCHED_KEY:-<none>}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-      - name: Restore CMake 3.31.6
-        id: cache-cmake
-        uses: actions/cache@v4
-        with:
-          path: vendor/cmake
-          key: cmake_3_31_6_macos
-      - name: Download CMake 3.31.6
-        if: ${{ steps.cache-cmake.outputs.cache-hit != 'true' }}
-        run: curl -L -O "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz"
-      - name: Extract CMake 3.31.6
-        if: ${{ steps.cache-cmake.outputs.cache-hit != 'true' }}
-        run: tar xzvf "cmake-3.31.6-macos-universal.tar.gz" -C vendor && mv "vendor/cmake-3.31.6-macos-universal/CMake.app/Contents/" vendor/cmake && rm -rf vendor/cmake-3.31.6-macos-universal
-      - name: Restore LLVM 12
-        id: cache-llvm
-        uses: actions/cache@v4
-        with:
-          path: tests/llvm
-          key: llvm_12_0_0_macOS_x64
-      - name: Download LLVM 12
-        if: ${{ steps.cache-llvm.outputs.cache-hit != 'true' }}
-        run: curl -L -O "https://github.com/llvm/llvm-project/releases/download/llvmorg-12.0.0/clang+llvm-12.0.0-x86_64-apple-darwin.tar.xz"
-      - name: Extract LLVM 12
-        if: ${{ steps.cache-llvm.outputs.cache-hit != 'true' }}
-        run: tar -xf clang+llvm-12.0.0-x86_64-apple-darwin.tar.xz && mkdir tests/llvm && mv clang+llvm-12.0.0-x86_64-apple-darwin/* tests/llvm
-      - name: Get common iPhone OS 3.0 SDK fixtures
-        run: cd "$GITHUB_WORKSPACE/tests" && curl -L https://github.com/touchHLE/common-3.0-sdk/releases/latest/download/common-3.0.sdk-macOS-universal.tar.gz | tar xzv
-      - name: Install the x86_64 macOS Rust target
-        run: rustup target add x86_64-apple-darwin
-      - name: Verify global picker settings and legacy preference handling
-        run: |
-          swiftc -swift-version 5 iphone/iDared32bit/PickerSessionSettings.swift tests/PickerSessionSettingsTests.swift -o "$RUNNER_TEMP/picker-tests"
-          "$RUNNER_TEMP/picker-tests"
-      - name: Start host Cargo compile timer
-        run: echo "HOST_CARGO_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
-      - name: Compile and run the library tests
-        id: host-cargo-test
-        run: |
-          if [[ "$GITHUB_REF" == "refs/heads/compatibility/development-2.62-display-diagnostic-intel" ]]; then
-            cargo test --locked -p touchHLE_version --lib --target x86_64-apple-darwin
-            cargo test --locked --lib --target x86_64-apple-darwin -- --test-threads=1
-          else
-            cargo test --lib --target x86_64-apple-darwin
-          fi
-        env:
-          CMAKE: ${{ github.workspace }}/vendor/cmake/bin/cmake
-      - name: Report host Cargo compile time
-        if: ${{ always() }}
-        run: |
-          elapsed=$(($(date +%s) - HOST_CARGO_STARTED_AT))
-          echo "Host Cargo compile/test: ${elapsed}s"
-          echo "- Cargo compile/test: ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
-      - name: Measure host Cargo cache contents
-        if: ${{ success() && (github.event_name != 'workflow_dispatch' || !inputs.cold_cargo_cache) && steps.host-cache-restore.outputs.cache-hit != 'true' }}
-        run: |
-          set -euo pipefail
-          total_kib=0
-          for path in "$HOME/.cargo/registry" "$HOME/.cargo/git" "$CARGO_TARGET_DIR"; do
-            if [[ -e "$path" ]]; then
-              size_kib=$(du -sk "$path" | awk '{ print $1 }')
-              total_kib=$((total_kib + size_kib))
-              echo "$path: ${size_kib} KiB"
-            fi
-          done
-          echo "Host Cargo cache uncompressed size: ${total_kib} KiB"
-          echo "HOST_CACHE_SAVE_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
-          echo "HOST_CACHE_SIZE_KIB=$total_kib" >> "$GITHUB_ENV"
-      - name: Save host Cargo cache
-        id: host-cache-save
-        if: ${{ success() && (github.event_name != 'workflow_dispatch' || !inputs.cold_cargo_cache) && steps.host-cache-restore.outputs.cache-hit != 'true' }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            .cargo-target/host
-          key: ${{ steps.host-cache-restore.outputs.cache-primary-key }}
-      - name: Report host Cargo cache save
-        if: ${{ always() && steps.host-cargo-test.outcome == 'success' }}
-        env:
-          SAVE_OUTCOME: ${{ steps.host-cache-save.outcome }}
-          CACHE_HIT: ${{ steps.host-cache-restore.outputs.cache-hit }}
-        run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.cold_cargo_cache }}" == "true" ]]; then
-            message="bypassed by cold_cargo_cache"
-          elif [[ "$CACHE_HIT" == "true" ]]; then
-            message="skipped for exact cache hit"
-          elif [[ -n "${HOST_CACHE_SAVE_STARTED_AT:-}" ]]; then
-            elapsed=$(($(date +%s) - HOST_CACHE_SAVE_STARTED_AT))
-            message="${SAVE_OUTCOME}; ${elapsed}s; ${HOST_CACHE_SIZE_KIB:-unknown} KiB uncompressed"
-          else
-            message="not attempted"
-          fi
-          echo "Host Cargo cache save: $message"
-          echo "- Cache save: $message" >> "$GITHUB_STEP_SUMMARY"
-
-  native-reference-only:
-    if: ${{ inputs.native_reference_only }}
-    runs-on: macos-15-intel
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - name: Native Foundation contract reference
-        run: |
-          cc tests/FoundationCopyDefaults.m -framework Foundation -o "$RUNNER_TEMP/foundation-contracts"
-          "$RUNNER_TEMP/foundation-contracts"
-
-  lint-and-test-macos:
-    # The development branch uses the smaller preflight above. Preserve this
-    # full historical job for the release branch, pull requests and manual
-    # validation on other refs.
-    if: ${{ !inputs.native_reference_only && github.ref != 'refs/heads/ci/unsigned-ipa-baseline' && github.ref != 'refs/heads/phase2/persistent-cold-start-index' && github.ref != 'refs/heads/compatibility/development-2.62-display-diagnostic-intel' }}
-
-    # Tests already target x86_64; use its native pool after repeated ARM64
-    # capacity cancellations. The arm64 iOS IPA workflow remains unchanged.
-    runs-on: macos-15-intel
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          fetch-depth: 0
-      - name: Install clang-format
-        run: brew install clang-format
-      - name: Native Foundation copy/defaults reference
-        if: github.ref == 'refs/heads/ci/unsigned-ipa-baseline'
-        run: |
-          cc tests/FoundationCopyDefaults.m -framework Foundation -o "$RUNNER_TEMP/foundation-contracts"
-          "$RUNNER_TEMP/foundation-contracts"
-      - name: Check formatting
-        if: github.ref == 'refs/heads/idared32bit'
-        run: dev-scripts/format.sh --check
-      - name: Try to get cached copy of cmake
-        id: cache-cmake
-        uses: actions/cache@v4
-        with:
-          path: vendor/cmake
-          key: cmake_3_31_6_macos
-      - if: ${{ steps.cache-cmake.outputs.cache-hit != 'true' }}
-        name: Download Cmake
-        run: curl -L -O "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz"
-      - if: ${{ steps.cache-cmake.outputs.cache-hit != 'true' }}
-        name: Extract Cmake
-        run: tar xzvf "cmake-3.31.6-macos-universal.tar.gz" -C vendor && mv "vendor/cmake-3.31.6-macos-universal/CMake.app/Contents/" vendor/cmake && rm -rf vendor/cmake-3.31.6-macos-universal
-      # This is the earliest point at which we can do linting: we don't need
-      # LLVM until building tests.
-      - name: Lint
-        # The development branch carries historical warnings that newer
-        # runner toolchains promote to errors. Record those diagnostics, but
-        # still reach the test suite; release-branch lint remains strict.
-        continue-on-error: ${{ github.ref == 'refs/heads/ci/unsigned-ipa-baseline' }}
-        run: dev-scripts/lint.sh
-        env:
-          CMAKE: ${{ github.workspace }}/vendor/cmake/bin/cmake
-      - name: Try to get cached copy of LLVM
-        id: cache-llvm
-        uses: actions/cache@v4
-        with:
-          path: tests/llvm
-          key: llvm_12_0_0_macOS_x64
-      - if: ${{ steps.cache-llvm.outputs.cache-hit != 'true' }}
-        name: Download LLVM
-        run: curl -L -O "https://github.com/llvm/llvm-project/releases/download/llvmorg-12.0.0/clang+llvm-12.0.0-x86_64-apple-darwin.tar.xz"
-      - if: ${{ steps.cache-llvm.outputs.cache-hit != 'true' }}
-        name: Extract LLVM
-        run: tar -xf clang+llvm-12.0.0-x86_64-apple-darwin.tar.xz && mkdir tests/llvm && mv clang+llvm-12.0.0-x86_64-apple-darwin/* tests/llvm
-      - name: Get copy of common-3.0-sdk
-        run: cd ${{ github.workspace }}/tests && curl -L https://github.com/touchHLE/common-3.0-sdk/releases/latest/download/common-3.0.sdk-macOS-universal.tar.gz | tar xzv
-      - name: Install x86_64 toolchain
-        run: rustup target add x86_64-apple-darwin
-      - name: Test library (development branch)
-        if: github.ref == 'refs/heads/ci/unsigned-ipa-baseline'
-        run: cargo test --lib --target x86_64-apple-darwin
-        env:
-          CMAKE: ${{ github.workspace }}/vendor/cmake/bin/cmake
-      - name: Record diagnostic reproducer evidence
-        if: github.ref == 'refs/heads/ci/unsigned-ipa-baseline'
-        run: |
-          cargo test --lib --target x86_64-apple-darwin object_history_preserves_collision_after_guest_zone_free_svc -- --nocapture
-          cargo test --lib --target x86_64-apple-darwin flight_recorder_preserves_real_sysctl_failure_through_svc -- --nocapture
-          cargo test --lib --target x86_64-apple-darwin diagnostic_missing_selector_preserves_failure_and_captures_caller -- --nocapture
-        env:
-          CMAKE: ${{ github.workspace }}/vendor/cmake/bin/cmake
-      - name: Test
-        if: github.ref == 'refs/heads/idared32bit'
-        run: cargo test --target x86_64-apple-darwin
-        env:
-          CMAKE: ${{ github.workspace }}/vendor/cmake/bin/cmake
-      # This step ensures that our non-iOS-specific tests are passing on macOS itself!
-      - name: Sanity check tests
-        if: github.ref == 'refs/heads/idared32bit'
-        run: cc tests/TestApp_source/cli_tests.m tests/TestApp_source/CGAffineTransform.c tests/TestApp_source/SyncTester.m tests/TestApp_source/RespondsToSelector.m tests/TestApp_source/AutoReleasePoolTest.m tests/TestApp_source/Initialize.m -framework CoreFoundation -framework Foundation -framework CoreGraphics -DDEFINE_ME_WHEN_BUILDING_ON_MACOS -DTestApp_cli_tests_main=main -ObjC && ./a.out
-
-  lint-and-test-win:
-    if: ${{ !inputs.native_reference_only && !inputs.force_preflight_failure && github.ref != 'refs/heads/compatibility/development-2.62-display-diagnostic-intel' }}
-
-    runs-on: windows-2022
-    continue-on-error: ${{ github.ref == 'refs/heads/ci/unsigned-ipa-baseline' || github.ref == 'refs/heads/phase2/persistent-cold-start-index' }}
-
-    steps:
-    - uses: actions/checkout@v4
+    - name: Check out the fork
+      uses: actions/checkout@v7
       with:
+        ref: ${{ github.sha }}
         submodules: recursive
-        fetch-depth: 0
-    # Apparently the Windows runner already has clang-format? That's nice.
-    - name: Check formatting
-      if: github.ref == 'refs/heads/idared32bit'
-      shell: bash # no command output without this
-      run: dev-scripts/format.sh --check
-    - name: Try to get cached copy of cmake
+        fetch-depth: 1
+    - name: Verify the exact candidate commit
+      run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+    - name: Exercise the failure gate when explicitly requested
+      if: ${{ inputs.force_preflight_failure }}
+      run: 'echo "Intentional preflight-gate test: the IPA job must remain skipped."
+
+        exit 1
+
+        '
+    - name: Identify the host Rust cache boundary
+      id: host-rust
+      run: 'set -euo pipefail
+
+        rust_release="$(rustc -vV | awk ''/^release:/ { print $2 }'')"
+
+        test -n "$rust_release"
+
+        echo "release=$rust_release" | tee -a "$GITHUB_OUTPUT"
+
+        '
+    - name: Start host Cargo cache restore timer
+      if: ${{ github.event_name != 'workflow_dispatch' || !inputs.cold_cargo_cache }}
+      run: echo "HOST_CACHE_RESTORE_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+    - name: Restore host Cargo cache
+      id: host-cache-restore
+      if: ${{ github.event_name != 'workflow_dispatch' || !inputs.cold_cargo_cache }}
+      continue-on-error: true
+      uses: actions/cache/restore@v4
+      with:
+        path: '~/.cargo/registry
+
+          ~/.cargo/git
+
+          .cargo-target/host
+
+          '
+        key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.host-rust.outputs.release }}-x86_64-apple-darwin-test-default-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'src/**/Cargo.toml', '.cargo/config.toml') }}-${{ github.sha }}
+        restore-keys: 'cargo-v1-${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.host-rust.outputs.release }}-x86_64-apple-darwin-test-default-${{ hashFiles(''Cargo.lock'', ''Cargo.toml'', ''src/**/Cargo.toml'', ''.cargo/config.toml'') }}-
+
+          cargo-v1-${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.host-rust.outputs.release }}-x86_64-apple-darwin-test-default-
+
+          '
+    - name: Report host Cargo cache restore
+      if: ${{ !cancelled() && steps.host-cache-restore.outcome != 'skipped' }}
+      env:
+        CACHE_HIT: ${{ steps.host-cache-restore.outputs.cache-hit }}
+        MATCHED_KEY: ${{ steps.host-cache-restore.outputs.cache-matched-key }}
+        PRIMARY_KEY: ${{ steps.host-cache-restore.outputs.cache-primary-key }}
+        RESTORE_OUTCOME: ${{ steps.host-cache-restore.outcome }}
+      run: "set -euo pipefail\nelapsed=$(($(date +%s) - HOST_CACHE_RESTORE_STARTED_AT))\nif [[ \"$RESTORE_OUTCOME\" != \"success\" ]]; then\n  status=\"restore-error (cold recovery)\"\n  rm -rf \"$CARGO_TARGET_DIR\" \"$HOME/.cargo/registry\" \"$HOME/.cargo/git\"\nelif [[ \"$CACHE_HIT\" == \"true\" ]]; then\n  status=\"exact-hit\"\nelif [[ -n \"$MATCHED_KEY\" ]]; then\n  status=\"restore-prefix-hit\"\nelse\n  status=\"miss\"\nfi\necho \"Host Cargo cache: $status; restore ${elapsed}s\"\necho \"Requested key: $PRIMARY_KEY\"\necho \"Matched key: ${MATCHED_KEY:-<none>}\"\n{\n  echo \"### Host Cargo cache restore\"\n  echo \"- Status: $status\"\n  echo \"- Duration: ${elapsed}s\"\n  echo \"- Requested: \\`$PRIMARY_KEY\\`\"\n  echo \"- Matched: \\`${MATCHED_KEY:-<none>}\\`\"\n} >> \"$GITHUB_STEP_SUMMARY\"\n"
+    - name: Restore CMake 3.31.6
       id: cache-cmake
       uses: actions/cache@v4
       with:
         path: vendor/cmake
-        key: cmake_3_31_6_windows
-    - if: ${{ steps.cache-cmake.outputs.cache-hit != 'true' }}
-      name: Download Cmake
-      run: curl -L -O "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-windows-x86_64.zip"
-    - if: ${{ steps.cache-cmake.outputs.cache-hit != 'true' }}
-      name: Extract Cmake
-      run: 7z -ovendor x "cmake-3.31.6-windows-x86_64.zip" && ren vendor\cmake-3.31.6-windows-x86_64 cmake
-    # This is the earliest point at which we can do linting: we don't need
-    # LLVM until building tests.
-    - name: Lint
-      continue-on-error: ${{ github.ref == 'refs/heads/ci/unsigned-ipa-baseline' || github.ref == 'refs/heads/phase2/persistent-cold-start-index' }}
-      shell: bash # no command output without this
-      run: dev-scripts/lint.sh
-      env:
-        CMAKE: ${{ github.workspace }}\vendor\cmake\bin\cmake
-    - name: Try to get cached copy of LLVM
+        key: cmake_3_31_6_macos
+    - name: Download CMake 3.31.6
+      if: ${{ steps.cache-cmake.outputs.cache-hit != 'true' }}
+      run: curl -L -O "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-macos-universal.tar.gz"
+    - name: Extract CMake 3.31.6
+      if: ${{ steps.cache-cmake.outputs.cache-hit != 'true' }}
+      run: tar xzvf "cmake-3.31.6-macos-universal.tar.gz" -C vendor && mv "vendor/cmake-3.31.6-macos-universal/CMake.app/Contents/" vendor/cmake && rm -rf vendor/cmake-3.31.6-macos-universal
+    - name: Restore LLVM 12
       id: cache-llvm
       uses: actions/cache@v4
       with:
         path: tests/llvm
-        key: llvm_12_0_1_Windows_x64
-    - if: ${{ steps.cache-llvm.outputs.cache-hit != 'true' }}
-      name: Download LLVM
-      run: curl -L -O "https://github.com/llvm/llvm-project/releases/download/llvmorg-12.0.1/LLVM-12.0.1-win64.exe"
-    - if: ${{ steps.cache-llvm.outputs.cache-hit != 'true' }}
-      name: Extract LLVM
-      run: 7z -otests/llvm x LLVM-12.0.1-win64.exe
-    # Windows seems to break the stdout pipe for some reason
-    - name: Get copy of common-3.0-sdk
-      run: cd ${{ github.workspace }}/tests && curl -L --output ${{ runner.temp }}\sdk.tar.gz https://github.com/touchHLE/common-3.0-sdk/releases/latest/download/common-3.0.sdk-windows-x86_64.tar.gz && tar xzvf ${{ runner.temp }}\sdk.tar.gz
-    - name: Test library (development branch)
-      if: github.ref == 'refs/heads/ci/unsigned-ipa-baseline' || github.ref == 'refs/heads/phase2/persistent-cold-start-index'
-      run: cargo test --lib
-      env:
-        CMAKE: ${{ github.workspace }}\vendor\cmake\bin\cmake
-    - name: Test
-      if: github.ref == 'refs/heads/idared32bit'
-      run: cargo test
-      env:
-        CMAKE: ${{ github.workspace }}\vendor\cmake\bin\cmake
+        key: llvm_12_0_0_macOS_x64
+    - name: Download LLVM 12
+      if: ${{ steps.cache-llvm.outputs.cache-hit != 'true' }}
+      run: curl -L -O "https://github.com/llvm/llvm-project/releases/download/llvmorg-12.0.0/clang+llvm-12.0.0-x86_64-apple-darwin.tar.xz"
+    - name: Extract LLVM 12
+      if: ${{ steps.cache-llvm.outputs.cache-hit != 'true' }}
+      run: tar -xf clang+llvm-12.0.0-x86_64-apple-darwin.tar.xz && mkdir tests/llvm && mv clang+llvm-12.0.0-x86_64-apple-darwin/* tests/llvm
+    - name: Get common iPhone OS 3.0 SDK fixtures
+      run: cd "$GITHUB_WORKSPACE/tests" && curl -L https://github.com/touchHLE/common-3.0-sdk/releases/latest/download/common-3.0.sdk-macOS-universal.tar.gz | tar xzv
+    - name: Install the x86_64 macOS Rust target
+      run: rustup target add x86_64-apple-darwin
+    - name: Verify global picker settings and legacy preference handling
+      run: 'swiftc -swift-version 5 iphone/iDared32bit/PickerSessionSettings.swift tests/PickerSessionSettingsTests.swift -o "$RUNNER_TEMP/picker-tests"
 
-  lint-android:
-    if: ${{ !inputs.native_reference_only && !inputs.force_preflight_failure && github.ref != 'refs/heads/compatibility/development-2.62-display-diagnostic-intel' }}
+        "$RUNNER_TEMP/picker-tests"
 
-    runs-on: ubuntu-latest
-    continue-on-error: ${{ github.ref == 'refs/heads/ci/unsigned-ipa-baseline' || github.ref == 'refs/heads/phase2/persistent-cold-start-index' }}
-
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        submodules: recursive
-        fetch-depth: 0
-    - name: Check formatting
-      if: github.ref == 'refs/heads/idared32bit'
-      run: dev-scripts/format.sh --check
-    - name: Try to get cached copy of cmake
-      id: cache-cmake
-      uses: actions/cache@v4
-      with:
-        path: vendor/cmake
-        key: cmake_3_31_6_linux
-    - if: ${{ steps.cache-cmake.outputs.cache-hit != 'true' }}
-      name: Download Cmake
-      run: curl -L -O "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-linux-x86_64.tar.gz"
-    - if: ${{ steps.cache-cmake.outputs.cache-hit != 'true' }}
-      name: Extract Cmake
-      run: tar xzvf "cmake-3.31.6-linux-x86_64.tar.gz" -C vendor && mv vendor/cmake-3.31.6-linux-x86_64 vendor/cmake
-    - name: Install AArch64 Android Rust toolchain
-      run: rustup target add aarch64-linux-android
-    - name: Install cargo-ndk
-      run: cargo install cargo-ndk@3.5.4
-    # The version must match the ndkVersion in android/app/build.gradle.kts.
-    # The runner image usually has it already.
-    - name: Install Android NDK r28c
-      run: |
-        if [ ! -d "$ANDROID_SDK_ROOT/ndk/28.2.13676358" ]; then
-          curl -L -o android-ndk-r28c-linux.zip "https://dl.google.com/android/repository/android-ndk-r28c-linux.zip"
-          7z -oandroid-ndk -snld x android-ndk-r28c-linux.zip
-          ln -s "$PWD/android-ndk/android-ndk-r28c" "$ANDROID_SDK_ROOT/ndk/28.2.13676358"
-        fi
-    # Tests can't run on Android, so this is lint-only (clippy cross-compile).
-    - name: Lint
-      continue-on-error: ${{ github.ref == 'refs/heads/ci/unsigned-ipa-baseline' || github.ref == 'refs/heads/phase2/persistent-cold-start-index' }}
-      run: dev-scripts/lint.sh ndk -t arm64-v8a
+        '
+    - name: Start host Cargo compile timer
+      run: echo "HOST_CARGO_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+    - name: Compile and run the library tests
+      id: host-cargo-test
+      run: "if [[ \"$GITHUB_REF\" == \"refs/heads/compatibility/development-2.62-display-diagnostic-intel-single\" ]]; then\n  cargo test --locked -p touchHLE_version --lib --target x86_64-apple-darwin\n  cargo test --locked --lib --target x86_64-apple-darwin -- --test-threads=1\nelse\n  cargo test --lib --target x86_64-apple-darwin\nfi\n"
       env:
-        # The version should match the ndkVersion defined in `android/app/build.gradle.kts`
-        ANDROID_NDK_ROOT: '/usr/local/lib/android/sdk/ndk/28.2.13676358'
-        ANDROID_NDK: '/usr/local/lib/android/sdk/ndk/28.2.13676358'
-        ANDROID_NDK_HOME: '/usr/local/lib/android/sdk/ndk/28.2.13676358'
         CMAKE: ${{ github.workspace }}/vendor/cmake/bin/cmake
+    - name: Report host Cargo compile time
+      if: ${{ always() }}
+      run: 'elapsed=$(($(date +%s) - HOST_CARGO_STARTED_AT))
 
-  build-unsigned-ipa:
-    name: Build IPA after successful preflight
-    needs: [candidate-scope, fast-preflight-macos]
-    if: >-
-      ${{
-        always() &&
-        needs.candidate-scope.result == 'success' &&
-        needs.fast-preflight-macos.result == 'success' &&
-        needs.candidate-scope.outputs.workflow_only != 'true' &&
-        (github.event_name == 'push' || inputs.build_ipa)
-      }}
-    uses: ./.github/workflows/unsigned-ios-ipa.yml
-    with:
-      cold_cargo_cache: ${{ inputs.cold_cargo_cache || false }}
-      artifact_role: display-diagnostic
+        echo "Host Cargo compile/test: ${elapsed}s"
+
+        echo "- Cargo compile/test: ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
+
+        '
+    - name: Measure host Cargo cache contents
+      if: ${{ success() && (github.event_name != 'workflow_dispatch' || !inputs.cold_cargo_cache) && steps.host-cache-restore.outputs.cache-hit != 'true' }}
+      run: "set -euo pipefail\ntotal_kib=0\nfor path in \"$HOME/.cargo/registry\" \"$HOME/.cargo/git\" \"$CARGO_TARGET_DIR\"; do\n  if [[ -e \"$path\" ]]; then\n    size_kib=$(du -sk \"$path\" | awk '{ print $1 }')\n    total_kib=$((total_kib + size_kib))\n    echo \"$path: ${size_kib} KiB\"\n  fi\ndone\necho \"Host Cargo cache uncompressed size: ${total_kib} KiB\"\necho \"HOST_CACHE_SAVE_STARTED_AT=$(date +%s)\" >> \"$GITHUB_ENV\"\necho \"HOST_CACHE_SIZE_KIB=$total_kib\" >> \"$GITHUB_ENV\"\n"
+    - name: Save host Cargo cache
+      id: host-cache-save
+      if: ${{ success() && (github.event_name != 'workflow_dispatch' || !inputs.cold_cargo_cache) && steps.host-cache-restore.outputs.cache-hit != 'true' }}
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: '~/.cargo/registry
+
+          ~/.cargo/git
+
+          .cargo-target/host
+
+          '
+        key: ${{ steps.host-cache-restore.outputs.cache-primary-key }}
+    - name: Report host Cargo cache save
+      if: ${{ always() && steps.host-cargo-test.outcome == 'success' }}
+      env:
+        SAVE_OUTCOME: ${{ steps.host-cache-save.outcome }}
+        CACHE_HIT: ${{ steps.host-cache-restore.outputs.cache-hit }}
+      run: "if [[ \"${{ github.event_name }}\" == \"workflow_dispatch\" && \"${{ inputs.cold_cargo_cache }}\" == \"true\" ]]; then\n  message=\"bypassed by cold_cargo_cache\"\nelif [[ \"$CACHE_HIT\" == \"true\" ]]; then\n  message=\"skipped for exact cache hit\"\nelif [[ -n \"${HOST_CACHE_SAVE_STARTED_AT:-}\" ]]; then\n  elapsed=$(($(date +%s) - HOST_CACHE_SAVE_STARTED_AT))\n  message=\"${SAVE_OUTCOME}; ${elapsed}s; ${HOST_CACHE_SIZE_KIB:-unknown} KiB uncompressed\"\nelse\n  message=\"not attempted\"\nfi\necho \"Host Cargo cache save: $message\"\necho \"- Cache save: $message\" >> \"$GITHUB_STEP_SUMMARY\"\n"
+    - name: Verify the exact candidate commit
+      run: "set -euo pipefail\ntest \"$(git rev-parse HEAD)\" = \"$GITHUB_SHA\"\ndevelopment_version=\"$(sed -n 's/^MARKETING_VERSION = //p' iphone/Config.xcconfig)\"\ntest -n \"$development_version\"\ntest \"$(grep -c '^MARKETING_VERSION = ' iphone/Config.xcconfig)\" = 1\nartifact_role=\"display-diagnostic\"\nif [[ \"$GITHUB_REF\" == \"refs/heads/compatibility/development-2.62-display-diagnostic-intel-single\" ]]; then\n  test \"$artifact_role\" = \"display-diagnostic\"\nfi\ncase \"$artifact_role\" in\n  replacement) artifact_suffix=\"\" ;;\n  lifecycle-diagnostic) artifact_suffix=\"-4GiB-lifecycle-diagnostic\" ;;\n  display-diagnostic)\n    test \"$development_version\" = \"2.62\"\n    artifact_suffix=\"-display-diagnostic\"\n    ;;\n  *) echo \"Unsupported artifact role: $artifact_role\" >&2; exit 1 ;;\nesac\necho \"DEVELOPMENT_VERSION=$development_version\" >> \"$GITHUB_ENV\"\necho \"ARTIFACT_SUFFIX=$artifact_suffix\" >> \"$GITHUB_ENV\"\n"
+    - name: Verify reviewed emulator sources before archive
+      run: 'set -euo pipefail
+
+        git submodule status --recursive > "$RUNNER_TEMP/dependency-revisions.txt"
+
+        test -s "$RUNNER_TEMP/dependency-revisions.txt"
+
+        if grep -v ''^ '' "$RUNNER_TEMP/dependency-revisions.txt"; then exit 1; fi
+
+        git diff --exit-code --ignore-submodules=none HEAD -- src iphone vendor tests Cargo.lock Cargo.toml build.rs .cargo OPTIONS_HELP.txt touchHLE_default_options.txt Config.xcconfig touchHLE.xcodeproj dev-scripts .gitmodules dylibs touchHLE_fonts Options.txt res Games
+
+        git ls-tree HEAD -- src iphone vendor tests Cargo.lock Cargo.toml build.rs .cargo OPTIONS_HELP.txt touchHLE_default_options.txt Config.xcconfig touchHLE.xcodeproj dev-scripts .gitmodules dylibs touchHLE_fonts Options.txt res Games | diff -u workflow-tools/reviewed-runtime.txt -
+
+        python3 -X utf8 workflow-tools/release-parity.py HEAD | tee "$RUNNER_TEMP/release-checks.txt"
+
+        swiftc -swift-version 5 iphone/iDared32bit/PickerSessionSettings.swift tests/PickerSessionSettingsTests.swift -o "$RUNNER_TEMP/picker-tests"
+
+        "$RUNNER_TEMP/picker-tests"
+
+        '
+    - name: Show build tools
+      run: 'xcodebuild -version
+
+        rustc --version
+
+        cargo --version
+
+        '
+    - name: Identify the iOS Rust cache boundary
+      id: ios-build-environment
+      run: "set -euo pipefail\nrust_release=\"$(rustc -vV | awk '/^release:/ { print $2 }')\"\nxcode_build=\"$(xcodebuild -version | awk '/Build version/ { print $3 }')\"\nsdk_build=\"$(xcrun --sdk iphoneos --show-sdk-build-version)\"\ntest -n \"$rust_release\"\ntest -n \"$xcode_build\"\ntest -n \"$sdk_build\"\n{\n  echo \"rust_release=$rust_release\"\n  echo \"xcode_build=$xcode_build\"\n  echo \"sdk_build=$sdk_build\"\n} | tee -a \"$GITHUB_OUTPUT\"\n"
+    - name: Install the iOS Rust target
+      run: rustup target add aarch64-apple-ios
+    - name: Start iOS Cargo cache restore timer
+      if: ${{ !inputs.cold_cargo_cache }}
+      run: echo "IOS_CACHE_RESTORE_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+    - name: Restore iOS release Cargo cache
+      id: ios-cache-restore
+      if: ${{ !inputs.cold_cargo_cache }}
+      continue-on-error: true
+      uses: actions/cache/restore@v4
+      with:
+        path: '~/.cargo/registry
+
+          ~/.cargo/git
+
+          .cargo-target/ios
+
+          '
+        key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.ios-build-environment.outputs.rust_release }}-aarch64-apple-ios-release-default-xcode-${{ steps.ios-build-environment.outputs.xcode_build }}-sdk-${{ steps.ios-build-environment.outputs.sdk_build }}-${{ hashFiles('workflow-tools/reviewed-runtime.txt') }}-${{ github.sha }}
+        restore-keys: 'cargo-v2-${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.ios-build-environment.outputs.rust_release }}-aarch64-apple-ios-release-default-xcode-${{ steps.ios-build-environment.outputs.xcode_build }}-sdk-${{ steps.ios-build-environment.outputs.sdk_build }}-${{ hashFiles(''workflow-tools/reviewed-runtime.txt'') }}-
+
+          '
+    - name: Report iOS Cargo cache restore
+      if: ${{ always() && !inputs.cold_cargo_cache }}
+      env:
+        CACHE_HIT: ${{ steps.ios-cache-restore.outputs.cache-hit }}
+        MATCHED_KEY: ${{ steps.ios-cache-restore.outputs.cache-matched-key }}
+        PRIMARY_KEY: ${{ steps.ios-cache-restore.outputs.cache-primary-key }}
+        RESTORE_OUTCOME: ${{ steps.ios-cache-restore.outcome }}
+      run: "set -euo pipefail\nif [[ \"$RESTORE_OUTCOME\" == \"skipped\" ]]; then exit 0; fi\nelapsed=$(($(date +%s) - IOS_CACHE_RESTORE_STARTED_AT))\nif [[ \"$RESTORE_OUTCOME\" != \"success\" ]]; then\n  status=\"restore-error (cold recovery)\"\n  rm -rf \"$IOS_CARGO_TARGET_DIR\" \"$HOME/.cargo/registry\" \"$HOME/.cargo/git\"\nelif [[ \"$CACHE_HIT\" == \"true\" ]]; then\n  status=\"exact-hit\"\nelif [[ -n \"$MATCHED_KEY\" ]]; then\n  status=\"restore-prefix-hit\"\nelse\n  status=\"miss\"\nfi\necho \"iOS Cargo cache: $status; restore ${elapsed}s\"\necho \"Requested key: $PRIMARY_KEY\"\necho \"Matched key: ${MATCHED_KEY:-<none>}\"\n{\n  echo \"### iOS Cargo cache restore\"\n  echo \"- Status: $status\"\n  echo \"- Duration: ${elapsed}s\"\n  echo \"- Requested: \\`$PRIMARY_KEY\\`\"\n  echo \"- Matched: \\`${MATCHED_KEY:-<none>}\\`\"\n} >> \"$GITHUB_STEP_SUMMARY\"\n"
+    - name: Verify CMake version
+      run: '"$CMAKE" --version
+
+        '
+    - name: Build the separate iDared Dev app without signing
+      id: ios-archive
+      run: "set -euo pipefail\nstarted_at=$(date +%s)\nxcodebuild archive \\\n  -project iphone/iDared32bit.xcodeproj \\\n  -scheme \"iDared 32bit\" \\\n  -configuration Release \\\n  -sdk iphoneos \\\n  -destination \"generic/platform=iOS\" \\\n  -archivePath \"$RUNNER_TEMP/iDared32bit.xcarchive\" \\\n  PRODUCT_BUNDLE_IDENTIFIER=\"$DEV_BUNDLE_ID\" \\\n  INFOPLIST_KEY_CFBundleDisplayName=\"$DEV_DISPLAY_NAME\" \\\n  INFOPLIST_KEY_CFBundleName=\"$DEV_DISPLAY_NAME\" \\\n  CODE_SIGNING_ALLOWED=NO \\\n  CODE_SIGNING_REQUIRED=NO \\\n  CODE_SIGN_IDENTITY=\"\" \\\n  CARGO_TARGET_DIR=\"$IOS_CARGO_TARGET_DIR\" \\\n  2>&1 | tee \"$RUNNER_TEMP/idared-xcodebuild.log\"\nelapsed=$(($(date +%s) - started_at))\necho \"Xcode archive (including nested iOS Cargo release build): ${elapsed}s\"\ncargo_summary=\"$(grep -E 'Finished .*release.* in ' \"$RUNNER_TEMP/idared-xcodebuild.log\" | tail -n 1 || true)\"\necho \"Nested Cargo summary: ${cargo_summary:-not emitted by this Xcode build}\"\n{\n  echo \"### iOS archive timing\"\n  echo \"- Xcode archive including Cargo: ${elapsed}s\"\n  echo \"- Nested Cargo: ${cargo_summary:-not emitted by this Xcode build}\"\n} >> \"$GITHUB_STEP_SUMMARY\"\n"
+    - name: Verify separate identity and package the unsigned IPA
+      run: "set -euo pipefail\n\nAPP_PATH=\"$RUNNER_TEMP/iDared32bit.xcarchive/Products/Applications/iDared 32bit.app\"\nACTUAL_BUNDLE_ID=\"$(plutil -extract CFBundleIdentifier raw \"$APP_PATH/Info.plist\")\"\nACTUAL_DISPLAY_NAME=\"$(plutil -extract CFBundleDisplayName raw \"$APP_PATH/Info.plist\")\"\nACTUAL_VERSION=\"$(plutil -extract CFBundleShortVersionString raw \"$APP_PATH/Info.plist\")\"\n\ntest -d \"$APP_PATH\"\ntest \"$ACTUAL_BUNDLE_ID\" = \"$DEV_BUNDLE_ID\"\ntest \"$ACTUAL_DISPLAY_NAME\" = \"$DEV_DISPLAY_NAME\"\ntest \"$ACTUAL_VERSION\" = \"$DEVELOPMENT_VERSION\"\ntest ! -e \"$APP_PATH/embedded.mobileprovision\"\n\nif codesign -dv \"$APP_PATH\" >/dev/null 2>&1; then\n  echo \"The app was unexpectedly signed.\"\n  exit 1\nfi\n\nrm -rf build/Payload\nmkdir -p build/Payload\ncp -R \"$APP_PATH\" build/Payload/\n\n(\n  cd build\n  /usr/bin/zip -qry \"iDared-Dev-$DEVELOPMENT_VERSION$ARTIFACT_SUFFIX.ipa\" Payload\n)\n\ntest -s \"build/iDared-Dev-$DEVELOPMENT_VERSION$ARTIFACT_SUFFIX.ipa\"\nshasum -a 256 \"build/iDared-Dev-$DEVELOPMENT_VERSION$ARTIFACT_SUFFIX.ipa\"\n"
+    - name: Inspect the packaged app and compare its defaults with the reviewed revision
+      run: 'set -euo pipefail
+
+        git diff --exit-code HEAD -- Cargo.lock Cargo.toml src iphone touchHLE.xcodeproj touchHLE_default_options.txt .gitmodules dylibs touchHLE_fonts Options.txt res Games
+
+        python3 workflow-tools/archive-check.py "build/iDared-Dev-$DEVELOPMENT_VERSION$ARTIFACT_SUFFIX.ipa" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$DEVELOPMENT_VERSION" | tee "$RUNNER_TEMP/archive-receipt.json"
+
+        '
+    - name: Upload the separate unsigned IPA
+      uses: actions/upload-artifact@v7
+      with:
+        name: iDared-Dev-${{ env.DEVELOPMENT_VERSION }}${{ env.ARTIFACT_SUFFIX }}-${{ github.sha }}
+        path: build/iDared-Dev-${{ env.DEVELOPMENT_VERSION }}${{ env.ARTIFACT_SUFFIX }}.ipa
+        if-no-files-found: error
+        retention-days: 14
+    - name: Preserve native crash symbol identity
+      run: "set -euo pipefail\nARCHIVE=\"$RUNNER_TEMP/iDared32bit.xcarchive\"\nmkdir -p build/native-symbols\ncp \"$RUNNER_TEMP/dependency-revisions.txt\" \"$RUNNER_TEMP/archive-receipt.json\" \"$RUNNER_TEMP/release-checks.txt\" workflow-tools/reviewed-runtime.txt build/native-symbols/\ncp -R \"$ARCHIVE/dSYMs\" build/native-symbols/\ntest -n \"$(find build/native-symbols/dSYMs -name '*.dSYM' -print -quit)\"\n{\n  echo \"commit=$GITHUB_SHA\"\n  echo \"workflow=https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID\"\n  dwarfdump --uuid \"$ARCHIVE/Products/Applications/iDared 32bit.app/iDared 32bit\"\n  find build/native-symbols/dSYMs -name '*.dSYM' -exec dwarfdump --uuid {} \\;\n} > build/native-symbols/identity.txt\ncat build/native-symbols/identity.txt\n(\n  cd build/native-symbols\n  /usr/bin/zip -qry \"../iDared-Dev-$DEVELOPMENT_VERSION$ARTIFACT_SUFFIX-native-symbols.zip\" .\n)\ntest -s \"build/iDared-Dev-$DEVELOPMENT_VERSION$ARTIFACT_SUFFIX-native-symbols.zip\"\n"
+    - name: Upload native crash symbols
+      uses: actions/upload-artifact@v7
+      with:
+        name: iDared-Dev-${{ env.DEVELOPMENT_VERSION }}${{ env.ARTIFACT_SUFFIX }}-native-symbols-${{ github.sha }}
+        path: build/iDared-Dev-${{ env.DEVELOPMENT_VERSION }}${{ env.ARTIFACT_SUFFIX }}-native-symbols.zip
+        if-no-files-found: error
+        retention-days: 90
+    - name: Measure iOS Cargo cache contents
+      if: ${{ success() && !inputs.cold_cargo_cache && steps.ios-cache-restore.outputs.cache-hit != 'true' }}
+      run: "set -euo pipefail\ntotal_kib=0\nfor path in \"$HOME/.cargo/registry\" \"$HOME/.cargo/git\" \"$IOS_CARGO_TARGET_DIR\"; do\n  if [[ -e \"$path\" ]]; then\n    size_kib=$(du -sk \"$path\" | awk '{ print $1 }')\n    total_kib=$((total_kib + size_kib))\n    echo \"$path: ${size_kib} KiB\"\n  fi\ndone\necho \"iOS Cargo cache uncompressed size: ${total_kib} KiB\"\necho \"IOS_CACHE_SAVE_STARTED_AT=$(date +%s)\" >> \"$GITHUB_ENV\"\necho \"IOS_CACHE_SIZE_KIB=$total_kib\" >> \"$GITHUB_ENV\"\n"
+    - name: Save iOS release Cargo cache
+      id: ios-cache-save
+      if: ${{ success() && !inputs.cold_cargo_cache && steps.ios-cache-restore.outputs.cache-hit != 'true' }}
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: '~/.cargo/registry
+
+          ~/.cargo/git
+
+          .cargo-target/ios
+
+          '
+        key: ${{ steps.ios-cache-restore.outputs.cache-primary-key }}
+    - name: Report iOS Cargo cache save
+      if: ${{ always() && steps.ios-archive.outcome == 'success' }}
+      env:
+        SAVE_OUTCOME: ${{ steps.ios-cache-save.outcome }}
+        CACHE_HIT: ${{ steps.ios-cache-restore.outputs.cache-hit }}
+      run: "if [[ \"${{ inputs.cold_cargo_cache }}\" == \"true\" ]]; then\n  message=\"bypassed by cold_cargo_cache\"\nelif [[ \"$CACHE_HIT\" == \"true\" ]]; then\n  message=\"skipped for exact cache hit\"\nelif [[ -n \"${IOS_CACHE_SAVE_STARTED_AT:-}\" ]]; then\n  elapsed=$(($(date +%s) - IOS_CACHE_SAVE_STARTED_AT))\n  message=\"${SAVE_OUTCOME}; ${elapsed}s; ${IOS_CACHE_SIZE_KIB:-unknown} KiB uncompressed\"\nelse\n  message=\"not attempted\"\nfi\necho \"iOS Cargo cache save: $message\"\necho \"- Cache save: $message\" >> \"$GITHUB_STEP_SUMMARY\"\n"
