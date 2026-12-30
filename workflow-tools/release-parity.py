@@ -34,6 +34,14 @@ def signature(seen):
 REVIEWED_HOST_SIGNATURE='74fc37349f62cb9602f263e0e826833b51f7c36f216ecc3681b26a9022a34c69'
 def read(ref,file):
     return subprocess.check_output(['git','-C',repo,'show',ref+':src/frameworks/foundation/ns_'+file+'.rs'],text=True)
+def shared_first_layout(win,app):
+    layout=win.partition('// A GL root can cache')[2].partition('let view_frame: CGRect')[0]
+    event=app.partition('let notif_name = get_static_str(env, UIApplicationDidBecomeActiveNotification);')[2].partition('|| rotated_root')[0]
+    return (all(t in layout for t in ['if is_root && !env.framework_state.uikit.ui_view.ui_window.first_game_present','needs_layout','CAEAGLLayer','if gl && mounted(env)','state.pending_gl_rotation = Some((this, view_controller));','view layoutIfNeeded'])
+        and 'self.pending_gl_rotation.take().is_some_and' in win and 'self.key_window == Some(window)' in win
+        and '|| rotated_root' in app and 'ui_window.take_launch_orientation();' in event
+        and all(t not in layout+event for t in ('cfg','phase1::','env.options.test_')))
+
 def audit(ref):
     r=read(ref,'property_list_serialization')
     start=r.index('propertyListFromData:(id)data')
@@ -59,6 +67,7 @@ def audit(ref):
     checks['Initial swapped GL surface shared before first presentation']=all(x in launch for x in ['initial_landscape_pair','first_game_present','[false, false, true, true]','CAEAGLLayer']) and 'cfg' not in launch and 'fn initial_gl_requires_exact_swap' in win
     checks['Late rotation recorded, consumed and cleared across hosts']=all(t in body for body,t in [(source('frameworks/uikit/ui_application'),'state.late_rotation = Some(current)'),(win,'state.late_rotation.take()'),(source('frameworks/opengles/eagl'),'ui_window.late_rotation = None')]) and 'cfg' not in win.partition('// Check the first game view')[2].partition('let pending')[0]
     checks['Invalid ASCII returns failure']= 'fn ascii_rejects_high_bytes' in source('frameworks/foundation/ns_string') and 'if !bytes.is_ascii()' in source('frameworks/foundation/ns_string')
+    checks['Shared initial GL layout and activation notification']=shared_first_layout(win,source('frameworks/uikit/ui_application'))
     wrapper=win.partition('// During initial controller rotation')[2].partition('// A GL root can cache')[0]
     checks['Single full-screen child follows initial rotation on both hosts']=all(x in wrapper for x in ['rotated_wrapper_matches','surface.autoresizing_mask == 0','child setFrame:frame']) and 'cfg' not in wrapper
     wrapper_view=source('frameworks/uikit/ui_view')
