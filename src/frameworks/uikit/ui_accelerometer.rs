@@ -24,6 +24,38 @@ pub struct State {
     delegate: Option<id>,
     update_interval: Option<NSTimeInterval>,
     due_by: Option<Instant>,
+    motion: MotionSummary,
+}
+
+#[derive(Default)]
+struct MotionSummary {
+    count: u32,
+    zeros: u32,
+    invalid: u32,
+    changed: u32,
+    previous: Option<[f32; 3]>,
+    returned: u32,
+}
+
+impl MotionSummary {
+    // Record activity, never the physical readings, in ordinary logs.
+    fn observe(&mut self, values: [f32; 3]) -> bool {
+        if self.count >= 1024 {
+            return false;
+        }
+        self.count += 1;
+        if !values.iter().all(|v| v.is_finite()) {
+            self.invalid += 1;
+        } else {
+            if values == [0.0; 3] {
+                self.zeros += 1;
+            }
+            if self.previous.replace(values).is_some_and(|p| p != values) {
+                self.changed += 1;
+            }
+        }
+        matches!(self.count, 1 | 8 | 64 | 256 | 1024)
+    }
 }
 
 type UIAccelerationValue = f64;
@@ -69,13 +101,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.framework_state.uikit.ui_accelerometer.delegate.unwrap_or(nil)
 }
 - (())setDelegate:(id)delegate {
-    if delegate == nil {
-        env.framework_state.uikit.ui_accelerometer.delegate = None;
-    } else {
-        if env.framework_state.uikit.ui_accelerometer.delegate != Some(delegate) {
-            env.window().print_accelerometer_notice(&env.options);
+    let next = (delegate != nil).then_some(delegate);
+    let state = &mut env.framework_state.uikit.ui_accelerometer;
+    if state.delegate != next {
+        // An overdue callback belongs to the old receiver. Grant the new
+        // receiver its normal first interval, even after stop and restart.
+        state.due_by = None;
+        state.delegate = next;
+        if next.is_some() {
+            if let Some(window) = env.window.as_ref() {
+                window.print_accelerometer_notice(&env.options);
+            }
         }
-        env.framework_state.uikit.ui_accelerometer.delegate = Some(delegate);
     }
 }
 
@@ -198,6 +235,13 @@ pub(super) fn handle_accelerometer(env: &mut Environment) -> Option<Instant> {
     if responds {
         let _: () = msg![env; delegate accelerometer:accelerometer
                                        didAccelerate:acceleration];
+        if env.options.display_trace {
+            let summary = &mut env.framework_state.uikit.ui_accelerometer.motion;
+            summary.returned = summary.returned.saturating_add(1);
+            if matches!(summary.returned, 1 | 8 | 64 | 256 | 1024) {
+                log!("motion-delivery callbacks_returned={}", summary.returned);
+            }
+        }
         #[cfg(windows)]
         crate::phase1::motion_callback(x, y, z);
     }
@@ -235,6 +279,51 @@ pub(crate) fn sample_acceleration(
         .unwrap_or((0.0, 0.0, -1.0));
     let process_info = msg_class![env; NSProcessInfo processInfo];
     let timestamp: NSTimeInterval = msg![env; process_info systemUptime];
+    if env.options.display_trace {
+        let summary = &mut env.framework_state.uikit.ui_accelerometer.motion;
+        if summary.observe([x, y, z]) {
+            log!("motion-input samples={} zero={} nonfinite={} changes={}",
+                summary.count, summary.zeros, summary.invalid, summary.changed);
+        }
+    }
     env.diagnostic_motion_sample(x.into(), y.into(), z.into(), timestamp);
     (x.into(), y.into(), z.into(), timestamp)
+}
+
+#[test]
+fn motion_receiver_change_never_inherits_a_pending_callback() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let manager: id = msg_class![env; UIAccelerometer sharedAccelerometer];
+    let first: id = msg_class![env; NSObject new];
+    let second: id = msg_class![env; NSObject new];
+    () = msg![env; manager setDelegate:first];
+    let due = handle_accelerometer(env).unwrap();
+    () = msg![env; manager setDelegate:first];
+    assert_eq!(env.framework_state.uikit.ui_accelerometer.due_by, Some(due));
+    env.framework_state.uikit.ui_accelerometer.due_by = Some(Instant::now());
+    () = msg![env; manager setDelegate:second];
+    assert_eq!(env.framework_state.uikit.ui_accelerometer.due_by, None);
+    let start = Instant::now();
+    assert!(handle_accelerometer(env).unwrap() > start);
+    () = msg![env; manager setDelegate:nil];
+    assert_eq!(env.framework_state.uikit.ui_accelerometer.due_by, None);
+    assert_eq!(handle_accelerometer(env), None);
+    () = msg![env; manager setDelegate:second];
+    assert!(handle_accelerometer(env).is_some());
+    () = msg![env; manager setDelegate:nil];
+    release(env, second);
+    release(env, first);
+}
+
+#[test]
+fn motion_summary_is_bounded_and_distinguishes_zero_from_invalid() {
+    let mut summary = MotionSummary::default();
+    assert!(summary.observe([0.; 3]));
+    assert!(!summary.observe([f32::NAN; 3]));
+    let mut reports = 1;
+    for _ in 0..1500 {
+        reports += usize::from(summary.observe([0., 0., -1.]));
+    }
+    assert_eq!((summary.count, summary.zeros, summary.invalid, summary.changed), (1024, 1, 1, 1));
+    assert_eq!(reports, 5);
 }

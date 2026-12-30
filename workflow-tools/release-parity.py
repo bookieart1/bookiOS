@@ -63,6 +63,19 @@ def queued_samples(w,u,t):
         and all('handle_touches_'+phase+'(env, map, timestamp)' in t for phase in ['down','move','up'])
         and t.count('ui_event::new_event(env, all_touches, timestamp)')==3)
 
+def motion_schedule(s):
+    d=s.partition('setDelegate:(id)delegate {')[2].partition('\n}')[0]
+    first=s.partition('fn handle_accelerometer(')[2].partition('let pool:')[0]
+    sent=s.partition('if responds {')[2].partition('#[cfg(windows)]')[0]
+    return ('let next = (delegate != nil).then_some(delegate);' in d
+        and 0 < d.find('if state.delegate != next {') < d.find('state.due_by = None;') < d.find('state.delegate = next;')
+        and '#[cfg' not in d and 'let delegate = state.delegate?;' in first
+        and 'let new_due_by = now.checked_add(rust_interval)' in first
+        and 'return Some(new_due_by);' in first
+        and 0 < sent.find('didAccelerate:acceleration]') < sent.find('summary.returned =')
+        and 'motion-input samples=' in s and 'motion-delivery callbacks_returned=' in sent
+        and 'summary.observe([x, y, z])' in s and 'if self.count >= 1024' in s)
+
 def audit(ref):
     r=read(ref,'property_list_serialization')
     start=r.index('propertyListFromData:(id)data')
@@ -191,6 +204,7 @@ def audit(ref):
         elif token.startswith('("_kCF'):
             body=body.partition('pub const CONSTANTS: ConstantExports = &[')[2].partition('];')[0]
         checks[title]=token in body
+    checks['Motion receiver schedules and delivery']=motion_schedule(source('frameworks/uikit/ui_accelerometer'))
     motion=source('frameworks/uikit/ui_accelerometer').partition('fn handle_accelerometer(')[2]
     checks['Stop motion before teardown']='if env.quit_deadline.is_some() || env.return_to_app_picker' in motion.partition('let delegate =')[0]
     checks['Exclusive rejection reaches trace']=touch.count('"began-rejected-exclusive"')==2 and 'ui_touch.holds.started' in touch
