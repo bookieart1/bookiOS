@@ -198,7 +198,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     if !env.framework_state.uikit.ui_view.ui_window.launch_layout_closed {
         env.framework_state.uikit.ui_view.ui_window.requested_launch_rotation = Some(env.window().current_rotation());
     }
-    #[cfg(windows)]
     if env.options.keep_launch_landscape {
         let current = env.window().current_rotation();
         let state = &mut env.framework_state.uikit.ui_view.ui_window;

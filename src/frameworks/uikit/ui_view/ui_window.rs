@@ -130,7 +130,6 @@ pub struct State {
     // Only a status bar request from this guest during startup can supply
     // missing declaration evidence. An emulator default is not an app request.
     pub(crate) first_game_present: bool,
-    #[cfg(windows)]
     pub(crate) late_rotation: Option<crate::window::DeviceOrientation>,
     pub(crate) requested_launch_rotation: Option<crate::window::DeviceOrientation>,
 }
@@ -174,6 +173,25 @@ fn restore_self_rotation(
     use crate::window::DeviceOrientation::{LandscapeLeft, LandscapeRight};
     requested == Some(initial) && supports == [true, false, false, false]
         && matches!((initial, observed), (LandscapeLeft, LandscapeRight) | (LandscapeRight, LandscapeLeft))
+}
+
+fn initial_landscape_pair(window: (f32, f32), surface: (f32, f32)) -> bool {
+    window.0 > 0.0 && window.1 > window.0 && surface == (window.1, window.0)
+}
+
+#[test]
+fn initial_gl_requires_exact_swap_and_matching_rotation_request_for_late_override() {
+    use crate::window::DeviceOrientation::{LandscapeLeft, LandscapeRight};
+    assert!(initial_landscape_pair((320., 480.), (480., 320.)));
+    for size in [(320., 480.), (480., 319.), (960., 640.)] {
+        assert!(!initial_landscape_pair((320., 480.), size));
+    }
+    assert!(!initial_landscape_pair((320., 320.), (320., 320.)));
+    let portrait = [true, false, false, false];
+    assert!(explicit_launch_conflict(LandscapeLeft, portrait, false, Some(LandscapeLeft)));
+    assert!(!explicit_launch_conflict(LandscapeLeft, portrait, false, Some(LandscapeRight)));
+    assert!(!explicit_launch_conflict(LandscapeLeft, portrait, true, Some(LandscapeLeft)));
+    assert!(!explicit_launch_conflict(LandscapeLeft, portrait, false, None));
 }
 
 fn explicit_launch_conflict(
@@ -500,15 +518,14 @@ fn mount_window_child(
             }
             return;
         }
-        // Lab only. Check the first game view attached after the launch
+        // Check the first game view attached after the launch
         // delegate has returned, before the first guest renderbuffer swap.
-        #[cfg(windows)]
         if env.options.keep_launch_landscape && env.framework_state.uikit.ui_view.ui_window.launch_layout_closed {
             let state = &mut env.framework_state.uikit.ui_view.ui_window;
             let pending = state.late_rotation.take();
             if !state.first_game_present && state.key_window == Some(this)
                 && explicit_launch_conflict(device,supports,env.bundle.has_orientation_declaration(env.window().device_family()),pending) {
-                echo!("display-trace p28 kept explicit pre-present request on key window");
+                if env.options.display_trace { echo!("display-trace p28 kept explicit pre-present request on key window"); }
                 return;
             }
         }
@@ -526,7 +543,6 @@ fn mount_window_child(
         }
         // A legacy nib can attach a landscape drawable before its controller
         // has finished configuring its autorotation policy.
-        #[cfg(windows)]
         if !appeared && device == crate::window::DeviceOrientation::Portrait
             && supports == [true, true, false, false]
             && env.framework_state.uikit.ui_view.ui_window.requested_launch_rotation.is_none()
@@ -541,8 +557,7 @@ fn mount_window_child(
                 && declared.contains(&"UIInterfaceOrientationLandscapeRight")
                 && env.objc.try_get_class_name(crate::objc::ObjC::read_isa(layer, &env.mem)) == Some("CAEAGLLayer")
                 && origin_aligned_size(env, window.layer).zip(origin_aligned_size(env, layer))
-                    .is_some_and(|(w,v)| w.width > 0.0 && w.height > w.width
-                        && w.height == v.width && w.width == v.height)
+                    .is_some_and(|(w,v)| initial_landscape_pair((w.width, w.height), (v.width, v.height)))
             {
                 if env.options.display_trace { echo!("display-trace swapped initial GL view"); }
                 supports = [false, false, true, true];

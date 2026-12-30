@@ -31,7 +31,7 @@ def boundaries(files):
 def signature(seen):
     return hashlib.sha256(repr(sorted(seen.items())).encode()).hexdigest()
 
-REVIEWED_HOST_SIGNATURE='0cb6e990cc1433be8de6f34e9006d6224c524caa22259d791caaf0d0dd7b2ecc'
+REVIEWED_HOST_SIGNATURE='08b5675d358eb1717be0ad546d2a4355cecc0849d5442aec6696d235562f8afe'
 def read(ref,file):
     return subprocess.check_output(['git','-C',repo,'show',ref+':src/frameworks/foundation/ns_'+file+'.rs'],text=True)
 def audit(ref):
@@ -48,6 +48,11 @@ def audit(ref):
             checks[key]=bool(re.search(r'deserialize_plist_from_file_with_mutability\(\s*env,\s*'+re.escape(path)+r',\s*'+test+r',\s*plist::NSPropertyListMutableContainers',s)) and 'if env.options.test_array_file' not in s
     def source(path):
         return subprocess.check_output(['git','-C',repo,'show',ref+':src/'+path+'.rs'],encoding='utf8')
+    win=source('frameworks/uikit/ui_view/ui_window')
+    launch=win.partition('// A legacy nib')[2].partition('let current_orientation')[0]
+    checks['Initial swapped GL surface shared before first presentation']=all(x in launch for x in ['initial_landscape_pair','first_game_present','[false, false, true, true]','CAEAGLLayer']) and 'cfg' not in launch and 'fn initial_gl_requires_exact_swap' in win
+    checks['Late rotation recorded, consumed and cleared across hosts']=all(t in body for body,t in [(source('frameworks/uikit/ui_application'),'state.late_rotation = Some(current)'),(win,'state.late_rotation.take()'),(source('frameworks/opengles/eagl'),'ui_window.late_rotation = None')]) and 'cfg' not in win.partition('// Check the first game view')[2].partition('let pending')[0]
+    checks['Invalid ASCII returns failure']= 'fn ascii_rejects_high_bytes' in source('frameworks/foundation/ns_string') and 'if !bytes.is_ascii()' in source('frameworks/foundation/ns_string')
     cg=source('frameworks/core_graphics/cg_context')
     width=cg.partition('fn CGContextSetLineWidth(')[2].partition('fn CGContextSetStrokeColorWithColor')[0]
     checks['Zero stroke width preserves positive width on both hosts']=0<width.find('if width == 0.0 {')<width.find('return;')<width.find('assert!(width > 0.0)') and not any(x in width for x in ('cfg(', 'automated()', 'test_zero_width')) and 'CGContextSetLineWidth(env, ctx, 0.0);' in cg

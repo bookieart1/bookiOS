@@ -410,10 +410,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 
     env.framework_state.uikit.ui_view.ui_window.first_game_present = true;
-    #[cfg(windows)]
-    {
-        env.framework_state.uikit.ui_view.ui_window.late_rotation = None;
-    }
+    env.framework_state.uikit.ui_view.ui_window.late_rotation = None;
     let milestone_snapshot = {
         let host = env.objc.borrow_mut::<EAGLContextHostObject>(this);
         host.diagnostic_present_snapshots = host.diagnostic_present_snapshots.saturating_add(1);
