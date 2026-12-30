@@ -123,6 +123,8 @@ def audit(ref):
 
     checks['Archived First Responder events resolve at dispatch']=all(k in nib for k in ('id == "IBFirstResponder"','first_responder = true','let destination = event_target(env, destination);','source addTarget:destination action:action','proxy.first_responder'))
     gl=source('frameworks/opengles/gles_guest')
+    depth=gl.partition('fn sample_depth_storage(')[2].partition('fn glRenderbufferStorageMultisampleAPPLE(')[0].split('fn glRenderbufferStorageOES(',1)
+    checks['Shared bounded observation of actual depth storage']=len(depth)==2 and 'samples < 3' in depth[0] and 'gles.GetRenderbufferParameterivOES(target, 0x8d54, &mut bits)' in depth[1] and 'Depth storage: requested=' in depth[1] and 'gles.GetError(' not in depth[1] and '#[cfg' not in depth[1]
     profile=re.search(r'const GUEST_EXTENSIONS: .*?= b"([^"]+)"',gl)
     native=source('gles/gles1_native')
     sensor=source('window').partition('pub fn get_acceleration(')[2].partition('\n    }')[0]
@@ -232,8 +234,8 @@ def audit(ref):
     checks['Common gzip stream for block and byte reads']=all(x in streams for x in ('export_c_func!(gzgetc(_))','export_c_func!(gzread(_, _, _))','stream.data.get(stream.position)','stream.position += 1;')) and 'zlib::FUNCTIONS' in source('libc')
     picker=source('environment/app_picker')
     priority=picker.partition('const DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS:')[2].partition('];')[0]
-    checks['Reviewed picker identities and preferred copies']=hashlib.sha256(priority.encode()).hexdigest()=='50002d5dd4025ba75f22a152927e5f5f1681af977ddc36df2c6602797ef3a660'
-    checks['Priority group in both library paths']=picker.count('sort_picker_apps(&mut apps, timing);')==2 and 'assert_eq!(campaign.len(), 147);' in picker and '(!promoted.contains(&app.path), app.display_name.to_uppercase())' in picker
+    checks['Reviewed picker identities and preferred copies']=hashlib.sha256(priority.encode()).hexdigest()=='6d5c20bae8437341ef3af93bdbacc75fcf0c162166baa7aa81fa695a106d1c34'
+    checks['Priority group in both library paths']=picker.count('sort_picker_apps(&mut apps, timing);')==2 and 'assert_eq!(campaign.len(), 149);' in picker and '(!promoted.contains(&app.path), app.display_name.to_uppercase())' in picker
     checks['Picker values independent of game identity']='settings.launchValues(input.quickOptions)' in swift and 'func launchValues(_ options: [PickerQuickOption]) -> [Int]' in preferences and 'options.map { value(for: $0) }' in preferences and 'identifier' not in preferences and 'comparison_games' not in picker+bridge and 'Experimental settings' not in swift and '.tests' not in swift
     ui=source('frameworks/uikit')
     loop=read(ref,'run_loop')
@@ -290,3 +292,4 @@ def audit(ref):
 if __name__=='__main__':
     outcomes=[audit(ref) for ref in sys.argv[1:] or ['HEAD']]
     sys.exit(0 if all(outcomes) else 1)
+

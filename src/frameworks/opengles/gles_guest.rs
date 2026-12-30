@@ -1886,6 +1886,24 @@ fn glBindRenderbufferOES(env: &mut Environment, target: GLenum, renderbuffer: GL
         gles.BindRenderbufferOES(target, renderbuffer)
     })
 }
+fn sample_depth_storage(samples: u8, target: GLenum, format: GLenum, width: GLsizei, height: GLsizei) -> bool {
+    // GL_RENDERBUFFER_OES, GL_DEPTH_COMPONENT16, GL_DEPTH_COMPONENT24_OES.
+    samples < 3 && target == 0x8d41 && matches!(format, 0x81a5 | 0x81a6)
+        && width > 0 && height > 0
+}
+
+#[test]
+fn development_depth_sample_is_bounded_and_excludes_color() {
+    for format in [0x81a5, 0x81a6] {
+        assert!(sample_depth_storage(2, 0x8d41, format, 480, 320));
+        assert!(!sample_depth_storage(3, 0x8d41, format, 480, 320));
+        assert!(!sample_depth_storage(0, 0x8d40, format, 480, 320));
+        assert!(!sample_depth_storage(0, 0x8d41, format, 0, 320));
+        assert!(!sample_depth_storage(0, 0x8d41, format, 480, -1));
+    }
+    assert!(!sample_depth_storage(0, 0x8d41, 0x8058, 480, 320));
+}
+
 fn glRenderbufferStorageOES(
     env: &mut Environment,
     target: GLenum,
@@ -1900,8 +1918,24 @@ fn glRenderbufferStorageOES(
         "glRenderbufferStorageOES",
         [target, internalformat, width as u32, height as u32],
     );
+    let samples = &mut env.framework_state.opengles.depth_storage_samples;
+    let sample = sample_depth_storage(*samples, target, internalformat, width, height);
+    if sample {
+        *samples += 1;
+    }
     with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.RenderbufferStorageOES(target, internalformat, width, height)
+        gles.RenderbufferStorageOES(target, internalformat, width, height);
+        if sample {
+            // Read only an existing bound object. Never consume GetError or
+            // rebind a buffer. Failed storage may leave the old allocation.
+            let mut binding = 0;
+            gles.GetIntegerv(0x8ca7, &mut binding); // GL_RENDERBUFFER_BINDING_OES
+            if binding != 0 {
+                let mut bits = -1;
+                gles.GetRenderbufferParameterivOES(target, 0x8d54, &mut bits); // GL_RENDERBUFFER_DEPTH_SIZE_OES
+                log!("Depth storage: requested=0x{:x} bound_bits={} dimensions={}x{}", internalformat, bits, width, height);
+            }
+        }
     })
 }
 

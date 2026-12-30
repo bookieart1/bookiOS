@@ -841,6 +841,7 @@ const DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS: &[(&str, u64)] = &[
     ("COMGLUTHOUSAND", 9_554_988),
     ("COMAGHARTASTUDIOPROJECT1112E01", 79_708_737),
     ("COMDOGBYTE8BITNINJA", 9_860_873),
+    ("COMTURNERAMATEURSURGEON", 38_179_092),
     ("UBI063WW", 116_977_295),
     ("COMGETSETGAMESADDICUS", 6_436_914),
     ("COMSYNOPTICALAEROX", 25_854_352),
@@ -884,6 +885,7 @@ const DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS: &[(&str, u64)] = &[
     ("COMT04APP", 7_561_700),
     ("COMCHADTOWNSSTICKARMY", 15_611_471),
     ("COMCHILLINGODREAMTRACKNATION", 17_491_079),
+    ("COMFIREFLAMEDUNGEONRAID", 9_841_857),
     ("COMBOOYAHBIRDSWITHFRIENDS", 19_051_120),
     ("COMBOOYAHBIRDSWITHFRIENDSHD", 15_748_932),
     ("EDEN", 30_384_508),
@@ -3169,6 +3171,7 @@ mod tests {
             ("com.glu.thousand", "1000:Find'Em"),
             ("com.aghartastudio.project1112e01", "1112 ep.01"),
             ("com.dogbyte.8bitninja", "8bit Ninja"),
+            ("com.turner.AmateurSurgeon", "A.Surgeon"),
             ("UBI-063-WW", "AC Rearmed"),
             ("com.getsetgames.addicus", "Addicus"),
             ("com.synoptical.aerox", "Aerox"),
@@ -3212,6 +3215,7 @@ mod tests {
             ("com.t04.app", "Demolish"),
             ("com.chadtowns.stickarmy", "Doodle Army"),
             ("com.chillingo.dreamtracknation", "Dream Track"),
+            ("com.fireflame.DungeonRaid", "Dungeon Raid"),
             ("com.booyah.birdswithfriends", "Early Bird"),
             ("com.booyah.birdswithfriendsHD", "Early Bird HD"),
             ("Eden", "Eden"),
@@ -3312,7 +3316,7 @@ mod tests {
             ("com.MikaMobile.Zombieville2", "Zombieville USA 2"),
             ("com.popcap.ios.ZumaHD", "Zuma HD"),
         ];
-        assert_eq!(campaign.len(), 147);
+        assert_eq!(campaign.len(), 149);
         assert_eq!(
             DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS.len(),
             campaign.len()

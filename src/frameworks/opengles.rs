@@ -86,6 +86,7 @@ pub struct State {
     /// observed, so healthy gameplay gets no additional log traffic.
     gl_error_candidates: [GlErrorCandidate; GL_ERROR_CANDIDATES],
     gl_error_candidate_written: u64,
+    depth_storage_samples: u8,
     /// Fixed-size visual-state history retained independently of glGetError.
     /// It is emitted only at an explicit recorder dump, so healthy gameplay
     /// does not produce per-call logging.
@@ -108,6 +109,7 @@ impl Default for State {
             input_draw_diagnostic_emitted: 0,
             gl_error_candidates: [GlErrorCandidate::default(); GL_ERROR_CANDIDATES],
             gl_error_candidate_written: 0,
+            depth_storage_samples: 0,
             gl_visual_history: [GlVisualCall::default(); GL_VISUAL_HISTORY],
             gl_visual_history_written: 0,
             gl_visual_history_dumped: false,
