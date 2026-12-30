@@ -102,6 +102,7 @@ struct MPMoviePlayerControllerHostObject {
     background_view: id,
     legacy_controls: bool,
     playback_window: id,
+    previous_key_window: id, // retained during legacy full-screen playback
     modal_owner: id, // weak, cleared by MovieViewController dealloc
 }
 impl HostObject for MPMoviePlayerControllerHostObject {}
@@ -116,8 +117,17 @@ impl_HostObject_with_superclass!(MovieViewController);
 fn close_playback_window(env: &mut Environment, player: id) {
     let host = env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(player);
     let window = std::mem::replace(&mut host.playback_window, nil);
+    let previous = std::mem::replace(&mut host.previous_key_window, nil);
     if window != nil {
         () = msg![env; window setHidden:true];
+        // Only hand focus back if another window has not already claimed it.
+        if env.framework_state.uikit.ui_view.ui_window.key_window == Some(window) {
+            () = msg![env; window resignKeyWindow];
+            if previous != nil && env.framework_state.uikit.ui_view.ui_window.key_window.is_none() {
+                () = msg![env; previous makeKeyWindow];
+            }
+        }
+        release(env, previous);
         release(env, window);
     }
 }
@@ -142,6 +152,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         background_view: nil,
         legacy_controls: false,
         playback_window: nil,
+        previous_key_window: nil,
         modal_owner: nil,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
@@ -330,15 +341,24 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 
     // Pre-inline movie players provided a separate full-screen overlay
-    // surface. Keep the app's key window and its input focus unchanged.
+    // surface. Clients install skip controls on the key window after play.
+    // Keep those controls on the temporary surface, never the game window.
     let host = env.objc.borrow::<MPMoviePlayerControllerHostObject>(this);
     if host.legacy_controls && host.modal_owner == nil && host.view == nil {
         if let Some(parent) = env.framework_state.uikit.ui_view.ui_window.key_window {
             let bounds: CGRect = msg![env; parent bounds];
             let window: id = msg_class![env; UIWindow alloc];
             let window: id = msg![env; window initWithFrame:bounds];
-            env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this).playback_window = window;
+            retain(env, parent);
+            let host = env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this);
+            host.previous_key_window = parent;
+            host.playback_window = window;
             () = msg![env; window setHidden:false];
+            () = msg![env; window makeKeyWindow];
+            // A key-window notification can synchronously stop this player.
+            if State::get(env).active_player != Some(this) {
+                return;
+            }
         }
     }
 
@@ -487,7 +507,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_movie_window_preserves_key_and_closes_on_finish_or_stop() {
+    fn legacy_movie_window_owns_controls_and_restores_key_on_finish_or_stop() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         env.bundle.set_fake_identity_for_test();
         let stack = env.mem.alloc(0x10000);
@@ -506,7 +526,11 @@ mod tests {
             () = msg![env; player play];
             let state = &env.framework_state.uikit.ui_view.ui_window;
             assert_eq!(state.windows.len(), 2);
-            assert_eq!(state.key_window, Some(main));
+            let overlay = state.key_window.unwrap();
+            assert_ne!(overlay, main);
+            let skip: id = msg_class![env; UIControl alloc];
+            let skip: id = msg![env; skip initWithFrame:frame];
+            () = msg![env; overlay addSubview:skip];
             if finish {
                 State::get(env).pending_notifications.front_mut().unwrap().2 = Instant::now();
                 handle_players(env);
@@ -514,7 +538,18 @@ mod tests {
             }
             () = msg![env; player stop];
             assert_eq!(env.framework_state.uikit.ui_view.ui_window.windows.len(), 1);
+            assert_eq!(env.framework_state.uikit.ui_view.ui_window.key_window, Some(main));
+            let parent: id = msg![env; skip superview];
+            assert_eq!(parent, nil);
+            release(env, skip);
         }
+        () = msg![env; player play];
+        let newer: id = msg_class![env; UIWindow alloc];
+        let newer: id = msg![env; newer initWithFrame:frame];
+        () = msg![env; newer makeKeyWindow];
+        () = msg![env; player stop];
+        assert_eq!(env.framework_state.uikit.ui_view.ui_window.key_window, Some(newer));
+        release(env, newer);
         release(env, player);
         release(env, main);
         release(env, pool);

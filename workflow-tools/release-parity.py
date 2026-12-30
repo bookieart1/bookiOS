@@ -150,6 +150,11 @@ def audit(ref):
     player=source('frameworks/avfoundation/av_audio_player')
     checks['Replay finished sound without explicit stop']=all(key in player for key in ['host.drained = true;', '>(this).drained {', 'set_current_time = seek;', 'silent or changed replay after natural completion'])
     checks['Natural playback completion']='on_running_queue_drain(' in source('frameworks/avfoundation/av_audio_player') and 'player_drained' in source('frameworks/avfoundation/av_audio_player')
+    movie=source('frameworks/media_player/movie_player')
+    checks['Legacy movie controls follow temporary key window']=all(x in movie for x in [
+        'host.legacy_controls && host.modal_owner == nil && host.view == nil',
+        'host.previous_key_window = parent;', 'window makeKeyWindow', 'window resignKeyWindow',
+        'previous makeKeyWindow', 'key_window.is_none()', 'fn legacy_movie_window_owns_controls_and_restores_key_on_finish_or_stop()'])
     image=source('frameworks/uikit/ui_image').partition('fn draw_ui_image(')[2].split('#[test]')[0]
     graphics=source('frameworks/uikit/ui_graphics')
     scope=wrapper_view.partition('- (())drawLayer:')[2].partition('UIGraphicsPopContext(env);')[0]
