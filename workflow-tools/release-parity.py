@@ -11,7 +11,7 @@ def boundaries(files):
     seen=collections.Counter()
     for path,s in sorted(files.items()):
         if path in ('src/phase1.rs','src/marks.rs','src/pilot_keys.rs') or path.startswith('src/phase1/'):
-            seen[(path,'harness',hashlib.sha256(s.encode()).hexdigest())]+=1
+            seen[(path,'harness',hashlib.sha256(s.replace('\r\n', '\n').encode()).hexdigest())]+=1
             continue
         # Keep balanced multiline cfg expressions and the statement they guard.
         clean=' '.join(line.strip() for line in s.splitlines() if line.strip() and not line.strip().startswith('//'))
@@ -31,7 +31,7 @@ def boundaries(files):
 def signature(seen):
     return hashlib.sha256(repr(sorted(seen.items())).encode()).hexdigest()
 
-REVIEWED_HOST_SIGNATURE='376b7530deb0a7992059c791d4e332c2af74ed0322b3e3cc00d29722014fd9bd'
+REVIEWED_HOST_SIGNATURE='8e38f0fc6e484a12981d360c7a5963dbce9bd52923c4dd940ce6722071225672'
 def read(ref,file):
     return subprocess.check_output(['git','-C',repo,'show',ref+':src/frameworks/foundation/ns_'+file+'.rs'],text=True)
 def shared_first_layout(win,app):

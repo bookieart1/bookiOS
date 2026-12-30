@@ -155,6 +155,7 @@ jobs:
           RESTORE_OUTCOME: ${{ steps.ios-cache-restore.outcome }}
         run: |
           set -euo pipefail
+          if [[ "$RESTORE_OUTCOME" == "skipped" ]]; then exit 0; fi
           elapsed=$(($(date +%s) - IOS_CACHE_RESTORE_STARTED_AT))
           if [[ "$RESTORE_OUTCOME" != "success" ]]; then
             status="restore-error (cold recovery)"
