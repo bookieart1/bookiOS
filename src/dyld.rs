@@ -231,7 +231,8 @@ pub struct Dyld {
     linked_host_functions: Vec<(&'static str, HostFunction)>,
     return_to_host_routine: Option<GuestFunction>,
     thread_exit_routine: Option<GuestFunction>,
-    constants_to_link_later: Vec<(MutPtr<ConstVoidPtr>, &'static HostConstant)>,
+    constants_to_link_later: Vec<(MutPtr<ConstVoidPtr>, &'static str, &'static HostConstant)>,
+    string_symbols: HashMap<&'static str, ConstVoidPtr>,
     non_lazy_host_functions: HashMap<&'static str, GuestFunction>,
 }
 
@@ -262,6 +263,7 @@ impl Dyld {
             return_to_host_routine: None,
             thread_exit_routine: None,
             constants_to_link_later: Vec::new(),
+            string_symbols: HashMap::new(),
             non_lazy_host_functions: HashMap::new(),
         }
     }
@@ -587,7 +589,7 @@ impl Dyld {
                     trampoline_ptr
                 );
                 trampoline_ptr
-            } else if let Some((_, template)) =
+            } else if let Some(&(key, ref template)) =
                 search_host_dylibs(|dylib| dylib.constant_exports, name)
             {
                 // Block literals in __data can carry a direct bind on their
@@ -601,7 +603,7 @@ impl Dyld {
                             | "__NSConcreteMallocBlock"
                     )
                 {
-                    self.constants_to_link_later.push((ptr_ptr, template));
+                    self.constants_to_link_later.push((ptr_ptr, key, template));
                 }
                 // Other constants are handled through __nl_symbol_ptr.
                 continue;
@@ -678,11 +680,11 @@ impl Dyld {
                 log_dbg!("{:?}", self.non_lazy_host_functions);
                 continue;
             }
-            if let Some((_, template)) = search_host_dylibs(|dylib| dylib.constant_exports, symbol)
+            if let Some(&(key, ref template)) = search_host_dylibs(|dylib| dylib.constant_exports, symbol)
             {
                 // Delay linking of constant until we have a `&mut Environment`,
                 // that makes it much easier to build NSString objects etc.
-                self.constants_to_link_later.push((ptr_ptr, template));
+                self.constants_to_link_later.push((ptr_ptr, key, template));
                 continue;
             }
 
@@ -697,19 +699,41 @@ impl Dyld {
         // FIXME: check for internal relocations?
     }
 
+    // The exported address points to a per-process slot holding the object.
+    // Equal string values under different symbols must not alias the slot.
+    fn string_slot(env: &mut Environment, key: &'static str, value: &'static str) -> ConstVoidPtr {
+        if let Some(&ptr) = env.dyld.string_symbols.get(key) {
+            return ptr;
+        }
+        let object = ns_string::get_static_str(env, value);
+        let slot = env.mem.alloc_and_write(object).cast().cast_const();
+        env.dyld.string_symbols.insert(key, slot);
+        slot
+    }
+
+    pub(crate) fn lookup_string_export(
+        env: &mut Environment,
+        library: Option<&str>,
+        symbol: &str,
+    ) -> Option<ConstVoidPtr> {
+        let entry = DYLIB_LIST.iter().filter(|d| {
+            library.is_none_or(|path| d.path == path || d.aliases.contains(&path))
+        }).find_map(|d| search_lists(d.constant_exports, symbol))?;
+        match &entry.1 {
+            HostConstant::NSString(value) => Some(Self::string_slot(env, entry.0, value)),
+            _ => None,
+        }
+    }
+
     /// Do linking that can only be done once there is a full [Environment].
     /// Not to be confused with lazy linking.
     pub fn do_late_linking(env: &mut Environment) {
         // TODO: do symbols ever appear in __nl_symbol_ptr multiple times?
 
         let to_link = std::mem::take(&mut env.dyld.constants_to_link_later);
-        for (symbol_ptr_ptr, template) in to_link {
+        for (symbol_ptr_ptr, key, template) in to_link {
             let symbol_ptr: ConstVoidPtr = match template {
-                HostConstant::NSString(static_str) => {
-                    let string_ptr = ns_string::get_static_str(env, static_str);
-                    let string_ptr_ptr = env.mem.alloc_and_write(string_ptr);
-                    string_ptr_ptr.cast().cast_const()
-                }
+                HostConstant::NSString(value) => Self::string_slot(env, key, value),
                 HostConstant::NullPtr => {
                     let null_ptr: ConstVoidPtr = Ptr::null();
                     let null_ptr_ptr = env.mem.alloc_and_write(null_ptr);
@@ -1011,6 +1035,36 @@ mod tests {
         compare!(class_exports, "dyld/reviewed-classes.txt");
         compare!(constant_exports, "dyld/reviewed-constants.txt");
         compare!(function_exports, "dyld/reviewed-functions.txt");
+    }
+
+    #[test]
+    fn development_windows_method_ownership() {
+        use std::collections::BTreeSet;
+        let expected: BTreeSet<_> = include_str!("dyld/reviewed-methods.txt").lines().collect();
+        let mut actual = BTreeSet::new();
+        for (owner, template) in DYLIB_LIST
+            .iter()
+            .flat_map(|d| d.class_exports.iter().copied().flatten())
+        {
+            if let Some(parent) = template.superclass {
+                actual.insert(format!("{owner} :{parent}"));
+            }
+            for (prefix, methods) in [
+                ("+", template.class_methods),
+                ("-", template.instance_methods),
+            ] {
+                for (name, _) in methods {
+                    actual.insert(format!("{owner} {prefix}{name}"));
+                }
+            }
+        }
+        let registered = actual.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        let missing = expected.difference(&registered).collect::<Vec<_>>();
+        let added = registered.difference(&expected).collect::<Vec<_>>();
+        assert!(
+            missing.is_empty() && added.is_empty(),
+            "missing {missing:?}, unreviewed {added:?}"
+        );
     }
 
     fn diagnostic_test_function(_env: &mut Environment) -> u32 {

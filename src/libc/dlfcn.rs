@@ -131,6 +131,15 @@ fn dlsym(env: &mut Environment, handle: MutVoidPtr, symbol: ConstPtr<u8>) -> Mut
         }
     }
 
+    // Preserve guest precedence and never expand the caller-only scope.
+    if handle != RTLD_SELF {
+        let library = (handle != RTLD_DEFAULT)
+            .then(|| env.mem.cstr_at_utf8(handle.cast()).unwrap().to_owned());
+        if let Some(slot) = crate::dyld::Dyld::lookup_string_export(env, library.as_deref(), &symbol) {
+            return slot.cast_mut();
+        }
+    }
+
     // TODO: Symbol lookup should be scoped to the specific library requested,
     // where appropriate!
     let addr = match env
@@ -349,6 +358,32 @@ pub const FUNCTIONS: FunctionExports = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn development_dlsym_string_slot_and_scope() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(65536);
+        env.cpu.regs_mut()[Cpu::SP] = stack.to_bits() + 65536;
+        let name = "UIApplicationDidReceiveMemoryWarningNotification";
+        let sym = env.mem.alloc_and_write_cstr(name.as_bytes()).cast_const();
+        let slot = dlsym(&mut env, RTLD_DEFAULT, sym);
+        assert!(!slot.is_null());
+        let obj: crate::objc::id = env.mem.read(slot.cast());
+        assert_eq!(obj, crate::frameworks::foundation::ns_string::get_static_str(&mut env, name));
+        let path = crate::frameworks::uikit::DYLIB.path;
+        let lib = env.mem.alloc_and_write_cstr(path.as_bytes()).cast();
+        assert_eq!(dlsym(&mut env, lib, sym), slot);
+        let other = crate::frameworks::foundation::DYLIB.path;
+        let lib = env.mem.alloc_and_write_cstr(other.as_bytes()).cast();
+        assert!(dlsym(&mut env, lib, sym).is_null());
+        assert!(!dlerror(&mut env).is_null());
+        assert!(dlsym(&mut env, RTLD_SELF, sym).is_null());
+        assert_eq!(dlsym(&mut env, RTLD_DEFAULT, sym), slot);
+        assert!(dlerror(&mut env).is_null());
+        let music = env.mem.alloc_and_write_cstr(b"MPMusicPlayerControllerNowPlayingItemDidChangeNotification").cast_const();
+        let second = dlsym(&mut env, RTLD_DEFAULT, music);
+        assert!(!second.is_null() && second != slot);
+    }
 
     #[test]
     fn development_255_dyld_add_image_callback_is_exported() {

@@ -69,6 +69,8 @@ def audit(ref):
     checks['Shared Boolean type distinguishes numeric zero and one']='export_c_func!(CFBooleanGetTypeID())' in source('frameworks/core_foundation/cf_number') and 'ns_value::is_cf_boolean(env, object)' in source('frameworks/core_foundation/cf_type') and 'boolean_cache.contains(&Some(object))' in source('frameworks/foundation/ns_value')
     checks['Shared stderr category across all three writers']=all('observe_guest_stderr(' in source(f) for f in ['libc/stdio','libc/stdio/printf','libc/posix_io'])
     checks['Registered interface comparison']='fn development_windows_registered_interfaces()' in source('dyld')
+    checks['Shared string lookup scoped to requested library']='Dyld::lookup_string_export' in source('libc/dlfcn') and 'Self::string_slot(env, key, value)' in source('dyld') and 'fn development_dlsym_string_slot_and_scope()' in source('libc/dlfcn')
+    checks['Runtime method ownership check']='fn development_windows_method_ownership()' in source('dyld')
     sec=source('frameworks/security/sec_item').partition('pub const CONSTANTS:')[2].partition('];')[0]
     checks['Six security constants from Windows are present in the registered table']='sec_item::CONSTANTS' in source('frameworks/security') and all('"_kSec'+v+'"' in sec for v in ['AttrApplicationTag','AttrDescription','AttrKeyType','AttrKeyTypeRSA','ReturnPersistentRef','ReturnRef'])
     checks['Invalid ASCII returns failure']= 'fn ascii_rejects_high_bytes' in source('frameworks/foundation/ns_string') and 'if !bytes.is_ascii()' in source('frameworks/foundation/ns_string')
