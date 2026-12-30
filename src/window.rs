@@ -2425,9 +2425,11 @@ impl Window {
     /// Swap front-buffer and back-buffer so the result of OpenGL rendering is
     /// presented.
     pub fn swap_window(&mut self) {
-        // Both direct and composited output end the launch-only exception.
-        self.startup_art = None;
         self.swap_surface();
+        // Rotation may redraw the splash only until the first completed frame.
+        // Drop the pixels too, so a later rotation cannot cover a running game.
+        self.startup_art = None;
+        self.splash_image = None;
     }
 
     pub(crate) fn record_guest_quantum(&mut self) {

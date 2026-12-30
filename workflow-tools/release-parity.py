@@ -42,6 +42,17 @@ def shared_first_layout(win,app):
         and '|| rotated_root' in app and 'ui_window.take_launch_orientation();' in event
         and all(t not in layout+event for t in ('cfg','phase1::','env.options.test_')))
 
+def launch_lifetime(window):
+    swap=window.partition('pub fn swap_window(&mut self) {')[2].partition('\n    }')[0]
+    game=window.partition('fn swap_game_frame(')[2].partition('\n    }')[0]
+    art=window.partition('fn display_splash(')[2].partition('\n    }')[0]
+    rotate=window.partition('pub fn rotate_device(')[2].partition('\n    }')[0]
+    return (0<swap.find('self.swap_surface();')<swap.find('self.splash_image = None;')
+        and 'self.startup_art = None;' in swap and 'self.swap_window();' in game
+        and art.count('self.swap_surface();')==1 and 'self.swap_window();' not in art
+        and 'self.splash_image = None;' not in art and 'if self.splash_image.is_some()' in rotate
+        and 'self.display_splash();' in rotate and '#[cfg' not in swap)
+
 def audit(ref):
     r=read(ref,'property_list_serialization')
     start=r.index('propertyListFromData:(id)data')
@@ -56,6 +67,9 @@ def audit(ref):
             checks[key]=bool(re.search(r'deserialize_plist_from_file_with_mutability\(\s*env,\s*'+re.escape(path)+r',\s*'+test+r',\s*plist::NSPropertyListMutableContainers',s)) and 'if env.options.test_array_file' not in s
     def source(path):
         return subprocess.check_output(['git','-C',repo,'show',ref+':src/'+path+'.rs'],encoding='utf8')
+    checks['Launch artwork expires after direct or composited presentation']=(launch_lifetime(source('window'))
+        and 'swap_game_frame(true)' in source('frameworks/opengles/eagl')
+        and 'swap_game_frame(false)' in source('frameworks/core_animation/composition'))
     win=source('frameworks/uikit/ui_view/ui_window')
     turn=win.partition('fn reversed_launch_turn(')[2].partition('fn restore_self_rotation(')[0]
     checks['Initial landscape reversal follows the owned drawable']=(
