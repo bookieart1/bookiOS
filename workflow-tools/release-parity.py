@@ -31,7 +31,7 @@ def boundaries(files):
 def signature(seen):
     return hashlib.sha256(repr(sorted(seen.items())).encode()).hexdigest()
 
-REVIEWED_HOST_SIGNATURE='d890cf3ce8cab6f51285d539f520a786e5922bfdce050b3a94dedd7e5379e9fc'
+REVIEWED_HOST_SIGNATURE='9e98e9a6eb80d8682feb13165b02bf02d848401b67914be7663610721e1e9a16'
 def read(ref,file):
     return subprocess.check_output(['git','-C',repo,'show',ref+':src/frameworks/foundation/ns_'+file+'.rs'],text=True)
 def audit(ref):
@@ -57,6 +57,8 @@ def audit(ref):
     checks['Single full-screen child follows initial rotation on both hosts']=all(x in wrapper for x in ['rotated_wrapper_matches','surface.autoresizing_mask == 0','child setFrame:frame']) and 'cfg' not in wrapper
     wrapper_view=source('frameworks/uikit/ui_view')
     checks['Unload empty fullscreen wrapper above GL without trial']=('|| super::ui_view::covers_window_drawable(env, parent, old_view)' in source('frameworks/uikit/ui_view_controller') and 'fn empty_wrapper_unload_only_exposes_matching_drawable_below' in wrapper_view and 'window.subviews[..index]' in wrapper_view)
+    control=source('frameworks/uikit/ui_view/ui_control')
+    checks['Default scrolling over eligible buttons and cancellation']=('test_button_pan: true,' in source('options') and 'eligible && enabled && can_cancel && delays' in control and 'end_button_pan(env, this, touches, event, true)' in control and 'phase28_button_cancel_releases_scroll' in source('frameworks/uikit/ui_touch'))
     cg=source('frameworks/core_graphics/cg_context')
     width=cg.partition('fn CGContextSetLineWidth(')[2].partition('fn CGContextSetStrokeColorWithColor')[0]
     checks['Zero stroke width preserves positive width on both hosts']=0<width.find('if width == 0.0 {')<width.find('return;')<width.find('assert!(width > 0.0)') and not any(x in width for x in ('cfg(', 'automated()', 'test_zero_width')) and 'CGContextSetLineWidth(env, ctx, 0.0);' in cg

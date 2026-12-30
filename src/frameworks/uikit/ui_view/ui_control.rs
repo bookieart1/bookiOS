@@ -91,7 +91,7 @@ const UIControlStateSelected: UIControlState = 1 << 2;
 #[allow(dead_code)]
 const UIControlStateFocused: UIControlState = 1 << 3;
 
-// Opt-in experiment. Observe a direct button child of a scrolling container.
+// Observe only a direct button child of a scrolling container.
 // The UITouch keeps its original view even after control cancellation.
 fn scroll_parent(env: &Environment, this: id) -> Option<id> {
     use super::ui_scroll_view::UIScrollViewHostObject;
@@ -436,6 +436,22 @@ pub const CLASSES: ClassExports = objc_classes! {
         (false, true) => UIControlEventTouchDragEnter,
         (true, false) => UIControlEventTouchDragExit,
     });
+}
+- (())touchesCancelled:(id)touches withEvent:(id)event {
+    let tracked = env.objc.borrow::<UIControlHostObject>(this).tracked_touch;
+    if tracked == nil { return; }
+    if touches != nil {
+        let contains: bool = msg![env; touches containsObject:tracked];
+        if !contains { return; }
+    }
+    if end_button_pan(env, this, touches, event, true) { return; }
+    let host = env.objc.borrow_mut::<UIControlHostObject>(this);
+    host.tracked_touch = nil;
+    host.tracking = false;
+    () = msg![env; this cancelTrackingWithEvent:event];
+    () = msg![env; this setHighlighted:false];
+    send_actions(env,this,event,1<<8);
+    release(env,tracked);
 }
 - (())touchesEnded:(id)touches // NSSet* of UITouch*
          withEvent:(id)event { // UIEvent*

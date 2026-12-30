@@ -318,7 +318,7 @@ fn phase66_launch_overrides_are_visible_without_logging_language_contents() {
 #[test]
 fn phase59_shared_launch_defaults_are_observable() {
     let mut opts = Options::default();
-    assert_eq!(opts.compatibility_summary(), "layout=true moves=true texture_cap=true members=true weak_refs=true direct=true missing_text=true split=false detach=false pan=false pool=guarded network=false");
+    assert_eq!(opts.compatibility_summary(), "layout=true moves=true texture_cap=true members=true weak_refs=true direct=true missing_text=true split=false detach=false pan=true pool=guarded network=false");
     let resolved = opts.resolved_summary();
     assert!(resolved.contains("defaults=rfq-10b500-old-linked-v1 social=baseline fps=Some(60.0)"));
     assert!(resolved.ends_with("desktop_trials=none"));
@@ -332,10 +332,10 @@ fn phase59_shared_launch_defaults_are_observable() {
         assert!(opts.resolved_summary().ends_with("desktop_trials=test_palette,test_resource_cwd"));
     }
     opts.test_mounted_layout = false;
-    opts.test_button_pan = true;
+    opts.test_button_pan = false;
     let current = opts.compatibility_summary();
     assert!(current.starts_with("layout=false moves=true "));
-    assert!(current.contains("detach=false pan=true pool=guarded"));
+    assert!(current.contains("detach=false pan=false pool=guarded"));
 }
 
 impl Default for Options {
@@ -364,7 +364,7 @@ impl Default for Options {
             test_move_callbacks: true,
             #[cfg(windows)]
             test_nav_art: false,
-            test_button_pan: false,
+            test_button_pan: true,
             #[cfg(windows)]
             test_zero_width: false,
             #[cfg(windows)]

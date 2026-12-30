@@ -1017,7 +1017,7 @@ mod phase1_ownership {
     fn phase28_button_pan_cannot_jump_between_scroll_views() {
         let (mut e,_,root) = setup();
         let env=&mut e;
-        env.options.test_button_pan=true;
+        assert!(env.options.test_button_pan);
         let one:id=msg_class![env;UIScrollView new];
         let two:id=msg_class![env;UIScrollView new];
         let button:id=msg_class![env;UIButton new];
@@ -1054,6 +1054,40 @@ mod phase1_ownership {
     }
 
     #[test]
+    fn phase28_button_cancel_releases_scroll_and_suppresses_late_tap() {
+        for distance in [2., 30.] {
+            let (mut e,_,root) = setup();
+            let env = &mut e;
+            let scroll: id = msg_class![env; UIScrollView new];
+            let button: id = msg_class![env; UIButton new];
+            let marker: id = msg_class![env; UIView new];
+            let frame = CGRect { origin: CGPoint::default(), size: CGSize { width:200.,height:100. } };
+            () = msg![env; scroll setFrame:frame];
+            () = msg![env; button setFrame:frame];
+            () = msg![env; root addSubview:marker];
+            () = msg![env; root addSubview:scroll];
+            () = msg![env; scroll addSubview:button];
+            () = msg![env; scroll setContentSize:(CGSize { width:200.,height:240. })];
+            let action=env.objc.register_host_selector("removeFromSuperview".into(), &mut env.mem);
+            ()=msg![env;button addTarget:marker action:action forControlEvents:(1u32 << 6)];
+            let refs=env.objc.get_refcount(scroll);
+            let at=|y|HashMap::from([(FingerId::Touch(6),(85.,y))]);
+            handle_event(env,Event::TouchesDown(at(80.)));
+            handle_event(env,Event::TouchesMove(at(80.-distance)));
+            ()=msg![env;button touchesCancelled:nil withEvent:nil];
+            handle_event(env,Event::TouchesUp(at(80.-distance)));
+            let dragging:bool=msg![env;scroll isDragging];
+            let owner:id=msg![env;marker superview];
+            assert!(!dragging);
+            assert_eq!(owner,root);
+            assert_eq!(env.objc.get_refcount(scroll),refs);
+            ()=msg![env;scroll removeFromSuperview];
+            ()=msg![env;marker removeFromSuperview];
+            for v in [button,scroll,marker] { release(env,v); }
+        }
+    }
+
+    #[test]
     fn phase28_button_drag_scrolls_without_changing_the_original_hit_view() {
         for (enabled, cancel, delayed, distance, expect_pan) in [
             (true,true,true,30.,true),
@@ -1064,7 +1098,7 @@ mod phase1_ownership {
         ] {
             let (mut e,_,root) = setup();
             let env = &mut e;
-            env.options.test_button_pan = true;
+            assert!(env.options.test_button_pan);
             let scroll: id = msg_class![env; UIScrollView new];
             let button: id = msg_class![env; UIButton new];
             let frame = CGRect { origin: CGPoint::default(), size: CGSize { width:200.,height:100. } };
