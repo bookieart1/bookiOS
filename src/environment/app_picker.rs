@@ -850,6 +850,7 @@ const DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS: &[(&str, u64)] = &[
     ("COMPLAYTONIQAQUABALLER", 2_104_767),
     ("COMKROMEBOOMERANGBLAST", 38_341_077),
     ("COMBABYNINJABABYNINJA", 14_054_326),
+    ("COMTELLTALEGAMESBTTF101IPAD", 211_345_695),
     ("COMTOPFREEGAMESBIKERACEPAID", 25_388_161),
     ("ORGBONUSLEVELBLOCKOBANPR", 8_280_574),
     ("COMMAJESTICSOFTWAREBLOT", 18_874_484),
@@ -962,6 +963,7 @@ const DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS: &[(&str, u64)] = &[
     ("COMESCALATIONSTUDIOSPLATINUM", 17_264_169),
     ("COMEASPYMOUSEBV", 127_852_340),
     ("COMPANDASTEAMWARS", 19_502_539),
+    ("COMRSZSTICKSTUNTBIKER", 12_345_564),
     ("COMSANDLOTGAMESSUPERSLYDER", 10_017_775),
     ("COMARMORGAMESSUSHICATPHONE", 41_826_817),
     ("COMTOUCHFOOSWORDIGO", 77_056_417),
@@ -3180,6 +3182,7 @@ mod tests {
             ("com.playtoniq.aquaballer", "aqua baller"),
             ("com.krome.BoomerangBlast", "B'Blast"),
             ("com.baby-ninja.baby-ninja", "Baby Ninja"),
+            ("com.telltalegames.BTTF101IPAD", "Back to the Future Ep 1"),
             ("com.topfreegames.bikeracepaid", "BikeRacePro"),
             ("org.bonuslevel.blockobanpr", "Blockoban"),
             ("com.majesticsoftware.blot", "Blot"),
@@ -3292,6 +3295,7 @@ mod tests {
             ("com.EscalationStudios.Platinum", "Splode"),
             ("com.ea.spymouse.bv", "Spy Mouse"),
             ("com.panda.steamwars", "Steam Wars"),
+            ("com.rsz.StickStuntBiker", "Stunt Biker"),
             ("com.sandlotgames.superslyder", "Super Slyder"),
             ("com.armorgames.sushicat.phone", "Sushi Cat"),
             ("com.touchfoo.swordigo", "Swordigo"),
@@ -3316,7 +3320,7 @@ mod tests {
             ("com.MikaMobile.Zombieville2", "Zombieville USA 2"),
             ("com.popcap.ios.ZumaHD", "Zuma HD"),
         ];
-        assert_eq!(campaign.len(), 149);
+        assert_eq!(campaign.len(), 151);
         assert_eq!(
             DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS.len(),
             campaign.len()
