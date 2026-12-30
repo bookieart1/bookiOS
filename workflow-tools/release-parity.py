@@ -67,6 +67,8 @@ def audit(ref):
     checks['Initial swapped GL surface shared before first presentation']=all(x in launch for x in ['initial_landscape_pair','first_game_present','[false, false, true, true]','CAEAGLLayer']) and 'cfg' not in launch and 'fn initial_gl_requires_exact_swap' in win
     checks['Late rotation recorded, consumed and cleared across hosts']=all(t in body for body,t in [(source('frameworks/uikit/ui_application'),'state.late_rotation = Some(current)'),(win,'state.late_rotation.take()'),(source('frameworks/opengles/eagl'),'ui_window.late_rotation = None')]) and 'cfg' not in win.partition('// Check the first game view')[2].partition('let pending')[0]
     checks['Shared Boolean type distinguishes numeric zero and one']='export_c_func!(CFBooleanGetTypeID())' in source('frameworks/core_foundation/cf_number') and 'ns_value::is_cf_boolean(env, object)' in source('frameworks/core_foundation/cf_type') and 'boolean_cache.contains(&Some(object))' in source('frameworks/foundation/ns_value')
+    sec=source('frameworks/security/sec_item').partition('pub const CONSTANTS:')[2].partition('];')[0]
+    checks['Six security constants from Windows are present in the registered table']='sec_item::CONSTANTS' in source('frameworks/security') and all('"_kSec'+v+'"' in sec for v in ['AttrApplicationTag','AttrDescription','AttrKeyType','AttrKeyTypeRSA','ReturnPersistentRef','ReturnRef'])
     checks['Invalid ASCII returns failure']= 'fn ascii_rejects_high_bytes' in source('frameworks/foundation/ns_string') and 'if !bytes.is_ascii()' in source('frameworks/foundation/ns_string')
     checks['Shared initial GL layout and activation notification']=shared_first_layout(win,source('frameworks/uikit/ui_application'))
     wrapper=win.partition('// During initial controller rotation')[2].partition('// A GL root can cache')[0]
@@ -235,8 +237,8 @@ def audit(ref):
     checks['Common gzip stream for block and byte reads']=all(x in streams for x in ('export_c_func!(gzgetc(_))','export_c_func!(gzread(_, _, _))','stream.data.get(stream.position)','stream.position += 1;')) and 'zlib::FUNCTIONS' in source('libc')
     picker=source('environment/app_picker')
     priority=picker.partition('const DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS:')[2].partition('];')[0]
-    checks['Reviewed picker identities and preferred copies']=hashlib.sha256(priority.encode()).hexdigest()=='0785b74228196846e890d70001e03e108ec6a1e93e3d9ebadaafad11e9420770'
-    checks['Priority group in both library paths']=picker.count('sort_picker_apps(&mut apps, timing);')==2 and 'assert_eq!(campaign.len(), 154);' in picker and '(!promoted.contains(&app.path), app.display_name.to_uppercase())' in picker
+    checks['Reviewed picker identities and preferred copies']=hashlib.sha256(priority.encode()).hexdigest()=='c1015c8775322c78c8e7d2b1a2462258bc6aebc6f8b9c156f654003a09070c23'
+    checks['Priority group in both library paths']=picker.count('sort_picker_apps(&mut apps, timing);')==2 and 'assert_eq!(campaign.len(), 165);' in picker and '(!promoted.contains(&app.path), app.display_name.to_uppercase())' in picker
     checks['Picker values independent of game identity']='settings.launchValues(input.quickOptions)' in swift and 'func launchValues(_ options: [PickerQuickOption]) -> [Int]' in preferences and 'options.map { value(for: $0) }' in preferences and 'identifier' not in preferences and 'comparison_games' not in picker+bridge and 'Experimental settings' not in swift and '.tests' not in swift
     ui=source('frameworks/uikit')
     loop=read(ref,'run_loop')
