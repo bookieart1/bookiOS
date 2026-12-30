@@ -840,6 +840,99 @@ fn phase28_signed_byte_vertex_triangle() {
         g.DeleteBuffers(1, &vbo);
     }
 }
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Live SDL window needs the macOS main thread. Covered by the Windows graphics suite."
+)]
+fn phase28_palette_triangle_from_buffer_and_guest_indices() {
+    use crate::gles::gles11_raw::*;
+    let mut env = guest();
+    env.window = Some(Box::new(crate::window::Window::new(
+        "Matrix palette probe",
+        None,
+        None,
+        &env.options,
+    )));
+    let mut g = env.window.as_mut().unwrap().make_internal_gl_ctx_current();
+    unsafe {
+        let mut vbo = 0;
+        // Two influences with equal weights, slot 1 moves two units right.
+        let mut data = Vec::new();
+        for x in [[-1f32, -0.5], [-0.25, -0.5], [-0.625, 0.5]] {
+            for v in [x[0], x[1], 0.5, 0.5] {
+                data.extend(v.to_le_bytes());
+            }
+            data.extend([0u8, 1, 0, 0]);
+        }
+        g.Viewport(0, 0, 32, 32);
+        g.ClearColor(0., 0., 0., 1.);
+        g.Color4f(1., 1., 1., 1.);
+        g.GenBuffers(1, &mut vbo);
+        g.BindBuffer(ARRAY_BUFFER, vbo);
+        g.BufferData(
+            ARRAY_BUFFER,
+            data.len() as _,
+            data.as_ptr().cast(),
+            STATIC_DRAW,
+        );
+        g.EnableClientState(VERTEX_ARRAY);
+        g.VertexPointer(2, FLOAT, 20, std::ptr::null());
+        g.MatrixIndexPointerOES(2, UNSIGNED_BYTE, 20, 16 as _);
+        g.WeightPointerOES(2, FLOAT, 20, 8 as _);
+        g.BindBuffer(ARRAY_BUFFER, 0);
+        g.EnableClientState(0x8844);
+        g.EnableClientState(0x86ad);
+        g.Enable(0x8840);
+        g.Translatef(0., 1., 0.);
+        g.CurrentPaletteMatrixOES(1);
+        g.LoadPaletteFromModelViewMatrixOES();
+        g.MatrixMode(0x8840);
+        g.LoadIdentity();
+        g.Translatef(2., 0., 0.);
+        g.MatrixMode(MODELVIEW);
+        g.Translatef(-0.125, -1., 0.);
+        let ptr = env.mem.alloc(3);
+        env.mem
+            .bytes_at_mut(ptr.cast(), 3)
+            .copy_from_slice(&[0, 1, 2]);
+        for ids in [
+            None,
+            Some((UNSIGNED_BYTE, env.mem.ptr_at(ptr.cast::<u8>(), 3) as usize)),
+        ] {
+            g.Clear(COLOR_BUFFER_BIT);
+            assert!(g.palette_draw(&env.mem, TRIANGLES, 0, 3, ids));
+            let mut px = vec![0u8; 4096];
+            g.ReadPixels(0, 0, 32, 32, RGBA, UNSIGNED_BYTE, px.as_mut_ptr().cast());
+            assert!(px[4 * (32 * 13 + 22)] > 240);
+            assert!(px[4 * (32 * 13 + 6)] < 10);
+            let mut m = [0f32; 16];
+            g.GetFloatv(MODELVIEW_MATRIX, m.as_mut_ptr());
+            assert_eq!(m[12], -0.125);
+            assert_eq!(m[13], 0.);
+            for (key, value) in [
+                (0x8843, 1),
+                (0x8846, 2),
+                (0x8b9e, vbo),
+                (0x889e, vbo),
+                (VERTEX_ARRAY_STRIDE, 20),
+                (VERTEX_ARRAY_BUFFER_BINDING, vbo),
+                (ARRAY_BUFFER_BINDING, 0),
+            ] {
+                let mut a = 0;
+                g.GetIntegerv(key, &mut a);
+                assert_eq!(a as u32, value);
+            }
+            assert_eq!(g.GetError(), NO_ERROR);
+        }
+        g.Disable(0x8840);
+        assert!(!g.palette_draw(&env.mem, TRIANGLES, 0, 3, None));
+        g.CurrentPaletteMatrixOES(99);
+        assert_eq!(g.GetError(), INVALID_VALUE);
+        env.mem.free(ptr);
+        g.DeleteBuffers(1, &vbo);
+    }
+}
 
 #[test]
 #[cfg_attr(

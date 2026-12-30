@@ -51,6 +51,12 @@ mod options;
 mod paths;
 mod stack;
 mod window;
+#[cfg(windows)]
+mod phase1;
+#[cfg(windows)]
+mod pilot_keys;
+#[cfg(windows)]
+mod marks;
 
 // Environment is used very frequently used and used to be in this module, so
 // it is re-exported to avoid having to update lots of imports. The other things
@@ -150,6 +156,11 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         if branding().is_empty() { "" } else { " " },
         VERSION,
     );
+    // Bind archived binaries and phone logs to a full revision even when
+    // git describe is abbreviated or a prior build cache was restored.
+    if let Some(source) = option_env!("GITHUB_SHA") {
+        echo!("iDared source revision {}", source);
+    }
     if GITHUB_RUN_ID.is_some() && !branding().is_empty() {
         echo!(
             "Built from branch {:?} of {:?} by GitHub Actions workflow run {}/{}/actions/runs/{}.",
@@ -178,7 +189,14 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
     let mut app_args = None::<Vec<String>>;
     let mut returning_to_picker = false;
 
+    #[cfg(windows)]
+    let mut pilot = None;
     for arg in args {
+        #[cfg(windows)]
+        if app_args.is_none() && arg.starts_with("--phase1=") {
+            pilot = Some(arg);
+            continue;
+        }
         if let Some(ref mut app_args) = app_args {
             app_args.push(arg);
         } else if arg == "--args" {
@@ -212,6 +230,10 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
         return Ok(());
     }
 
+    #[cfg(windows)]
+    if let Some(plan) = &pilot {
+        phase1::start(bundle_path.as_deref().ok_or("pilot needs package")?, &plan[9..])?;
+    }
     loop {
         let generation = mem::guest_attempt_start();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -235,6 +257,17 @@ pub fn main<T: Iterator<Item = String>>(mut args: T) -> Result<(), String> {
                 true
             }
         };
+        #[cfg(windows)]
+        if pilot.is_some() && return_to_app_picker {
+            if phase1::probe("homeReturn") {
+                let reason = window::take_picker_return_reason();
+                echo!("Pilot Return Type: {}", reason.label());
+                if reason == window::PickerReturnReason::NormalHome {
+                    break Ok(());
+                }
+            }
+            return Err("pilot stopped at picker boundary".into());
+        }
         if !return_to_app_picker {
             break Ok(());
         }
@@ -499,7 +532,20 @@ fn run_app(
         echo!("display-trace profile host={} requested_before_bundle={:?} scale={} limited_npot={} force_composition={}",
             std::env::consts::OS, options.initial_orientation, options.scale_hack,
             options.limited_npot, options.force_composition);
+        echo!("display-trace compatibility {}", options.compatibility_summary());
     }
+    // Isolated replay discriminator for relative paths. No host chdir,
+    // rewritten paths or fallback when a file is absent.
+    #[cfg(windows)]
+    let fs = if options.test_resource_cwd && phase1::automated() {
+        let mut game_fs = fs;
+        game_fs.change_working_directory(bundle.bundle_path())
+            .map_err(|_| "No guest resource directory for comparison")?;
+        echo!("p28 comparison guest cwd={}", game_fs.working_directory().as_str());
+        game_fs
+    } else {
+        fs
+    };
     let environment_started = std::time::Instant::now();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         Environment::new(

@@ -51,6 +51,8 @@ const K_SEC_MATCH_LIMIT: &str = "m_Limit";
 const K_SEC_MATCH_LIMIT_ALL: &str = "m_LimitAll";
 const K_SEC_MATCH_LIMIT_ONE: &str = "m_LimitOne";
 const K_SEC_RETURN_ATTRIBUTES: &str = "r_Attributes";
+const K_SEC_RETURN_REF: &str = "r_Ref";
+const K_SEC_RETURN_PERSISTENT_REF: &str = "r_PersistentRef";
 const K_SEC_RETURN_DATA: &str = "r_Data";
 const K_SEC_VALUE_DATA: &str = "v_Data";
 
@@ -84,6 +86,7 @@ pub const CONSTANTS: ConstantExports = &[
         "_kSecAttrAuthenticationTypeDefault",
         HostConstant::NSString(K_SEC_ATTR_AUTHENTICATION_TYPE_DEFAULT),
     ),
+    ("_kSecAttrDescription", HostConstant::NSString("desc")),
     ("_kSecAttrGeneric", HostConstant::NSString(K_SEC_ATTR_GENERIC)),
     (
         "_kSecAttrIsInvisible",
@@ -97,6 +100,11 @@ pub const CONSTANTS: ConstantExports = &[
     ("_kSecAttrServer", HostConstant::NSString(K_SEC_ATTR_SERVER)),
     ("_kSecAttrService", HostConstant::NSString(K_SEC_ATTR_SERVICE)),
     ("_kSecAttrType", HostConstant::NSString(K_SEC_ATTR_TYPE)),
+    // Security/SecItemConstants.c. Clients build attribute dictionaries even
+    // when the operation itself is unsupported. Keep key queries fail-closed.
+    ("_kSecAttrApplicationTag", HostConstant::NSString("atag")),
+    ("_kSecAttrKeyType", HostConstant::NSString(K_SEC_ATTR_TYPE)),
+    ("_kSecAttrKeyTypeRSA", HostConstant::NSString("42")),
     ("_kSecClass", HostConstant::NSString(K_SEC_CLASS)),
     (
         "_kSecClassCertificate",
@@ -132,6 +140,8 @@ pub const CONSTANTS: ConstantExports = &[
         "_kSecReturnAttributes",
         HostConstant::NSString(K_SEC_RETURN_ATTRIBUTES),
     ),
+    ("_kSecReturnRef", HostConstant::NSString(K_SEC_RETURN_REF)),
+    ("_kSecReturnPersistentRef", HostConstant::NSString(K_SEC_RETURN_PERSISTENT_REF)),
     ("_kSecReturnData", HostConstant::NSString(K_SEC_RETURN_DATA)),
     ("_kSecValueData", HostConstant::NSString(K_SEC_VALUE_DATA)),
 ];
@@ -321,6 +331,10 @@ fn parse_query(env: &mut Environment, dictionary: id) -> Result<Query, OSStatus>
         Ok(msg![env; object boolValue])
     }
 
+    // This backend only supplies attributes and data, never opaque references.
+    if flag(env, dictionary, K_SEC_RETURN_REF)? || flag(env, dictionary, K_SEC_RETURN_PERSISTENT_REF)? {
+        return Err(ERR_SEC_UNIMPLEMENTED);
+    }
     Ok(Query {
         class,
         account: optional_string(env, dictionary, K_SEC_ATTR_ACCOUNT)?,
@@ -852,6 +866,13 @@ mod tests {
         assert_eq!(SecItemCopyMatching(env, find, result), ERR_SEC_PARAM);
         assert_eq!(env.mem.read(result), nil);
         let yes: id = msg_class![env; NSNumber numberWithBool:true];
+        for name in [K_SEC_RETURN_REF, K_SEC_RETURN_PERSISTENT_REF] {
+            let query = generic_password_query(env, "unit", "test", None);
+            let reference = k(env, name);
+            set_object(env, query, yes, reference);
+            assert_eq!(SecItemCopyMatching(env, query, result), ERR_SEC_UNIMPLEMENTED);
+            assert_eq!(env.mem.read(result), nil);
+        }
         set_object(env, find, yes, key);
         assert_eq!(SecItemCopyMatching(env, find, result), ERR_SEC_SUCCESS);
         let attrs = env.mem.read(result);
@@ -911,8 +932,24 @@ mod tests {
     }
 
     #[test]
+    fn phase28_key_query_symbols_are_available_without_key_storage() {
+        constants_and_exports_cover_observed_keychain_surfaces();
+        for (symbol, expected) in [
+            ("_kSecAttrApplicationTag", "atag"),
+            ("_kSecAttrKeyType", "type"),
+            ("_kSecAttrKeyTypeRSA", "42"),
+            ("_kSecReturnRef", "r_Ref"),
+            ("_kSecReturnPersistentRef", "r_PersistentRef"),
+        ] {
+            assert!(CONSTANTS.iter().any(|(name, value)| {
+                *name == symbol && matches!(value, HostConstant::NSString(s) if *s == expected)
+            }));
+        }
+    }
+
+    #[test]
     fn constants_and_exports_cover_observed_keychain_surfaces() {
-        assert_eq!(CONSTANTS.len(), 28);
+        assert_eq!(CONSTANTS.len(), 34);
         let names: Vec<_> = CONSTANTS.iter().map(|(name, _)| *name).collect();
         for required in [
             "_kSecAttrAccessGroup",
@@ -921,8 +958,12 @@ mod tests {
             "_kSecAttrAccessibleAlways",
             "_kSecAttrAccount",
             "_kSecAttrApplicationLabel",
+            "_kSecAttrApplicationTag",
+            "_kSecAttrKeyType",
+            "_kSecAttrKeyTypeRSA",
             "_kSecAttrAuthenticationType",
             "_kSecAttrAuthenticationTypeDefault",
+            "_kSecAttrDescription",
             "_kSecAttrGeneric",
             "_kSecAttrIsInvisible",
             "_kSecAttrLabel",

@@ -140,6 +140,11 @@ fn AudioServicesGetProperty(
 }
 
 fn AudioServicesPlaySystemSound(env: &mut Environment, sys_sound_id: SystemSoundID) {
+    #[cfg(any(windows, target_os = "ios"))]
+    {
+        use crate::audio::openal::meter::{record, Stage};
+        record(Stage::System);
+    }
     // Zero is the unset slot before resource initialization. A void
     // playback request cannot produce audio for an unassigned identifier.
     // Do not initialize an OpenAL context or report a successful creation.

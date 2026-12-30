@@ -33,6 +33,7 @@ use crate::Environment;
 const kNumberBuffers: usize = 3;
 
 struct AVAudioPlayerHostObject {
+    delegate: id,
     audio_file_url: id,
     output_callback: AudioQueueOutputCallback,
     audio_file_id: Option<AudioFileID>,
@@ -46,12 +47,34 @@ struct AVAudioPlayerHostObject {
     set_current_time: NSTimeInterval,
     volume: f32,
     is_playing: bool,
+    drained: bool,
     num_of_loops: NSInteger,
     // Prefetch may cross EOF before playback even starts. Keep the
     // configured count independent of the remaining passes in the queue.
     loops_remaining: NSInteger,
 }
 impl HostObject for AVAudioPlayerHostObject {}
+
+fn player_drained(env: &mut Environment, data: MutVoidPtr, queue: AudioQueueRef) {
+    let player: id = data.cast();
+    let host = env.objc.borrow::<AVAudioPlayerHostObject>(player);
+    if host.audio_queue != Some(queue) || host.is_playing {
+        return;
+    }
+    let delegate = host.delegate;
+    // Only the actual end of output makes the queue stale. A pause or
+    // reaching EOF during prefetch must not rewind buffered audio.
+    let host = env.objc.borrow_mut::<AVAudioPlayerHostObject>(player);
+    host.drained = true;
+    host.set_current_time = 0.0;
+    if delegate != nil && env.objc.get_host_object(delegate).is_some() && env.objc.object_has_method_named(
+        &env.mem, delegate, "audioPlayerDidFinishPlaying:successfully:",
+    ) {
+        retain(env, player);
+        () = msg![env; delegate audioPlayerDidFinishPlaying:player successfully:true];
+        release(env, player);
+    }
+}
 
 fn log_pang_lifetime(env: &mut Environment, this: id, event: &str) {
     if env.bundle.bundle_identifier_optional() != Some("com.playerx.pang") {
@@ -99,6 +122,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         .create_guest_function(&mut env.mem, symb, hf);
 
     let host_object = Box::new(AVAudioPlayerHostObject {
+        delegate: nil,
         audio_file_url: nil,
         output_callback: callback,
         audio_file_id: None,
@@ -110,6 +134,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         set_current_time: 0.0,
         volume: 1.0,
         is_playing: false,
+        drained: false,
         loops_remaining: 0,
         num_of_loops: 0
     });
@@ -196,7 +221,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())setDelegate:(id)delegate {
-    todo_objc_setter!(this, delegate);
+    env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).delegate = delegate;
+}
+- (id)delegate {
+    env.objc.borrow::<AVAudioPlayerHostObject>(this).delegate
 }
 - (id)url {
     // Retained by URL initialization and preserved by stop. Data-backed
@@ -232,6 +260,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (bool)prepareToPlay {
     log_pang_lifetime(env, this, "prepare-enter");
+    if env.objc.borrow::<AVAudioPlayerHostObject>(this).drained {
+        let seek = env.objc.borrow::<AVAudioPlayerHostObject>(this).set_current_time;
+        () = msg![env; this stop];
+        env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).set_current_time = seek;
+    }
     let audio_queue = env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).audio_queue;
     if audio_queue.is_some() {
         return true;
@@ -311,6 +344,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (bool)play {
+    #[cfg(any(windows, target_os = "ios"))]
+    {
+        use crate::audio::openal::meter::{record, Stage};
+        record(Stage::Player);
+    }
     let ready: bool = msg![env; this prepareToPlay];
     if !ready {
         return false;
@@ -351,8 +389,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     AudioQueueDispose(env, audio_queue.unwrap(), true);
     env.mem.free(audio_queue_buffers.unwrap().cast());
 
-    let &AVAudioPlayerHostObject { audio_file_url, output_callback, num_of_loops, volume, audio_file_id, .. } = env.objc.borrow(this);
+    let &AVAudioPlayerHostObject { audio_file_url, output_callback, num_of_loops, volume, audio_file_id, delegate, .. } = env.objc.borrow(this);
     *env.objc.borrow_mut::<AVAudioPlayerHostObject>(this) = AVAudioPlayerHostObject {
+        delegate,
         audio_file_url,
         output_callback,
         num_of_loops,
@@ -365,7 +404,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         current_packet: 0,
         set_current_time: 0.0,
         volume,
-        is_playing: false
+        is_playing: false,
+        drained: false,
     };
     log_pang_lifetime(env, this, "stop-complete");
 }
@@ -537,6 +577,9 @@ fn _touchHLE_AVAudioPlayerOutputBufferHelper(
             .borrow::<AVAudioPlayerHostObject>(av_audio_player)
             .loops_remaining;
         if number_of_loops == 0 || current_packet == 0 {
+            crate::frameworks::audio_toolbox::audio_queue::on_running_queue_drain(
+                env, aq, player_drained,
+            );
             let status = AudioQueueStop(env, aq, false);
             assert_eq!(status, 0);
             env.objc
@@ -557,9 +600,74 @@ fn _touchHLE_AVAudioPlayerOutputBufferHelper(
 }
 
 #[cfg(test)]
+pub(super) const TEST_CLASSES: ClassExports = objc_classes! {
+    (env, this, _cmd);
+    @implementation DrainTestDelegate: NSObject
+    - (())audioPlayerDidFinishPlaying:(id)player successfully:(bool)success {
+        assert!(success);
+        let playing: bool = msg![env; player isPlaying];
+        assert!(!playing);
+        let delegate: id = msg![env; player delegate];
+        assert_eq!(delegate, this);
+        () = msg![env; player stop];
+        () = msg![env; player setDelegate:nil];
+    }
+    @end
+};
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn phase28_local_scoops_resource_output() {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let file = std::path::Path::new("C:/Users/booki/Documents/Codex/iDared-IPAs/Full Library")
+            .join("com.eeenmachine.scoops-iOS3.0-(Clutch-2.0.4).ipa");
+        if !file.is_file() {
+            eprintln!("No local Scoops package, skipping local evidence");
+            return;
+        }
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(file).unwrap()).unwrap();
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        env.install_device_free_audio_for_test();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        for (name, expected) in [
+            ("scoop_hit.wav", "4873885cc9e37f9102e7be1fe1bca906442cc2cf0f903d9ebe4ac3ea04e08c2a"),
+            ("veg_hit.wav", "f954d5479088129d98bee3dc02112c33ef74602ecb701899230d431a99609d6b"),
+            ("scoops.mp3", "44f6e336d5c8a8eb3205c4b0549287e1b797b6a816aeee03743759c3ecb6aa07"),
+        ] {
+            let mut bytes = Vec::new();
+            archive.by_name(&format!("Payload/Scoops.app/{name}")).unwrap()
+                .take(1_000_000).read_to_end(&mut bytes).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected);
+            let length = bytes.len() as u32;
+            let raw = env.mem.alloc(length);
+            env.mem.bytes_at_mut(raw.cast(), length).copy_from_slice(&bytes);
+            let data: id = msg_class![env; NSData dataWithBytesNoCopy:raw length:length];
+            let player: id = msg_class![env; AVAudioPlayer alloc];
+            let error: MutPtr<id> = Ptr::null();
+            let player: id = msg![env; player initWithData:data error:error];
+            assert_ne!(player, nil, "{name}");
+            let ok: bool = msg![env; player play];
+            assert!(ok, "{name}");
+            let mut samples = vec![0.0; 44100 * 2];
+            env.openal_manager.mix_for_test(&mut samples);
+            assert!(samples.iter().all(|s| s.is_finite()));
+            let peak = samples.iter().fold(0.0f32, |v, s| v.max(s.abs()));
+            assert!(peak > 0.001, "{name} peak {peak}");
+            () = msg![env; player stop];
+            release(env, player);
+            env.openal_manager.mix_for_test(&mut samples);
+            assert!(samples.iter().all(|&s| s == 0.0));
+        }
+        release(env, pool);
+    }
 
     #[test]
     fn phase28_audio_prepare_without_source_returns_false() {
@@ -655,6 +763,54 @@ mod tests {
         () = msg![env; player stop];
         let gain: f32 = msg![env; player volume];
         assert_eq!(gain, 0.5);
+        // A one-shot effect can be replayed after natural completion without
+        // a delegate or an explicit stop between plays.
+        for _ in 0..3 {
+            let started: bool = msg![env; player play];
+            assert!(started);
+            let q = env.objc.borrow::<AVAudioPlayerHostObject>(player).audio_queue.unwrap();
+            let mut effect = [0.0; 20];
+            env.openal_manager.mix_for_test(&mut effect);
+            assert_eq!(effect, quieter, "silent or changed replay after natural completion");
+            handle_with_callback(env, q, |env, _, data, queue, buffer| {
+                _touchHLE_AVAudioPlayerOutputBufferHelper(env, data, queue, buffer);
+            });
+            let playing: bool = msg![env; player isPlaying];
+            assert!(!playing);
+        }
+        // Explicit seek after draining starts halfway through the clip.
+        // Pausing before the mixer pull must preserve that prepared queue.
+        let half = 2.0f64 / 22050.0;
+        () = msg![env; player setCurrentTime:half];
+        let started: bool = msg![env; player play];
+        assert!(started);
+        let prepared = env.objc.borrow::<AVAudioPlayerHostObject>(player).audio_queue;
+        () = msg![env; player pause];
+        let mut paused = [0.0; 20];
+        env.openal_manager.mix_for_test(&mut paused);
+        assert_eq!(paused, [0.0; 20]);
+        let resumed: bool = msg![env; player play];
+        assert!(resumed);
+        assert_eq!(env.objc.borrow::<AVAudioPlayerHostObject>(player).audio_queue, prepared);
+        env.openal_manager.mix_for_test(&mut paused);
+        assert!(paused[0] < -0.1, "{paused:?}");
+        assert_eq!(&paused[8..], &[0.0; 12]);
+        () = msg![env; player stop];
+        let delegate: id = msg_class![env; DrainTestDelegate new];
+        () = msg![env; player setDelegate:delegate];
+        let started: bool = msg![env; player play];
+        assert!(started);
+        let q = env.objc.borrow::<AVAudioPlayerHostObject>(player).audio_queue.unwrap();
+        env.openal_manager.mix_for_test(&mut quieter);
+        let before: id = msg![env; player delegate];
+        assert_eq!(before, delegate);
+        handle_with_callback(env, q, |env, _, data, queue, buffer| {
+            _touchHLE_AVAudioPlayerOutputBufferHelper(env, data, queue, buffer);
+        });
+        let after: id = msg![env; player delegate];
+        assert_eq!(after, nil);
+        assert!(env.objc.borrow::<AVAudioPlayerHostObject>(player).audio_queue.is_none());
+        release(env, delegate);
         let initial: NSInteger = msg![env; player numberOfLoops];
         assert_eq!(initial, 0);
         () = msg![env; player setNumberOfLoops:1i32];

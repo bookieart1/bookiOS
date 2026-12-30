@@ -181,6 +181,8 @@ fn ExtAudioFileGetProperty(
             AudioStreamBasicDescription::from_audio_description(audio_file.audio_description())
                 .frames_per_packet;
         let length_frames = (audio_file.packet_count() * u64::from(frames_per_packet)) as i64;
+        #[cfg(windows)]
+        if crate::phase1::probe("audioFlow") { log!("audioFlow frames={length_frames}"); }
         log_dbg!(
             "ExtAudioFileGetProperty({:?}, kExtAudioFileProperty_FileLengthFrames) => {}",
             in_ext_audio_file,
@@ -252,6 +254,8 @@ fn ExtAudioFileSetProperty(
 
     let audio_desc_ptr: ConstPtr<AudioStreamBasicDescription> = in_property_data.cast();
     let client_audio_desc = env.mem.read(audio_desc_ptr);
+    #[cfg(windows)]
+    if crate::phase1::probe("audioFlow") { log!("audioFlow client={client_audio_desc:?}"); }
     log_dbg!("ExtAudioFileSetProperty {:?}", client_audio_desc);
     let format_id = client_audio_desc.format_id;
     assert_eq!(format_id, kAudioFormatLinearPCM);
@@ -383,8 +387,19 @@ fn ExtAudioFileRead(
         number_frames, source.byte_count().saturating_sub(offset),
         source_format.bytes_per_frame, client_format.bytes_per_frame, capacity,
     ) else {
+        #[cfg(windows)]
+        if crate::phase1::probe("audioFlow") {
+            static REJECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if REJECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                log!("audioFlow rejected request={number_frames} capacity={capacity} offset={offset} src={source_format:?} dst={client_format:?}");
+            }
+        }
         return paramErr;
     };
+    #[cfg(windows)]
+    if crate::phase1::probe("audioFlow") {
+        log!("audioFlow read frames={number_frames} source={source_bytes_requested} capacity={capacity}");
+    }
     if source_bytes_requested == 0 {
         env.mem.write(io_number_frames, 0);
         audio_buffer_list.buffers[0].data_byte_size = 0;
@@ -406,6 +421,8 @@ fn ExtAudioFileRead(
         source_buffer,
     );
     let number_of_bytes_read = env.mem.read(number_of_bytes_ptr);
+    #[cfg(windows)]
+    if crate::phase1::probe("audioFlow") { log!("audioFlow returned={number_of_bytes_read} status={res}"); }
     env.mem.free(number_of_bytes_ptr.cast());
     if res != 0 && !(res == eofErr && number_of_bytes_read > 0) {
         if conversion != ClientConversion::Identity {
@@ -486,6 +503,13 @@ fn ExtAudioFileSeek(
     in_ext_audio_file: ExtAudioFileRef,
     in_frame_offset: i64,
 ) -> OSStatus {
+    #[cfg(windows)]
+    if crate::phase1::probe("audioFlow") {
+        static SEEKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if SEEKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            log!("audioFlow seek={in_frame_offset}");
+        }
+    }
     return_if_null!(in_ext_audio_file);
 
     let host_object = State::get(&mut env.framework_state)

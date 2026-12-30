@@ -2096,6 +2096,15 @@ pub const CLASSES: ClassExports = objc_classes! {
              length:(NSUInteger)len
            encoding:(NSStringEncoding)encoding {
     let slice = env.mem.bytes_at(bytes, len);
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
+
+        if slice.len() >= 6 && slice[1]==0 && slice[3]==0 && slice[5]==0 && N.fetch_add(1,Relaxed)<24 {
+            log!("decode28 string={this:?} encoding={encoding:?} {:x?} lr={:x}", &slice[..slice.len().min(32)],env.cpu.regs()[crate::cpu::Cpu::LR]);
+        }
+    }
     let Some(host_object) = StringHostObject::try_decode(Cow::Borrowed(slice), encoding) else {
         release(env, this);
         return nil;

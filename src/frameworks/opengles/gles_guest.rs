@@ -194,26 +194,28 @@ fn glGetBooleanv(env: &mut Environment, pname: GLenum, params: MutPtr<GLboolean>
         unsafe { gles.GetBooleanv(pname, params) };
     });
 }
-// Model a 2048-class ES1 device without
+// Preserve the 2.61 guest ceiling on every host without
 // modifying texture uploads or advertising more than the driver supports.
-fn legacy_texture_limit(driver: GLint) -> GLint {
+fn trial_texture_limit(driver: GLint) -> GLint {
     driver.min(2048)
 }
 
 #[cfg(test)]
 #[test]
-fn legacy_texture_limit_preserves_smaller_hosts() {
+fn phase32_texture_limit_preserves_smaller_hosts() {
     for (driver, expected) in [(0,0), (1024,1024), (2048,2048), (4096,2048), (16384,2048)] {
-        assert_eq!(legacy_texture_limit(driver), expected);
+        assert_eq!(trial_texture_limit(driver), expected);
     }
 }
 
 fn glGetFloatv(env: &mut Environment, pname: GLenum, params: MutPtr<GLfloat>) {
-    if pname == 0x0d33 {
+    if pname == 0x0d33 && env.options.trial_texture_limit {
         return with_ctx_and_mem(env, |gles, mem| {
             let mut driver = 0;
             unsafe { gles.GetIntegerv(pname, &mut driver) };
-            let reported = legacy_texture_limit(driver);
+            let reported = trial_texture_limit(driver);
+            #[cfg(windows)]
+            log!("texture ceiling driver={driver} guest={reported}");
             mem.write(params, reported as GLfloat);
         });
     }
@@ -241,12 +243,42 @@ fn glGetFixedv(env: &mut Environment, pname: GLenum, params: MutPtr<GLfixed>) {
         }
     });
 }
+// ES2 entry points can be looked up even when the active context is ES1.
+// Leave the guest destination untouched and never expose the host shader.
+fn glGetProgramiv(env: &mut Environment, _program: GLuint, _pname: GLenum, _params: MutPtr<GLint>) {
+    with_ctx_and_mem(env, |gles, _| gles.reject_program_query());
+}
+// Generic vertex attributes require an ES2 context, just like program queries.
+// Reject them as a group without touching guest output buffers or host arrays.
+fn glGetVertexAttribiv(env: &mut Environment, _index: GLuint, _pname: GLenum, _out: MutPtr<GLint>) {
+    with_ctx_and_mem(env, |gles, _| gles.reject_program_query());
+}
+fn glGetActiveAttrib(env: &mut Environment, _program: GLuint, _index: GLuint, _capacity: GLsizei,
+    _length: MutPtr<GLsizei>, _size: MutPtr<GLint>, _kind: MutPtr<GLenum>, _name: MutPtr<u8>) {
+    with_ctx_and_mem(env, |gles, _| gles.reject_program_query());
+}
+fn glGetAttribLocation(env: &mut Environment, _program: GLuint, _name: ConstPtr<u8>) -> GLint {
+    with_ctx_and_mem(env, |gles, _| gles.reject_program_query());
+    -1
+}
+fn glEnableVertexAttribArray(env: &mut Environment, _index: GLuint) {
+    with_ctx_and_mem(env, |gles, _| gles.reject_program_query());
+}
+fn glDisableVertexAttribArray(env: &mut Environment, _index: GLuint) {
+    with_ctx_and_mem(env, |gles, _| gles.reject_program_query());
+}
+fn glVertexAttribPointer(env: &mut Environment, _index: GLuint, _size: GLint, _kind: GLenum,
+    _normalized: GLboolean, _stride: GLsizei, _data: ConstVoidPtr) {
+    with_ctx_and_mem(env, |gles, _| gles.reject_program_query());
+}
 fn glGetIntegerv(env: &mut Environment, pname: GLenum, params: MutPtr<GLint>) {
-    if pname == 0x0d33 {
+    if pname == 0x0d33 && env.options.trial_texture_limit {
         return with_ctx_and_mem(env, |gles, mem| {
             let mut driver = 0;
             unsafe { gles.GetIntegerv(pname, &mut driver) };
-            let reported = legacy_texture_limit(driver);
+            let reported = trial_texture_limit(driver);
+            #[cfg(windows)]
+            log!("texture ceiling driver={driver} guest={reported}");
             mem.write(params, reported as GLint);
         });
     }
@@ -283,7 +315,7 @@ fn glGetIntegerv(env: &mut Environment, pname: GLenum, params: MutPtr<GLint>) {
 }
 fn glGetPointerv(env: &mut Environment, pname: GLenum, params: MutPtr<ConstVoidPtr>) {
     use crate::gles::gles1_on_gl2::{ArrayInfo, ARRAYS};
-    let buffer_binding = if pname == 0x898c { 0x8b9f } else {
+    let buffer_binding = if pname == 0x8849 { 0x8b9e } else if pname == 0x86ac { 0x889e } else if pname == 0x898c { 0x8b9f } else {
         let &ArrayInfo { buffer_binding, .. } =
             ARRAYS.iter().find(|info| info.pointer == pname).unwrap();
         buffer_binding
@@ -329,13 +361,14 @@ fn glHint(env: &mut Environment, target: GLenum, mode: GLenum) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.Hint(target, mode) })
 }
 fn glFinish(env: &mut Environment) {
+    #[cfg(windows)]
+    let _timer = crate::phase1::timed(4);
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.Finish() })
 }
 fn glFlush(env: &mut Environment) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.Flush() })
 }
-// Preserve the historical GPU profile by default. Only offer the limited
-// extension in the opt-in experiment on a driver advertising suitable support.
+// Expose only limited NPOT behavior, even on drivers supporting unrestricted NPOT.
 fn supports_limited_npot(extensions: &[u8]) -> bool {
     extensions.split(|c| c.is_ascii_whitespace()).any(|token| matches!(token,
         b"GL_APPLE_texture_2D_limited_npot" | b"GL_ARB_texture_non_power_of_two" | b"GL_OES_texture_npot"))
@@ -375,9 +408,13 @@ fn phase28_limited_texture_profile_requires_host_support() {
 
 // Keep the rest of the emulated profile intact, including extension order.
 fn without_palette(extensions: &[u8]) -> Vec<u8> {
+    without_extension(extensions, b"GL_OES_matrix_palette")
+}
+
+fn without_extension(extensions: &[u8], omitted: &[u8]) -> Vec<u8> {
     extensions
         .split(|&b| b == b' ')
-        .filter(|&word| word != b"GL_OES_matrix_palette")
+        .filter(|&word| word != omitted)
         .collect::<Vec<_>>()
         .join(&b' ')
 }
@@ -391,10 +428,29 @@ fn phase26c_visual_matrix_palette_removes_only_an_exact_token() {
     assert_eq!(without_palette(b"GL_OES_matrix_palette GL_OES_point_sprite"), b"GL_OES_point_sprite");
 }
 
+// Storage and resolve below are single-sample on every backend. Advertising
+// multisampling can make a guest draw to a target that never gets presented.
+const GUEST_EXTENSIONS: &[u8] = b"GL_APPLE_texture_max_level GL_EXT_discard_framebuffer GL_EXT_texture_filter_anisotropic GL_EXT_texture_lod_bias GL_IMG_read_format GL_IMG_texture_compression_pvrtc GL_IMG_texture_format_BGRA8888 GL_OES_blend_subtract GL_OES_compressed_paletted_texture GL_OES_depth24 GL_OES_framebuffer_object GL_OES_mapbuffer GL_OES_matrix_palette GL_OES_point_size_array GL_OES_point_sprite GL_OES_read_format GL_OES_rgb8_rgba8 GL_OES_texture_mirrored_repeat GL_OES_vertex_array_object ";
+
+#[test]
+fn phase28_single_sample_profile_keeps_unrelated_extensions() {
+    let tokens: Vec<_> = GUEST_EXTENSIONS.split(|&b| b == b' ').collect();
+    assert!(!tokens.contains(&b"GL_APPLE_framebuffer_multisample".as_slice()));
+    // No glDrawTex*OES entry points are exported. Keep ordinary texturing.
+    assert!(!tokens.contains(&b"GL_OES_draw_texture".as_slice()));
+    assert!(tokens.contains(&b"GL_OES_framebuffer_object".as_slice()));
+    assert!(tokens.contains(&b"GL_APPLE_texture_max_level".as_slice()));
+}
+
 fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
     let res = if let Some(&str) = env.framework_state.opengles.strings_cache.get(&name) {
         str
     } else {
+        #[cfg(windows)]
+        let software_palette = env.options.test_palette;
+        #[cfg(not(windows))]
+        let software_palette = false;
+        let trace = env.options.display_trace;
         let limited = env.options.limited_npot && name == gles11::EXTENSIONS;
         let new_str = with_ctx_and_mem(env, |gles, mem| {
             // Those values are extracted from the iPod touch 2nd gen, iOS 4.2.1
@@ -408,19 +464,21 @@ fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
                 gles11::VERSION => {
                     b"OpenGL ES-CM 1.1 (76)"
                 }
-                gles11::EXTENSIONS => {
-                    b"GL_APPLE_framebuffer_multisample GL_APPLE_texture_max_level GL_EXT_discard_framebuffer GL_EXT_texture_filter_anisotropic GL_EXT_texture_lod_bias GL_IMG_read_format GL_IMG_texture_compression_pvrtc GL_IMG_texture_format_BGRA8888 GL_OES_blend_subtract GL_OES_compressed_paletted_texture GL_OES_depth24 GL_OES_draw_texture GL_OES_framebuffer_object GL_OES_mapbuffer GL_OES_matrix_palette GL_OES_point_size_array GL_OES_point_sprite GL_OES_read_format GL_OES_rgb8_rgba8 GL_OES_texture_mirrored_repeat GL_OES_vertex_array_object "
-                }
+                gles11::EXTENSIONS => GUEST_EXTENSIONS,
                 _ => unreachable!(),
             };
             let filtered;
-            let s = if name == gles11::EXTENSIONS && !gles.palette_entry_points_available() {
+            let s = if name == gles11::EXTENSIONS && !software_palette && !gles.palette_entry_points_available() {
                 log!("Matrix palette omitted because the driver lacks required entry points");
                 filtered = without_palette(s);
                 &filtered[..]
             } else {
                 s
             };
+            if trace && name == gles11::EXTENSIONS {
+                echo!("display-trace graphics palette={} draw_texture=false multisample=false",
+                    s.split(|&b| b == b' ').any(|t| t == b"GL_OES_matrix_palette"));
+            }
             if limited {
                 let ptr = unsafe { gles.GetString(gles11::EXTENSIONS) };
                 let driver = if ptr.is_null() {
@@ -712,6 +770,20 @@ fn glDeleteBuffers(env: &mut Environment, n: GLsizei, buffers: ConstPtr<GLuint>)
 fn glBindBuffer(env: &mut Environment, target: GLenum, buffer: GLuint) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.BindBuffer(target, buffer) })
 }
+#[cfg(windows)]
+fn trace_buffer_upload(target: GLenum, size: GuestGLsizeiptr, data: *const GLvoid, sub:bool) {
+    if !crate::phase1::art28() || size<256 { return; }
+    thread_local! {
+        static SEEN: std::cell::RefCell<std::collections::HashSet<(GLenum,GuestGLsizeiptr,bool,bool)>> = Default::default();
+    }
+    SEEN.with(|s| {
+        let mut s=s.borrow_mut();
+        let empty=data.is_null();
+        if s.len()<1024 && s.insert((target,size,sub,empty)) {
+            log!("ART_BUFFER target={target:x} size={size} sub={sub} empty={empty}");
+        }
+    });
+}
 fn glBufferData(
     env: &mut Environment,
     target: GLenum,
@@ -726,6 +798,8 @@ fn glBufferData(
             mem.ptr_at(data.cast::<u8>(), size.try_into().unwrap())
                 .cast()
         };
+        #[cfg(windows)]
+        trace_buffer_upload(target,size,data,false);
         gles.BufferData(target, size as HostGLsizeiptr, data, usage)
     })
 }
@@ -744,6 +818,8 @@ fn glBufferSubData(
             mem.ptr_at(data.cast::<u8>(), size.try_into().unwrap())
                 .cast()
         };
+        #[cfg(windows)]
+        trace_buffer_upload(target,size,data,true);
         gles.BufferSubData(target, offset as HostGLintptr, size as HostGLsizeiptr, data)
     })
 }
@@ -1062,6 +1138,8 @@ unsafe fn log_input_draw_state(
 }
 
 fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsizei) {
+    #[cfg(windows)]
+    let _timer = crate::phase1::timed(1);
     probe_framebuffer_before_draw(env, "glDrawArrays");
     env.framework_state.opengles.note_visual_call(
         "glDrawArrays",
@@ -1080,10 +1158,21 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
             log_input_draw_state(gles, sample, "glDrawArrays", mode, count, first as u32);
         }
         let fog_state_backup = clamp_fog_state_values(gles);
-        if !gles.byte_vertex_draw(mem, mode, first, count, None)
+        #[cfg(windows)]
+        crate::phase1::audit_quad(gles, mem, first, count, mode);
+        if !gles.palette_draw(mem, mode, first, count, None)
+            && !gles.byte_vertex_draw(mem, mode, first, count, None)
             && (mode != gles11::POINTS || !gles.point_array_draw(mem, first, count, None)) {
+            #[cfg(windows)]
+            let sample=crate::phase1::art_draw(gles,count);
             gles.DrawArrays(mode, first, count);
+            #[cfg(windows)]
+            crate::phase1::art_after(gles,sample);
+            #[cfg(windows)]
+            crate::phase1::cordy_probe(gles,"arrays",count,(0,0,480,320));
         }
+        #[cfg(windows)]
+        crate::phase1::frame_audit(gles, "draw", count);
         restore_fog_state_values(gles, fog_state_backup);
     })
 }
@@ -1094,6 +1183,8 @@ fn glDrawElements(
     type_: GLenum,
     indices: ConstVoidPtr,
 ) {
+    #[cfg(windows)]
+    let _timer = crate::phase1::timed(1);
     probe_framebuffer_before_draw(env, "glDrawElements");
     env.framework_state.opengles.note_visual_call(
         "glDrawElements",
@@ -1119,6 +1210,14 @@ fn glDrawElements(
                 guest_indices,
             );
         }
+        #[cfg(windows)]
+        if diagnostic_sample.is_some() && crate::phase1::automated() {
+            let mut ib = 0;
+            gles.GetIntegerv(gles11::ELEMENT_ARRAY_BUFFER_BINDING, &mut ib);
+            if ib > 0 {
+                gles.pilot_mesh(mem, mode, count, type_, guest_indices as usize);
+            }
+        }
         let fog_state_backup = clamp_fog_state_values(gles);
         let indices = translate_pointer_or_offset_to_host(
             gles,
@@ -1126,10 +1225,28 @@ fn glDrawElements(
             indices,
             gles11::ELEMENT_ARRAY_BUFFER_BINDING,
         );
-        if !gles.byte_vertex_draw(mem, mode, 0, count, Some((type_, indices as usize)))
+        if !gles.palette_draw(mem, mode, 0, count, Some((type_, indices as usize)))
+            && !gles.byte_vertex_draw(mem, mode, 0, count, Some((type_, indices as usize)))
             && (mode != gles11::POINTS || !gles.point_array_draw(mem, 0, count, Some((type_, indices as usize)))) {
+            #[cfg(windows)]
+            let restore = if mode == gles11::TRIANGLES && crate::phase1::cordy_local() {
+                crate::phase1::cordy_vertices(gles, mem, guest_indices, type_, count)
+            } else { None };
+            #[cfg(windows)]
+            let sample=crate::phase1::art_draw(gles,count);
+            #[cfg(windows)]
+            if sample.is_some() {gles.pilot_mesh(mem,mode,count,type_,indices as usize);}
             gles.DrawElements(mode, count, type_, indices);
+            #[cfg(windows)]
+            crate::phase1::art_after(gles,sample);
+            #[cfg(windows)]
+            {
+                if let Some(matrix) = restore { gles.LoadMatrixf(matrix.as_ptr()); }
+                crate::phase1::cordy_probe(gles,"elements",count,(0,0,480,320));
+            }
         }
+        #[cfg(windows)]
+        crate::phase1::frame_audit(gles, "draw", count);
         restore_fog_state_values(gles, fog_state_backup);
     })
 }
@@ -1141,7 +1258,11 @@ fn glClear(env: &mut Environment, mask: GLbitfield) {
     env.framework_state
         .opengles
         .note_gl_error_candidate("glClear", [mask, 0, 0, 0]);
-    with_ctx_and_mem(env, |gles, _mem| unsafe { gles.Clear(mask) });
+    with_ctx_and_mem(env, |gles, _mem| unsafe {
+        gles.Clear(mask);
+        #[cfg(windows)]
+        crate::phase1::cordy_probe(gles,"clear",mask as i32,(0,0,480,320));
+    });
 }
 fn glClearColor(
     env: &mut Environment,
@@ -1340,6 +1461,8 @@ fn glReadPixels(
     type_: GLenum,
     pixels: MutVoidPtr,
 ) {
+    #[cfg(windows)]
+    let _timer = crate::phase1::timed(3);
     with_ctx_and_mem(env, |gles, mem| {
         let pixels = {
             let pixel_count: GuestUSize = width.checked_mul(height).unwrap().try_into().unwrap();
@@ -1475,6 +1598,8 @@ fn glTexImage2D(
     type_: GLenum,
     pixels: ConstVoidPtr,
 ) {
+    #[cfg(windows)]
+    let _timer = crate::phase1::timed(2);
     env.framework_state.opengles.note_visual_call(
         "glTexImage2D",
         [
@@ -1484,12 +1609,32 @@ fn glTexImage2D(
             pixels.to_bits(),
         ],
     );
+    #[cfg(windows)]
+    if crate::phase1::automated() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if true && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)<96 {
+            log!("pixels26 tex {}x{} addr={:?} fmt={:x} lr={:x}",width,height,pixels,format,env.cpu.regs()[14]);
+        }
+    }
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let pixels = if pixels.is_null() {
             std::ptr::null()
         } else {
             let pixel_count: GuestUSize = width.checked_mul(height).unwrap().try_into().unwrap();
             let size = image_size_estimate(pixel_count, format, type_);
+            #[cfg(windows)]
+            if level == 0 && crate::phase1::automated() {
+            static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 48 {
+                let mut tex = 0;
+                gles.GetIntegerv(gles11::TEXTURE_BINDING_2D, &mut tex);
+                log!("upload28 tex={tex} {width}x{height} type_={type_:x}");
+            }
+        }
+            #[cfg(windows)]
+            if level==0 && target==gles11::TEXTURE_2D && crate::phase1::art28() {
+                crate::phase1::art_upload(gles,width,height,format,mem.bytes_at(pixels.cast::<u8>(),size));
+            }
             mem.ptr_at(pixels.cast::<u8>(), size).cast::<GLvoid>()
         };
         gles.TexImage2D(
@@ -1517,6 +1662,8 @@ fn glTexSubImage2D(
     type_: GLenum,
     pixels: ConstVoidPtr,
 ) {
+    #[cfg(windows)]
+    let _timer = crate::phase1::timed(2);
     env.framework_state.opengles.note_visual_call(
         "glTexSubImage2D",
         [
@@ -1555,6 +1702,26 @@ fn glCompressedTexImage2D(
         [target, internalformat, ((width as u32) << 16) | (height as u32 & 0xffff), image_size as u32],
     );
     with_ctx_and_mem(env, |gles, mem| unsafe {
+        #[cfg(windows)]
+        if level == 0 && crate::phase1::automated() {
+            static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 48 {
+                let mut tex = 0;
+                gles.GetIntegerv(gles11::TEXTURE_BINDING_2D, &mut tex);
+                log!("upload28 tex={tex} {width}x{height} internalformat={internalformat:x}");
+            }
+        }
+        #[cfg(windows)]
+        if level==0 && target==gles11::TEXTURE_2D && crate::phase1::art28() && !data.is_null() && image_size>0 {
+            crate::phase1::art_upload(gles,width,height,internalformat,mem.bytes_at(data.cast::<u8>(),image_size as u32));
+            if crate::phase1::cordy_local() && width==512 && height==512 && internalformat==0x8c00 && border==0 {
+                let mut tex=0;
+                gles.GetIntegerv(gles11::TEXTURE_BINDING_2D,&mut tex);
+                if let Some(pixels)=crate::phase1::unity_art::cordy_font(tex,mem.bytes_at(data.cast::<u8>(),image_size as u32)) {
+                    return gles.TexImage2D(target,level,gles11::RGBA as _,width,height,border,gles11::RGBA,gles11::UNSIGNED_BYTE,pixels.as_ptr().cast());
+                }
+            }
+        }
         let data = mem
             .ptr_at(data.cast::<u8>(), image_size.try_into().unwrap())
             .cast();
@@ -1746,13 +1913,14 @@ fn glRenderbufferStorageMultisampleAPPLE(
     width: GLsizei,
     height: GLsizei,
 ) {
-    // Multisampled renderbuffers are not exposed by every host backend. Use a
-    // normal renderbuffer as a compatibility fallback; drawing remains
-    // correct, but without multisample anti-aliasing.
+    // Older clients can call this directly without checking extensions.
+    // This fallback cannot resolve between separate draw and display targets.
     glRenderbufferStorageOES(env, target, internalformat, width, height);
 }
 
 fn glResolveMultisampleFramebufferAPPLE(_env: &mut Environment) {
+    #[cfg(windows)]
+    log_once!("Requested multisample resolve with single-sample storage");
     // The fallback above renders directly into a single-sample framebuffer,
     // so there is nothing to resolve here.
 }
@@ -2011,6 +2179,13 @@ unsafe fn restore_fog_state_values(gles: &mut dyn GLES, from_backup: Option<(f32
 pub const FUNCTIONS: FunctionExports = &[
     // Generic state manipulation
     export_c_func!(glGetError()),
+    export_c_func!(glGetProgramiv(_, _, _)),
+    export_c_func!(glGetVertexAttribiv(_, _, _)),
+    export_c_func!(glGetActiveAttrib(_, _, _, _, _, _, _)),
+    export_c_func!(glGetAttribLocation(_, _)),
+    export_c_func!(glEnableVertexAttribArray(_)),
+    export_c_func!(glDisableVertexAttribArray(_)),
+    export_c_func!(glVertexAttribPointer(_, _, _, _, _, _)),
     export_c_func!(glEnable(_)),
     export_c_func!(glIsEnabled(_)),
     export_c_func!(glDisable(_)),

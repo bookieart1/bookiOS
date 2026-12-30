@@ -178,9 +178,25 @@ pub unsafe fn present_frame(
     gles.MatrixMode(gles11::TEXTURE);
     gles.LoadMatrixf(matrix.columns().as_ptr() as *const _);
     gles.Enable(gles11::TEXTURE_2D);
+    // Sample the same native-size quad as the normal comparison lane.
+    // Enlarge only the final display draw, without changing guest scale.
+    #[cfg(windows)]
+    let native = crate::marks::native(viewport);
+    #[cfg(windows)]
+    if native != viewport {
+        gles.Viewport(0,0,native.2 as _,native.3 as _);
+        gles.DrawArrays(gles11::TRIANGLES,0,6);
+        crate::phase1::capture(gles,native);
+        gles.Viewport(viewport.0 as _,viewport.1 as _,viewport.2 as _,viewport.3 as _);
+    }
     gles.DrawArrays(gles11::TRIANGLES, 0, 6);
+    #[cfg(windows)]
+    if native == viewport { crate::phase1::capture(gles,viewport); }
     // clean this up so we don't need to worry about it in e.g. Core Animation
     gles.LoadIdentity();
+
+    #[cfg(windows)]
+    crate::pilot_keys::draw(gles,viewport.2,viewport.3);
 
     // Display virtual cursor
     if let Some((x, y, pressed)) = virtual_cursor_visible_at {

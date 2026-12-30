@@ -453,8 +453,39 @@ impl Environment {
         // should be handled before creating the window because handling of
         // window rotation after-the-fact is somewhat glitchy.
         // This also ensures the splash screen is correctly oriented.
+        let device_family_override = options.device_family;
+        let device_family_array = bundle.device_family_array();
+        let device_family = match device_family_array.len() {
+            // iPhone only or iPad only
+            1 => {
+                let only_supported = device_family_array[0];
+                if let Some(dfo) = device_family_override {
+                    if dfo != only_supported {
+                        log!("Warning: User-defined {:?} device family override is not supported by the app! ignoring", dfo);
+                    }
+                }
+                only_supported
+            }
+            // iPhone and iPad
+            2 => {
+                if let Some(dfo) = device_family_override {
+                    assert!(device_family_array.contains(&dfo));
+                    dfo
+                } else if window::host_is_ipad() {
+                    // The iPad version makes better use of the screen.
+                    DeviceFamily::iPad
+                } else {
+                    assert!(device_family_array.contains(&DeviceFamily::iPhone));
+                    DeviceFamily::iPhone
+                }
+            }
+            _ => unreachable!(),
+        };
+        log!("{:?} device family is chosen.", device_family);
+        options.device_family = Some(device_family);
+
         if options.initial_orientation == window::DeviceOrientation::Portrait {
-            let orientations = bundle.supported_interface_orientations();
+            let orientations = bundle.supported_interface_orientations(device_family);
             // Many apps list other orientations as well as portrait, but
             // should still start in portrait.
             if !orientations.contains(&"UIInterfaceOrientationPortrait") {
@@ -496,37 +527,9 @@ impl Environment {
             }
         }
 
-        let device_family_override = options.device_family;
-        let device_family_array = bundle.device_family_array();
-        let device_family = match device_family_array.len() {
-            // iPhone only or iPad only
-            1 => {
-                let only_supported = device_family_array[0];
-                if let Some(dfo) = device_family_override {
-                    if dfo != only_supported {
-                        log!("Warning: User-defined {:?} device family override is not supported by the app! ignoring", dfo);
-                    }
-                }
-                only_supported
-            }
-            // iPhone and iPad
-            2 => {
-                if let Some(dfo) = device_family_override {
-                    assert!(device_family_array.contains(&dfo));
-                    dfo
-                } else if window::host_is_ipad() {
-                    // The iPad version makes better use of the screen.
-                    DeviceFamily::iPad
-                } else {
-                    assert!(device_family_array.contains(&DeviceFamily::iPhone));
-                    DeviceFamily::iPhone
-                }
-            }
-            _ => unreachable!(),
-        };
-        log!("{:?} device family is chosen.", device_family);
-        options.device_family = Some(device_family);
-
+        if options.display_trace {
+            echo!("display-trace resolved {}", options.resolved_summary());
+        }
         let window = if options.headless {
             None
         } else {
@@ -584,6 +587,11 @@ impl Environment {
         let bundle_id = bundle.bundle_identifier();
         let keep_freed_memory = KEEP_FREED_MEMORY.iter().any(|id| bundle_id.starts_with(id));
         mem.zero_memory_on_free = !keep_freed_memory;
+        #[cfg(windows)]
+        if options.test_clear_on_alloc {
+            log!("Guest small heap trial: clear on allocation instead of free");
+            mem.zero_memory_on_free = false;
+        }
         if keep_freed_memory {
             log!("Applying game-specific hack: zeroing memory on alloc instead of free.");
         }
@@ -673,11 +681,11 @@ impl Environment {
             .diagnostics
             .then(|| Box::new(crate::mem::object_history::ObjectHistory::new()));
         if let Some(history) = &mut mem.object_history {
-            for &address in &options.diagnostic_watch_addresses {
+            for &address in options.active_write_watches() {
                 history.watch_address(address);
             }
         }
-        mem.configure_guest_write_watches(&options.diagnostic_watch_addresses);
+        mem.configure_guest_write_watches(options.active_write_watches());
         let mut dyld = dyld::Dyld::new();
         dyld.weak_class_refs = options.weak_class_refs;
         let allow_guest_openfeint = options
@@ -699,7 +707,7 @@ impl Environment {
         )?;
 
         let use_direct_memory_access =
-            options.direct_memory_access && options.diagnostic_watch_addresses.is_empty();
+            options.direct_memory_access && options.active_write_watches().is_empty();
         if options.direct_memory_access && !use_direct_memory_access {
             echo!("Level 3 diagnostic: disabling direct guest data access so configured write watches observe every store");
         }
@@ -1790,10 +1798,20 @@ impl Environment {
                 );
             }
 
-            if self
+            // Only at the existing safe return boundary. Never dispatch
+            // termination callbacks from inside a blocked guest call.
+            if !self.is_app_picker && !self.return_to_app_picker && self.quit_deadline.is_none()
+                && self.window.as_ref().is_some_and(|w| w.unhandled_home_expired())
+            {
+                echo!("Repeated Home requests unhandled for 5s, returning without guest save callback.");
+                crate::window::set_picker_return_reason(crate::window::PickerReturnReason::UnhandledHome);
+                self.return_to_app_picker = true;
+            }
+            if !self.return_to_app_picker && self
                 .quit_deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
             {
+                crate::window::set_picker_return_reason(crate::window::PickerReturnReason::TerminationTimeout);
                 echo!("App took too long to quit, returning to app picker anyway.");
                 self.return_to_app_picker = true;
             }
@@ -2368,6 +2386,20 @@ impl Environment {
                     dyld::Dyld::SVC_LAZY_LINK
                     | dyld::Dyld::SVC_LAZY_LINK_RET_FLAG
                     | dyld::Dyld::SVC_LINKED_FUNCTIONS_BASE.. => {
+                        #[cfg(windows)]
+                        if self.options.test_embedded_load && crate::phase1::body_trial() && self.diagnostics.is_none()
+                            && self.options.zero_stack_after_guest_to_host_call.is_none()
+                            && !self.return_to_app_picker
+                        {
+                            if let Some(symbol @ ("_objc_msgSend" | "_objc_msgSend_stret")) =
+                                self.dyld.linked_symbol(svc)
+                            {
+                                if let Some(imp) = crate::objc::body_accessor(self, symbol == "_objc_msgSend_stret") {
+                                    self.cpu.branch(imp);
+                                    return ThreadNextAction::Continue;
+                                }
+                            }
+                        }
                         if !self.dyld.has_svc_handler(svc) {
                             self.diagnostic_control_flow_snapshot("unexpected-svc", svc_pc);
                         }
@@ -2378,6 +2410,16 @@ impl Environment {
                             svc_pc,
                             svc,
                         ) {
+                            #[cfg(windows)]
+                            let sample = if crate::phase1::sample_call() && crate::phase1::automated() {
+                                if let Some(symbol) = self.dyld.host_function_symbol_at_pc(
+                                    &self.mem, self.cpu.regs()[cpu::Cpu::PC],
+                                ) {
+                                    let lr = self.cpu.regs()[cpu::Cpu::LR];
+                                    crate::phase1::record_call(symbol, lr);
+                                    Some((symbol, lr, std::time::Instant::now()))
+                                } else { None }
+                            } else { None };
                             let diagnostic_call = if self.diagnostics.is_some() {
                                 let symbol = self
                                     .dyld
@@ -2390,7 +2432,17 @@ impl Environment {
                             } else {
                                 None
                             };
+                            #[cfg(windows)]
+                            if crate::phase1::load_trace::active() {
+                                crate::phase1::load_trace::note(self.current_thread, self.dyld.linked_symbol(svc).unwrap_or("link"), self.cpu.regs()[cpu::Cpu::LR]);
+                            }
                             f.call_from_guest(self);
+                            #[cfg(windows)]
+                            if let Some((symbol, lr, start)) = sample {
+                                crate::phase1::record_call_cost(symbol, lr, start.elapsed());
+                            }
+                            #[cfg(windows)]
+                            crate::phase1::load_trace::note(self.current_thread, "host-return", svc_pc);
                             self.diagnostic_end(diagnostic_call, false);
                             if let Some(len) = self.options.zero_stack_after_guest_to_host_call {
                                 log_once!("Applying zeroing of stack after guest to host call.");
@@ -2446,9 +2498,34 @@ impl Environment {
                 .is_none_or(|remaining_ticks| remaining_ticks > 0)
             {
                 self.mem.set_diagnostic_current_thread(self.current_thread);
+                #[cfg(windows)]
+                if crate::phase1::load_trace::active() {
+                    crate::phase1::load_trace::note(self.current_thread, "guest", self.cpu.regs()[cpu::Cpu::PC]);
+                }
+                #[cfg(windows)]
+                let guest_timer = crate::phase1::sample_cpu_time();
                 let state = self
                     .cpu
                     .run_or_step(&mut self.mem, self.remaining_ticks.as_mut());
+                #[cfg(windows)]
+                if crate::phase1::load_trace::active() {
+                    crate::phase1::load_trace::note(self.current_thread, "guest-return", self.cpu.regs()[cpu::Cpu::PC]);
+                }
+                #[cfg(windows)]
+                if guest_timer.is_some() {
+                    crate::phase1::load_trace::cpu(self.cpu.regs()[cpu::Cpu::PC], self.current_thread);
+                }
+                #[cfg(windows)]
+                drop(guest_timer);
+                if self.remaining_ticks == Some(0) {
+                    if let Some(window) = self.window.as_mut() {
+                        window.record_guest_quantum();
+                    }
+                    #[cfg(windows)]
+                    if crate::phase1::automated() {
+                        crate::phase1::record_quantum(self.cpu.regs()[cpu::Cpu::PC]);
+                    }
+                }
 
                 match self.handle_cpu_state(state) {
                     ThreadNextAction::Continue => {
@@ -2470,6 +2547,8 @@ impl Environment {
     /// to the executor ([Self::run]), waiting until the current `thread_block`
     /// condition is met.
     pub fn yield_thread(&mut self, thread_block: ThreadBlock) {
+        #[cfg(windows)]
+        crate::phase1::load_trace::note(self.current_thread, "yield", 0);
         assert!(!self.threads[self.current_thread].is_blocked());
         log_dbg!(
             "Thread {} yielding on {:?}",
@@ -2785,6 +2864,9 @@ impl Drop for Environment {
         let time_game_teardown = !self.is_app_picker && !self.objc.is_null();
         let teardown_started = Instant::now();
         if time_game_teardown {
+            if let Some(window) = self.window.as_ref() {
+                window.trace_game_end();
+            }
             echo_no_panic!(
                 "iDared Return Performance: guest Environment teardown begins at process t={:.3} ms",
                 crate::performance_process_elapsed_ms()

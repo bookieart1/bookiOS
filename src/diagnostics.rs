@@ -1578,6 +1578,8 @@ impl Environment {
         x: f32,
         y: f32,
     ) {
+        crate::frameworks::uikit::ui_touch::trace_delivery(self, action, touch, view, x, y);
+        if self.diagnostics.is_none() { return; }
         let view_class = ObjC::try_read_isa(view, &self.mem)
             .and_then(|class| self.objc.try_get_class_name(class))
             .map(|name| ShortText::from_text(Text::from_bytes(name.as_bytes())))
@@ -1746,6 +1748,8 @@ impl Environment {
     pub fn diagnostic_api_begin(&mut self, name: &'static str) -> Option<Call> {
         let recorder = self.diagnostics.as_mut()?;
         recorder.api += 1;
+        #[cfg(windows)]
+        crate::phase1::count_guest_api(name, self.cpu.regs()[2], self.cpu.regs()[14]);
         if let Some(history) = &mut self.mem.object_history {
             let regs = self.cpu.regs();
             history.context(crate::mem::object_history::Context {

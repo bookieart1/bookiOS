@@ -206,6 +206,7 @@ impl GLES1OnGL2<'_> {
     pub(super) unsafe fn switch_point_array(&mut self, old: GLuint) {
         let next = active_array();
         if next != old {
+            self.state.palette.switch(old,next);
             if self.state.byte_vertex {
                 self.state.inactive_byte.insert(old);
             } else {

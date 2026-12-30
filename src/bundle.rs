@@ -537,22 +537,30 @@ impl Bundle {
             .map(|v| v.as_string().unwrap())
     }
 
-    pub(crate) fn has_orientation_declaration(&self) -> bool {
-        self.plist.get("UISupportedInterfaceOrientations").is_some()
+    // Resolve against the emulated family, regardless of the host OS.
+    fn orientation_list(&self, family: DeviceFamily) -> Option<&Vec<Value>> {
+        let key = match family {
+            DeviceFamily::iPhone => "UISupportedInterfaceOrientations~iphone",
+            DeviceFamily::iPad => "UISupportedInterfaceOrientations~ipad",
+        };
+        self.plist.get(key).and_then(Value::as_array).or_else(|| {
+            self.plist.get("UISupportedInterfaceOrientations").and_then(Value::as_array)
+        })
+    }
+
+    pub(crate) fn has_orientation_declaration(&self, family: DeviceFamily) -> bool {
+        self.orientation_list(family).is_some()
             || self.plist.get("UIInterfaceOrientation").is_some()
     }
 
-    pub fn supported_interface_orientations(&self) -> Vec<&str> {
+    pub fn supported_interface_orientations(&self, family: DeviceFamily) -> Vec<&str> {
         // UIInterfaceOrientation (iPhone OS 2.0) is a single string
         // (or a comma separated list of strings).
         // UISupportedInterfaceOrientations (iOS 3.2) is an array of strings and
         // takes precedence.
-        self.plist
-            .get("UISupportedInterfaceOrientations")
+        self.orientation_list(family)
             .map(|v| {
-                v.as_array()
-                    .unwrap()
-                    .iter()
+                v.iter()
                     .map(|o| o.as_string().unwrap())
                     .collect()
             })
@@ -657,15 +665,35 @@ mod tests {
     }
 
     #[test]
+    fn phase28_orientation_uses_guest_family_and_falls_back_to_generic() {
+        let mut app = Bundle::new_fake_bundle();
+        let list = |items: &[&str]| Value::Array(items.iter().map(|s| Value::String((*s).into())).collect());
+        let turns = ["UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"];
+        let generic = "UISupportedInterfaceOrientations";
+        let phone = "UISupportedInterfaceOrientations~iphone";
+        app.plist.insert(phone.into(), list(&turns));
+        assert!(app.has_orientation_declaration(DeviceFamily::iPhone));
+        assert!(!app.has_orientation_declaration(DeviceFamily::iPad));
+        app.plist.insert(generic.into(), list(&[]));
+        assert_eq!(app.supported_interface_orientations(DeviceFamily::iPhone), turns);
+        assert!(app.supported_interface_orientations(DeviceFamily::iPad).is_empty());
+        app.plist.insert(phone.into(), Value::Boolean(false));
+        app.plist.insert(generic.into(), list(&["UIInterfaceOrientationPortrait"]));
+        app.plist.insert("UISupportedInterfaceOrientations~ipad".into(), list(&turns));
+        assert_eq!(app.supported_interface_orientations(DeviceFamily::iPad), turns);
+        assert_eq!(app.supported_interface_orientations(DeviceFamily::iPhone), ["UIInterfaceOrientationPortrait"]);
+    }
+
+    #[test]
     fn phase26c_implicit_portrait_does_not_count_as_a_declaration() {
         let mut app = Bundle::new_fake_bundle();
-        assert!(!app.has_orientation_declaration());
-        assert_eq!(app.supported_interface_orientations(), ["UIInterfaceOrientationPortrait"]);
+        assert!(!app.has_orientation_declaration(DeviceFamily::iPhone));
+        assert_eq!(app.supported_interface_orientations(DeviceFamily::iPhone), ["UIInterfaceOrientationPortrait"]);
         app.plist.insert("UIInterfaceOrientation".into(), Value::String("UIInterfaceOrientationPortrait".into()));
-        assert!(app.has_orientation_declaration());
+        assert!(app.has_orientation_declaration(DeviceFamily::iPhone));
         app.plist = Dictionary::new();
         app.plist.insert("UISupportedInterfaceOrientations".into(), Value::Array(Vec::new()));
-        assert!(app.has_orientation_declaration());
+        assert!(app.has_orientation_declaration(DeviceFamily::iPhone));
     }
 
     #[test]

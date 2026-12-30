@@ -440,6 +440,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn strchr_first_match_terminator_and_absent_byte() {
+        let mut env = Environment::new_fake_for_test();
+        let s = env.mem.alloc_and_write_cstr(b"ababa").cast_const();
+        assert_eq!(strchr(&mut env, s, b'a'), s);
+        assert_eq!(strchr(&mut env, s, b'b'), s + 1);
+        assert_eq!(strchr(&mut env, s, 0), s + 5);
+        assert!(strchr(&mut env, s, b'z').is_null());
+        assert_eq!(strchr(&mut env, s + 5, 0), s + 5);
+        let data = env.mem.alloc(4).cast::<u8>();
+        env.mem.bytes_at_mut(data, 4).copy_from_slice(&[255, 0, 42, 0]);
+        assert_eq!(strchr(&mut env, data.cast_const(), 255), data.cast_const());
+        assert!(strchr(&mut env, data.cast_const(), 42).is_null());
+    }
+
+    #[test]
     fn development_256_fortified_strncat_obeys_count_and_destination_capacity() {
         let mut env = Environment::new_fake_for_test();
         let dest = env.mem.alloc(8).cast::<u8>();

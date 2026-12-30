@@ -57,6 +57,12 @@ struct UIImageHostObject {
     cg_image: CGImageRef,
 }
 impl HostObject for UIImageHostObject {}
+#[cfg(windows)]
+pub(crate) fn probe_size(env:&Environment,image:id)->Option<(u32,u32)> {
+    let host=env.objc.get_host_object(image)?.as_any().downcast_ref::<UIImageHostObject>()?;
+    if host.cg_image == nil {return None;}
+    Some(cg_image::borrow_image(&env.objc,host.cg_image).dimensions())
+}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -242,6 +248,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())drawInRect:(CGRect)rect {
+    #[cfg(windows)]
+    if crate::phase1::automated() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if true && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)<96 {
+            log!("pixels26 ui-rect lr={:x}",env.cpu.regs()[14]);
+        }
+    }
     let context = UIGraphicsGetCurrentContext(env);
     let image = env.objc.borrow::<UIImageHostObject>(this).cg_image;
     if let Some(rendered) = stretch_for_size(env, this, rect.size) {
@@ -253,6 +266,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())drawAtPoint:(CGPoint)point {
+    #[cfg(windows)]
+    if crate::phase1::automated() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if true && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)<96 {
+            log!("pixels26 ui-point lr={:x}",env.cpu.regs()[14]);
+        }
+    }
     let context = UIGraphicsGetCurrentContext(env);
     if context == nil {
         log!("Warning: [(UIImage*){:?} drawAtPoint:{:?}] is called with nil context, ignoring.", this, point);
@@ -543,10 +563,16 @@ fn draw_ui_image(
         && env.framework_state.uikit.ui_graphics.view_context == Some(context)
     {
         use crate::frameworks::core_graphics::cg_bitmap_context;
+        if crate::phase1::automated() {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)<24 {
+                log!("coverage26 view image rect={rect:?} lr={:#x}",env.cpu.regs()[14]);
+            }
+        }
         cg_bitmap_context::draw_image_rows(env, context, rect, image, true);
         return;
     }
-    if env.options.test_atlas_rows {
+    {
         use crate::frameworks::core_graphics::{cg_bitmap_context, cg_context::CGContextGetCTM};
         // A guest may push a raw bitmap whose axes have already been
         // converted to UIKit coordinates. Keep the image upright there.
@@ -579,9 +605,8 @@ fn phase28_top_down_image_draw_preserves_atlas_rows_and_raw_quartz() {
     CGContextTranslateCTM(env, ctx, 0., 2.);
     CGContextScaleCTM(env, ctx, 1., -1.);
     let before = CGContextGetCTM(env, ctx);
-    for (option, quartz) in [(false,false), (true,false), (true,true)] {
+    for quartz in [false, true] {
         env.mem.bytes_at_mut(data.cast(),24).fill(0);
-        env.options.test_atlas_rows=option;
         if quartz {
             CGContextDrawImage(env,ctx,rect,image);
         } else {
@@ -589,12 +614,22 @@ fn phase28_top_down_image_draw_preserves_atlas_rows_and_raw_quartz() {
         }
         assert_eq!(before, CGContextGetCTM(env, ctx));
         let bytes = env.mem.bytes_at(data.cast(),24);
-        let (top,bottom)=if option && !quartz {(red_green,blue_white)} else {(blue_white,red_green)};
+        let (top,bottom)=if !quartz {(red_green,blue_white)} else {(blue_white,red_green)};
         assert_eq!(&bytes[..8], top);
         assert_eq!(&bytes[8..12], [0;4]);
         assert_eq!(&bytes[12..20], bottom);
         assert_eq!(&bytes[20..], [0;4]);
     }
+    // Undo the guest flip. Regular contexts must agree with raw Quartz.
+    CGContextScaleCTM(env, ctx, 1., -1.);
+    CGContextTranslateCTM(env, ctx, 0., -2.);
+    env.mem.bytes_at_mut(data.cast(),24).fill(0);
+    CGContextDrawImage(env,ctx,rect,image);
+    let reference = env.mem.bytes_at(data.cast(),24).to_vec();
+    assert!(reference.iter().any(|&v| v != 0));
+    env.mem.bytes_at_mut(data.cast(),24).fill(0);
+    draw_ui_image(env,ctx,rect,image);
+    assert_eq!(env.mem.bytes_at(data.cast(),24),reference.as_slice());
     CGImageRelease(env,image);
     CGContextRelease(env,ctx);
     env.mem.free(data);

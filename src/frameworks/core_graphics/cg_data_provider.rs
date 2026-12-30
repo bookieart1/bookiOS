@@ -273,6 +273,11 @@ fn CGDataProviderCreateWithURL(env: &mut Environment, url: CFURLRef) -> CGDataPr
 }
 
 fn CGDataProviderCreateWithCFData(env: &mut Environment, data: CFDataRef) -> CGDataProviderRef {
+    // Both file-backed constructors arrive here with nil on a failed read.
+    // Report creation failure so the caller can try another resource.
+    if data.is_null() {
+        return data;
+    }
     CFRetain(env, data);
     let class = env
         .objc
@@ -282,6 +287,12 @@ fn CGDataProviderCreateWithCFData(env: &mut Environment, data: CFDataRef) -> CGD
         Box::new(CGDataProviderHostObject::CFData(data)),
         &mut env.mem,
     )
+}
+
+#[test]
+fn cg_data_provider_missing_data_returns_null() {
+    let mut env = Environment::new_fake_for_test();
+    assert!(CGDataProviderCreateWithCFData(&mut env, id::null()).is_null());
 }
 
 pub const FUNCTIONS: FunctionExports = &[

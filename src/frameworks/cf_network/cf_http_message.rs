@@ -71,6 +71,19 @@ fn CFReadStreamCreateForHTTPRequest(
     crate::frameworks::core_foundation::cf_socket_stream::new_offline_stream(env)
 }
 
+fn CFReadStreamCreateForStreamedHTTPRequest(
+    env: &mut Environment,
+    allocator: CFAllocatorRef,
+    message: CFHTTPMessageRef,
+    body: CFReadStreamRef,
+) -> CFReadStreamRef {
+    if body.is_null() {
+        return Ptr::null();
+    }
+    // The offline transport fails before it can consume a request body.
+    CFReadStreamCreateForHTTPRequest(env, allocator, message)
+}
+
 fn CFReadStreamSetProperty(
     env: &mut Environment,
     stream: CFReadStreamRef,
@@ -123,6 +136,12 @@ const kCFStreamPropertySSLSettings: &str = "kCFStreamPropertySSLSettings";
 const kCFStreamPropertyHTTPResponseHeader: &str = "kCFStreamPropertyHTTPResponseHeader";
 
 pub const CONSTANTS: ConstantExports = &[
+    ("_kCFHTTPAuthenticationSchemeNTLM", HostConstant::NSString("NTLM")),
+    ("_kCFHTTPAuthenticationSchemeBasic", HostConstant::NSString("Basic")),
+    (
+        "_kCFStreamPropertyHTTPAttemptPersistentConnection",
+        HostConstant::NSString("kCFStreamPropertyHTTPAttemptPersistentConnection"),
+    ),
     (
         "_kCFStreamPropertyHTTPShouldAutoredirect",
         HostConstant::NSString("kCFStreamPropertyHTTPShouldAutoredirect"),
@@ -206,8 +225,17 @@ mod proxy_constant_tests {
         let key = ns_string::get_static_str(env, "X-Test");
         CFHTTPMessageSetHeaderFieldValue(env, request, key, method);
         let stream = CFReadStreamCreateForHTTPRequest(env, kCFAllocatorDefault, request);
+        let streamed = CFReadStreamCreateForStreamedHTTPRequest(
+            env, kCFAllocatorDefault, request, stream,
+        );
         release(env, request);
         release(env, url);
+        assert_ne!(streamed, stream);
+        () = msg![env; streamed open];
+        let streamed_code = cf_socket_stream::error(env, streamed).error;
+        assert_eq!(streamed_code, crate::libc::errno::ENETUNREACH);
+        () = msg![env; streamed close];
+        release(env, streamed);
         assert!(cf_socket_stream::is_socket(env, stream));
         () = msg![env; stream open];
         let code = cf_socket_stream::error(env, stream).error;
@@ -222,6 +250,9 @@ mod proxy_constant_tests {
     fn http_stream_and_proxy_keys_are_exported() {
         let names: Vec<_> = CONSTANTS.iter().map(|(name, _)| *name).collect();
         for required in [
+            "_kCFHTTPAuthenticationSchemeNTLM",
+            "_kCFHTTPAuthenticationSchemeBasic",
+            "_kCFStreamPropertyHTTPAttemptPersistentConnection",
             "_kCFStreamPropertyHTTPShouldAutoredirect",
             "_kCFNetworkProxiesHTTPEnable",
             "_kCFNetworkProxiesHTTPProxy",
@@ -237,6 +268,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFHTTPMessageSetHeaderFieldValue(_, _, _)),
     export_c_func!(CFHTTPMessageSetBody(_, _)),
     export_c_func!(CFReadStreamCreateForHTTPRequest(_, _)),
+    export_c_func!(CFReadStreamCreateForStreamedHTTPRequest(_, _, _)),
     // TODO: move to correct location
     export_c_func!(CFReadStreamSetProperty(_, _, _)),
     export_c_func!(CFReadStreamSetClient(_, _, _, _)),

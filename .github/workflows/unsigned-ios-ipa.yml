@@ -76,20 +76,32 @@ jobs:
           test -n "$development_version"
           test "$(grep -c '^MARKETING_VERSION = ' iphone/Config.xcconfig)" = 1
           artifact_role="${{ inputs.artifact_role }}"
-          if [[ "$GITHUB_REF" == "refs/heads/compatibility/development-2.61-display-diagnostic" ]]; then
+          if [[ "$GITHUB_REF" == "refs/heads/compatibility/development-2.62-display-diagnostic" ]]; then
             test "$artifact_role" = "display-diagnostic"
           fi
           case "$artifact_role" in
             replacement) artifact_suffix="" ;;
             lifecycle-diagnostic) artifact_suffix="-4GiB-lifecycle-diagnostic" ;;
             display-diagnostic)
-              test "$development_version" = "2.61"
+              test "$development_version" = "2.62"
               artifact_suffix="-display-diagnostic"
               ;;
             *) echo "Unsupported artifact role: $artifact_role" >&2; exit 1 ;;
           esac
           echo "DEVELOPMENT_VERSION=$development_version" >> "$GITHUB_ENV"
           echo "ARTIFACT_SUFFIX=$artifact_suffix" >> "$GITHUB_ENV"
+
+      - name: Verify reviewed emulator sources before archive
+        run: |
+          set -euo pipefail
+          git submodule status --recursive > "$RUNNER_TEMP/dependency-revisions.txt"
+          test -s "$RUNNER_TEMP/dependency-revisions.txt"
+          if grep -v '^ ' "$RUNNER_TEMP/dependency-revisions.txt"; then exit 1; fi
+          git diff --exit-code --ignore-submodules=none HEAD -- src iphone vendor tests Cargo.lock Cargo.toml build.rs .cargo OPTIONS_HELP.txt touchHLE_default_options.txt Config.xcconfig touchHLE.xcodeproj dev-scripts .gitmodules dylibs touchHLE_fonts Options.txt res Games
+          git ls-tree HEAD -- src iphone vendor tests Cargo.lock Cargo.toml build.rs .cargo OPTIONS_HELP.txt touchHLE_default_options.txt Config.xcconfig touchHLE.xcodeproj dev-scripts .gitmodules dylibs touchHLE_fonts Options.txt res Games | diff -u workflow-tools/reviewed-runtime.txt -
+          python3 -X utf8 workflow-tools/release-parity.py HEAD | tee "$RUNNER_TEMP/release-checks.txt"
+          swiftc -swift-version 5 iphone/iDared32bit/PickerSessionSettings.swift tests/PickerSessionSettingsTests.swift -o "$RUNNER_TEMP/picker-tests"
+          "$RUNNER_TEMP/picker-tests"
 
       - name: Show build tools
         run: |
@@ -130,10 +142,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             .cargo-target/ios
-          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.ios-build-environment.outputs.rust_release }}-aarch64-apple-ios-release-default-xcode-${{ steps.ios-build-environment.outputs.xcode_build }}-sdk-${{ steps.ios-build-environment.outputs.sdk_build }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'src/**/Cargo.toml', '.cargo/config.toml') }}-${{ github.sha }}
+          key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.ios-build-environment.outputs.rust_release }}-aarch64-apple-ios-release-default-xcode-${{ steps.ios-build-environment.outputs.xcode_build }}-sdk-${{ steps.ios-build-environment.outputs.sdk_build }}-${{ hashFiles('workflow-tools/reviewed-runtime.txt') }}-${{ github.sha }}
           restore-keys: |
-            cargo-v1-${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.ios-build-environment.outputs.rust_release }}-aarch64-apple-ios-release-default-xcode-${{ steps.ios-build-environment.outputs.xcode_build }}-sdk-${{ steps.ios-build-environment.outputs.sdk_build }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'src/**/Cargo.toml', '.cargo/config.toml') }}-
-            cargo-v1-${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.ios-build-environment.outputs.rust_release }}-aarch64-apple-ios-release-default-xcode-${{ steps.ios-build-environment.outputs.xcode_build }}-sdk-${{ steps.ios-build-environment.outputs.sdk_build }}-
+            cargo-v2-${{ runner.os }}-${{ runner.arch }}-rust-${{ steps.ios-build-environment.outputs.rust_release }}-aarch64-apple-ios-release-default-xcode-${{ steps.ios-build-environment.outputs.xcode_build }}-sdk-${{ steps.ios-build-environment.outputs.sdk_build }}-${{ hashFiles('workflow-tools/reviewed-runtime.txt') }}-
 
       - name: Report iOS Cargo cache restore
         if: ${{ always() && !inputs.cold_cargo_cache }}
@@ -252,6 +263,12 @@ jobs:
           test -s "build/iDared-Dev-$DEVELOPMENT_VERSION$ARTIFACT_SUFFIX.ipa"
           shasum -a 256 "build/iDared-Dev-$DEVELOPMENT_VERSION$ARTIFACT_SUFFIX.ipa"
 
+      - name: Inspect the packaged app and compare its defaults with the reviewed revision
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD -- Cargo.lock Cargo.toml src iphone touchHLE.xcodeproj touchHLE_default_options.txt .gitmodules dylibs touchHLE_fonts Options.txt res Games
+          python3 workflow-tools/archive-check.py "build/iDared-Dev-$DEVELOPMENT_VERSION$ARTIFACT_SUFFIX.ipa" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$DEVELOPMENT_VERSION" | tee "$RUNNER_TEMP/archive-receipt.json"
+
       - name: Upload the separate unsigned IPA
         uses: actions/upload-artifact@v7
         with:
@@ -265,6 +282,7 @@ jobs:
           set -euo pipefail
           ARCHIVE="$RUNNER_TEMP/iDared32bit.xcarchive"
           mkdir -p build/native-symbols
+          cp "$RUNNER_TEMP/dependency-revisions.txt" "$RUNNER_TEMP/archive-receipt.json" "$RUNNER_TEMP/release-checks.txt" workflow-tools/reviewed-runtime.txt build/native-symbols/
           cp -R "$ARCHIVE/dSYMs" build/native-symbols/
           test -n "$(find build/native-symbols/dSYMs -name '*.dSYM' -print -quit)"
           {

@@ -292,6 +292,12 @@ impl Dyld {
             .map(|&(symbol, _)| symbol)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn linked_symbol(&self, svc: u32) -> Option<&'static str> {
+        let id = (svc & !Self::SVC_LAZY_LINK_RET_FLAG).checked_sub(Self::SVC_LINKED_FUNCTIONS_BASE)?;
+        self.linked_host_functions.get(id as usize).map(|entry| entry.0)
+    }
+
     /// Whether an SVC value names a currently linked host function. Used only
     /// to emit failure context before the existing dispatch path rejects an
     /// invalid SVC.
@@ -999,8 +1005,11 @@ mod tests {
             text_segment_base: None,
             last_segment_end: 0,
         };
-        assert!(!env.dyld.weak_class_refs);
-        env.dyld.weak_class_refs = true;
+        let mut options = crate::options::Options::default();
+        assert!(options.weak_class_refs);
+        env.dyld.weak_class_refs = options.weak_class_refs;
+        assert!(options.parse_argument("--test-strict-class-refs").unwrap());
+        assert!(!options.weak_class_refs);
         env.dyld.do_non_lazy_linking(&bin, &[], &mut env.mem, &mut env.objc, None);
         let word = |offset: u32| env.mem.read::<u32, true>(Ptr::from_bits(addr + offset));
         assert_eq!(word(0), 0);

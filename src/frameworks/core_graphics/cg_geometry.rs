@@ -270,6 +270,13 @@ pub const CGRectZero: CGRect = CGRect {
 };
 
 fn CGRectContainsPoint(_env: &mut Environment, rect: CGRect, point: CGPoint) -> bool {
+    #[cfg(windows)]
+    if _env.options.display_trace && crate::phase1::automated() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 48 {
+            log!("contains28 rect={rect:?} point={point:?} lr={:#x}",_env.cpu.regs()[14]);
+        }
+    }
     // A reflected rectangle occupies the same area as its standardized
     // form. Preserve the inclusive lower and exclusive upper boundaries.
     let rect = CGRectStandardize(_env, rect);

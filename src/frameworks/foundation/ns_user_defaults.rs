@@ -1538,6 +1538,36 @@ mod tests {
     }
 }
 
+#[cfg(all(windows, test))]
+pub(crate) fn check_saved_level(dir: &std::path::Path, name: &str) {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let prefs = dir.join(name);
+    let home = prefs.ancestors().nth(3).unwrap();
+    let test_path = prefs.with_file_name("com.touchhle.test.plist");
+    assert!(!test_path.exists());
+    std::fs::copy(&prefs, &test_path).unwrap();
+    *env.fs = crate::fs::Fs::new_fake_fs_with_writable_host_root(home);
+    env.bundle.set_fake_identity_for_test();
+    env.options.user_defaults_compatibility_profile =
+        crate::options::UserDefaultsCompatibilityProfile::Rfq10B500OldLinkedV1;
+    env.options.preferred_languages = Some(vec!["en".to_owned()]);
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let defaults: id = msg_class![env; NSUserDefaults alloc];
+    let defaults: id = msg![env; defaults init];
+    let key = ns_string::get_static_str(env, "0_SAVE_LEVELS_UNLOCKED");
+    let unlocked: NSInteger = msg![env; defaults integerForKey:key];
+    assert_eq!(unlocked, 2);
+    for (key, n) in [("0_SAVE_TUTORIAL_INDICES_1", 7u32), ("0_SAVE_TUTORIAL_INDICES_2", 1), ("level.#.100_Complete", 1)] {
+        let name = ns_string::get_static_str(env, key);
+        let proxy: id = msg![env; defaults mutableArrayValueForKey:name];
+        let count: NSUInteger = msg![env; proxy count];
+        assert_eq!(count, n);
+    }
+    release(env, pool);
+    std::fs::remove_file(test_path).unwrap();
+}
 
 #[cfg(test)]
 #[test]

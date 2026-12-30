@@ -16,7 +16,7 @@ use crate::Environment;
 pub(super) struct UIEventHostObject {
     /// `NSSet<UITouch*>*`
     pub(super) touches: id,
-    timestamp: NSTimeInterval,
+    pub(super) timestamp: NSTimeInterval,
 }
 impl HostObject for UIEventHostObject {}
 
@@ -78,13 +78,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 };
 
 /// For use by [super::ui_touch]: create a `UIEvent` with a set of `UITouch*`
-pub(super) fn new_event(env: &mut Environment, touches: id) -> id {
+pub(super) fn new_event(env: &mut Environment, touches: id, timestamp: NSTimeInterval) -> id {
     let event: id = msg_class![env; UIEvent alloc];
     retain(env, touches);
-    let timestamp: NSTimeInterval = {
-        let process_info = msg_class![env; NSProcessInfo processInfo];
-        msg![env; process_info systemUptime]
-    };
+    // The changed touches and their event describe one sample. Reading
+    // uptime again here would count time spent processing the same input.
     let borrow = env.objc.borrow_mut::<UIEventHostObject>(event);
     borrow.touches = touches;
     borrow.timestamp = timestamp;

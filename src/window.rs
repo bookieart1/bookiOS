@@ -224,6 +224,141 @@ pub extern "C" fn idared_set_host_orientation(callback: HostOrientationFn) {
     let _ = HOST_ORIENTATION.set(callback);
 }
 
+#[cfg(target_os = "ios")]
+pub type GameDisplayFn = unsafe extern "C" fn(*const std::ffi::c_void, f64, f64, f64, f64, i32) -> i32;
+#[cfg(target_os = "ios")]
+static GAME_DISPLAY: OnceLock<GameDisplayFn> = OnceLock::new();
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn idared_set_game_display(callback: GameDisplayFn) {
+    let _ = GAME_DISPLAY.set(callback);
+}
+
+#[derive(Default)]
+struct FramePacing {
+    // Completed guest scheduler budgets, not host CPU time or instructions.
+    guest_quanta: u64,
+    last: Option<Instant>,
+    elapsed: Duration,
+    intervals: u32,
+    live: Option<i32>,
+    span: Duration,
+    count: u32,
+    longest: Duration,
+    slow: u32,
+}
+
+impl FramePacing {
+    fn quantum(&mut self) {
+        self.guest_quanta = self.guest_quanta.saturating_add(1);
+    }
+
+    fn presented(&mut self, now: Instant, trace: bool) {
+        let Some(last) = self.last.replace(now) else {
+            // Exclude work before the first frame from gameplay intervals.
+            self.guest_quanta = 0;
+            return;
+        };
+        let gap = now.saturating_duration_since(last);
+        self.elapsed += gap;
+        self.intervals += 1;
+        if self.elapsed >= Duration::from_millis(500) {
+            self.live = Some((self.intervals as f64 / self.elapsed.as_secs_f64()).round() as i32);
+            self.elapsed = Duration::ZERO;
+            self.intervals = 0;
+        }
+        self.span += gap;
+        self.count += 1;
+        self.longest = self.longest.max(gap);
+        self.slow += u32::from(gap > Duration::from_millis(50));
+        if self.span >= Duration::from_secs(5) {
+            if trace {
+                echo!("game-pacing process_ms={:.0} span_ms={} fps={:.1} max_gap_ms={:.1} gaps_over_50ms={} intervals={} guest_quanta={}",
+                    crate::performance_process_elapsed_ms(), self.span.as_millis(),
+                    self.count as f64 / self.span.as_secs_f64(),
+                    self.longest.as_secs_f64() * 1000.0, self.slow, self.count, self.guest_quanta);
+                // The Windows recorder consumes the same counters separately.
+                #[cfg(target_os = "ios")]
+                {
+                    let ((starts, callbacks, signal, peak), [player, queue, direct, system, zero, positive]) =
+                        crate::audio::openal::meter::snapshot();
+                    let rms = crate::audio::openal::meter::rms().unwrap_or(-1.0);
+                    let (blocks, stale) = crate::audio::openal::meter::refills();
+                    echo!("game-audio starts={starts} callbacks={callbacks} signal={signal} peak={peak:.5} player={player} queue={queue} direct={direct} system={system} zero_gain={zero} positive_gain={positive} rms={rms:.6} unit_blocks={blocks} drained_pending={stale}");
+                }
+            }
+            self.span = Duration::ZERO;
+            self.count = 0;
+            self.longest = Duration::ZERO;
+            self.slow = 0;
+            self.guest_quanta = 0;
+        }
+    }
+
+    // Keep the outstanding wait separate from completed frame intervals.
+    // No first frame is different from one frame followed by a stall.
+    fn final_sample(&self, now: Instant) -> (bool, u128, u32, u128, u128, u32) {
+        let wait = self.last.map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
+        (self.last.is_some(), wait.as_millis(), self.count, self.span.as_millis(),
+            self.longest.as_millis(), self.slow)
+    }
+
+    #[cfg(any(target_os = "ios", test))]
+    fn reading(&self, now: Instant) -> i32 {
+        if self.last.is_some_and(|last| now.saturating_duration_since(last) >= Duration::from_secs(1)) {
+            return 0;
+        }
+        self.live.unwrap_or(-1)
+    }
+}
+
+#[test]
+fn window_pacing_exit_distinguishes_wait_from_completed_frames() {
+    let mut p = FramePacing::default();
+    let t = Instant::now();
+    assert_eq!(p.final_sample(t), (false, 0, 0, 0, 0, 0));
+    p.presented(t, false);
+    let end = t + Duration::from_secs(9);
+    assert_eq!(p.final_sample(end), (true, 9000, 0, 0, 0, 0));
+    p.presented(t + Duration::from_millis(80), false);
+    assert_eq!(p.final_sample(end), (true, 8920, 1, 80, 80, 1));
+    p.presented(t + Duration::from_secs(6), false);
+    assert_eq!(p.final_sample(end), (true, 3000, 0, 0, 0, 0));
+}
+
+#[test]
+fn window_pacing_counts_guest_budgets_only_in_current_window() {
+    let mut p = FramePacing::default();
+    let t = Instant::now();
+    p.quantum();
+    p.presented(t, false);
+    assert_eq!(p.guest_quanta, 0);
+    p.quantum();
+    p.quantum();
+    p.presented(t + Duration::from_secs(1), false);
+    assert_eq!((p.guest_quanta, p.count), (2, 1));
+    p.presented(t + Duration::from_secs(5), false);
+    assert_eq!((p.guest_quanta, p.count), (0, 0));
+}
+
+#[test]
+fn window_pacing_tracks_completed_intervals() {
+    let mut p = FramePacing::default();
+    let t = Instant::now();
+    for i in 0..=30 {
+        p.presented(t + Duration::from_secs_f64(i as f64 / 60.0), false);
+    }
+    assert_eq!(p.reading(t + Duration::from_millis(500)), 60);
+    for i in 1..=6 {
+        p.presented(t + Duration::from_secs_f64(0.5 + i as f64 / 12.0), false);
+    }
+    assert_eq!(p.reading(t + Duration::from_secs(1)), 12);
+    assert_eq!(p.slow, 6);
+    assert_eq!(p.reading(t + Duration::from_secs(2)), 0);
+    p.presented(t + Duration::from_secs(6), false);
+    assert_eq!(p.count, 0);
+}
+
 /// Update the SDL orientation mask and ask the iOS scene to rotate.
 fn set_sdl2_orientation(orientation: DeviceOrientation) {
     // Despite the name, this hint works on Android too.
@@ -256,6 +391,8 @@ fn set_sdl2_orientation(orientation: DeviceOrientation) {
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum FingerId {
+    #[cfg(windows)]
+    Pilot(u8),
     Mouse,
     Touch(i64),
     VirtualCursor,
@@ -366,8 +503,6 @@ fn point_is_in_viewport((x, y): Coords, (vx, vy, vw, vh): (u32, u32, u32, u32)) 
 /// Its later movement and release are the button's too, not the app's.
 struct HomeButtonPress {
     finger_id: i64,
-    /// A [Event::HomeButton] has been queued for it.
-    triggered: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -375,6 +510,42 @@ enum TouchKind {
     Down,
     Move,
     Up,
+}
+
+// Compare physical contact timing with UIKit delivery without logging host
+// identifiers or positions. SDL timestamps are milliseconds modulo 2^32.
+#[derive(Default)]
+struct ContactTrace {
+    starts: u8,
+    active: HashMap<FingerId, (u8, u32, u32)>,
+}
+
+impl ContactTrace {
+    fn observe(&mut self, finger: FingerId, kind: TouchKind, ms: u32) -> Option<(u8, u32, u32)> {
+        match kind {
+            TouchKind::Down if self.starts < 64 && !self.active.contains_key(&finger) => {
+                self.starts += 1;
+                self.active.insert(finger, (self.starts, ms, 0));
+            }
+            TouchKind::Move | TouchKind::Down => {
+                if let Some((_, _, moves)) = self.active.get_mut(&finger) {
+                    *moves = moves.saturating_add(1);
+                }
+            }
+            TouchKind::Up => {
+                let (seq, start, moves) = self.active.remove(&finger)?;
+                return Some((seq, ms.wrapping_sub(start), moves));
+            }
+        }
+        None
+    }
+
+    fn record(&mut self, finger: FingerId, kind: TouchKind, ms: u32) {
+        if let Some((contact, duration, moves)) = self.observe(finger, kind, ms) {
+            log!("touch-source contact={contact} sdl_ms={duration} moves={moves} process_ms={:.1}",
+                crate::performance_process_elapsed_ms());
+        }
+    }
 }
 
 struct DpadState {
@@ -466,12 +637,89 @@ fn surface_from_image(image: &Image) -> Surface<'_> {
     surface
 }
 
+/// Host-side escape for a guest that yields CPU time but never drains UIKit.
+/// A single Home request always waits for normal termination and saving.
+#[derive(Default)]
+struct PendingHome {
+    first: Option<Instant>,
+    repeated: bool,
+}
+
+impl PendingHome {
+    fn request(&mut self, now: Instant) {
+        let first = *self.first.get_or_insert(now);
+        self.repeated |= now.saturating_duration_since(first) >= Duration::from_secs(1);
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.repeated && self.first.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(5))
+    }
+
+    fn suspend(&mut self) {
+        // Time outside the app must not turn a pending save into an exit.
+        self.repeated = false;
+        self.first = None;
+    }
+
+    fn delivered(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[test]
+fn home_quick_tap_survives_a_single_poll_without_repeating_on_hold() {
+    let mut press = None;
+    let mut tapped = false;
+    let handle = |press: &mut Option<HomeButtonPress>, tap: &mut bool, kind, finger, point| {
+        Window::handle_home_button_touch(
+            Some((20.0, 80.0, 16.0)), (40, 0, 320, 480), press, tap, kind, finger, point,
+        )
+    };
+    let home = (20.0, 80.0);
+    // Even within the expanded target, guest touches belong to the guest.
+    assert!(!handle(&mut press, &mut tapped, TouchKind::Down, 1, (41.0, 80.0)));
+    assert!(!tapped);
+    assert!(handle(&mut press, &mut tapped, TouchKind::Down, 2, home));
+    assert!(handle(&mut press, &mut tapped, TouchKind::Up, 2, home));
+    assert!(press.is_none() && tapped);
+    assert!(handle(&mut press, &mut tapped, TouchKind::Down, 3, home));
+    tapped = false; // next poll
+    assert!(!handle(&mut press, &mut tapped, TouchKind::Up, 1, home));
+    assert!(handle(&mut press, &mut tapped, TouchKind::Move, 3, home));
+    assert!(handle(&mut press, &mut tapped, TouchKind::Up, 3, home));
+    assert!(!tapped && press.is_none());
+}
+
+#[test]
+fn phase59_queued_home_requires_distinct_requests_and_grace() {
+    let mut pending = PendingHome::default();
+    let t = Instant::now();
+    let at = |n| t + Duration::from_millis(n);
+    pending.request(t);
+    assert!(!pending.expired(at(60000)));
+    pending.request(at(80));
+    assert!(!pending.expired(at(5000)));
+    pending.request(at(1200));
+    assert!(!pending.expired(at(4999)));
+    pending.request(at(4500));
+    assert!(pending.expired(at(5000)));
+    pending.delivered();
+    assert!(!pending.expired(at(9000)));
+    pending.request(at(9100));
+    pending.request(at(11000));
+    pending.suspend();
+    assert!(!pending.expired(at(18000)));
+    pending.request(at(19000));
+    assert!(!pending.expired(at(20000)));
+}
+
 pub struct Window {
     _sdl_ctx: sdl2::Sdl,
     video_ctx: sdl2::VideoSubsystem,
     window: sdl2::video::Window,
     event_pump: sdl2::EventPump,
     event_queue: VecDeque<Event>,
+    pending_home: PendingHome,
     last_polled: Instant,
     /// Separate queue for extremely high-priority events (e.g. app about to
     /// terminate).
@@ -488,6 +736,12 @@ pub struct Window {
     internal_gl_ins: Option<Box<dyn GLESContext>>,
     internal_drawable: Option<u32>,
     display_budget: u8,
+    pacing: FramePacing,
+    pacing_trace: bool,
+    #[cfg(target_os = "ios")]
+    last_display_update: Option<Instant>,
+    launch_trace_budget: u8,
+    launch_trace_last: Option<&'static str>,
     focus_budget: u8,
     display_geometry: Option<((u32, u32), (u32, u32))>,
     display_route: Option<bool>,
@@ -533,6 +787,7 @@ pub struct Window {
     /// may subsequently move into a letterbox bar and remains captured at the
     /// guest edge, just like a finger reaching an original device's edge.
     active_direct_touches: HashSet<FingerId>,
+    contact_trace: ContactTrace,
     /// Whether or not we are on the "main" environment stack (rather than
     /// a coroutine stack). Checked in various functions to make sure that
     /// certain SDL functions (that call JNI functions) are on the main
@@ -555,6 +810,19 @@ const HOME_BUTTON_MIN_RADIUS: f32 = 12.0;
 const HOME_BUTTON_BAR_RATIO: f32 = 0.35;
 
 impl Window {
+    // Timestamp completed swaps. An EAGL submit may be composited later, and
+    // a new orientation can cause the launch image to be submitted again.
+    fn trace_launch_swap(&mut self, stage: &'static str) {
+        if self.launch_trace_budget == 0 || self.launch_trace_last == Some(stage) {
+            return;
+        }
+        self.launch_trace_budget -= 1;
+        self.launch_trace_last = Some(stage);
+        echo!("launch-swap stage={} process_ms={:.3} orientation={:?} image={:?}",
+            stage, crate::performance_process_elapsed_ms(), self.device_orientation,
+            self.splash_image.as_ref().map(|image| image.dimensions()));
+    }
+
     /// Read window state only. Never switch contexts or sample the guest GL error.
     pub(crate) fn note_display(&mut self, stage: &str, direct: Option<bool>) {
         if self.display_budget == 0 {
@@ -655,12 +923,15 @@ impl Window {
                 device_orientation,
                 scale_hack,
             );
-            let window = video_ctx
-                .window(title, width, height)
-                .position_centered()
-                .opengl()
-                .build()
-                .unwrap();
+            #[cfg(windows)]
+            let (width,height) = crate::marks::client_size(width,height);
+            let mut builder = video_ctx.window(title, width, height);
+            builder.position_centered();
+            let window = builder.opengl().build().unwrap();
+            #[cfg(target_os = "windows")]
+            if crate::phase1::automated() {
+                log!("replay placement created {:?} size {:?}", window.position(), window.size());
+            }
             window
         };
 
@@ -702,6 +973,7 @@ impl Window {
             window,
             event_pump,
             event_queue: VecDeque::new(),
+            pending_home: PendingHome::default(),
             last_polled: Instant::now() - Duration::from_secs(1),
             high_priority_event: None,
             enable_event_polling: true,
@@ -714,6 +986,12 @@ impl Window {
             internal_gl_ins: None,
             internal_drawable: None,
             display_budget: if options.display_trace { 48 } else { 0 },
+            pacing: FramePacing::default(),
+            pacing_trace: options.display_trace,
+            #[cfg(target_os = "ios")]
+            last_display_update: None,
+            launch_trace_budget: if options.display_trace { 16 } else { 0 },
+            launch_trace_last: None,
             focus_budget: if options.display_trace { 36 } else { 0 },
             display_geometry: None,
             display_route: None,
@@ -750,6 +1028,7 @@ impl Window {
             #[cfg(target_os = "ios")]
             native_home_button_target: std::ptr::null_mut(),
             active_direct_touches: HashSet::new(),
+            contact_trace: ContactTrace::default(),
             on_main_stack: true,
         };
 
@@ -797,6 +1076,8 @@ impl Window {
             return;
         }
         self.last_polled = now;
+        #[cfg(windows)]
+        crate::marks::update(self.window.raw());
         self.note_display("poll", None);
 
         #[cfg(target_os = "ios")]
@@ -804,12 +1085,14 @@ impl Window {
             self.update_native_home_button();
             if NATIVE_HOME_BUTTON_TAPPED.swap(false, Ordering::AcqRel) {
                 echo!("Native on-screen Home button touched, HomeButton event queued.");
+                self.pending_home.request(now);
                 self.event_queue.push_back(Event::HomeButton);
             }
         }
 
         fn transform_virt_accel_coords(window: &Window, (in_x, in_y): (i32, i32)) -> (f32, f32) {
-            let (_, _, vw, vh) = window.viewport();
+            let (vx, vy, vw, vh) = window.viewport();
+            let (in_x, in_y) = (in_x-vx as i32, in_y-vy as i32);
             let out_x = ((in_x as f32 / vw as f32) * 2.0 - 1.0).clamp(-1.0, 1.0);
             let out_y = ((in_y as f32 / vh as f32) * 2.0 - 1.0).clamp(-1.0, 1.0);
             (out_x, out_y)
@@ -837,6 +1120,9 @@ impl Window {
         }
 
         let mut controller_updated = false;
+        // A slow guest can leave both edges of a short tap in one poll.
+        // Remember the request separately from the current visual press.
+        let mut home_tapped = false;
         // event_pump doesn't have a method to peek on events
         // so, we keep track of an unconsumed one from a previous loop iteration
         // FIXME: use peek_event() from even_subsystem
@@ -1077,6 +1363,8 @@ impl Window {
                 E::AppWillEnterBackground { .. } => {
                     log!("Received app-will-resign-active event.");
                     assert!(self.high_priority_event.is_none());
+                    self.pending_home.suspend();
+                    self.home_button_press = None;
                     self.high_priority_event = Some(Event::AppWillResignActive);
                     // For some reason, if we don't pause event polling, we will
                     // never finish handling the event.
@@ -1123,6 +1411,7 @@ impl Window {
                         self.home_button_geometry(),
                         self.viewport(),
                         &mut self.home_button_press,
+                        &mut home_tapped,
                         kind,
                         finger_id,
                         abs_coords,
@@ -1147,6 +1436,9 @@ impl Window {
                                 continue;
                             }
                         }
+                    }
+                    if options.display_trace {
+                        self.contact_trace.record(direct_id, kind, timestamp);
                     }
                     log_dbg!("Starting multi-touch for {:?}", event);
                     // To implement multi-touch we accumulate here same touch
@@ -1190,6 +1482,7 @@ impl Window {
                                     self.home_button_geometry(),
                                     self.viewport(),
                                     &mut self.home_button_press,
+                                    &mut home_tapped,
                                     kind,
                                     finger_id,
                                     abs_coords,
@@ -1216,6 +1509,9 @@ impl Window {
                                     }
                                 }
                                 let coords = transform_input_coords(self, abs_coords, false);
+                                if options.display_trace {
+                                    self.contact_trace.record(direct_id, kind, timestamp);
+                                }
                                 map.insert(FingerId::Touch(finger_id), coords);
                             }
                             E::MultiGesture { timestamp, .. } if timestamp == curr_timestamp => {
@@ -1240,6 +1536,9 @@ impl Window {
                         _ => unreachable!(),
                     }
                 }
+                #[cfg(windows)]
+                E::KeyDown { scancode: Some(code), repeat: false, .. }
+                    if crate::marks::key(code) => continue,
                 E::KeyDown {
                     keycode: Some(sdl2::keyboard::Keycode::F12),
                     ..
@@ -1254,6 +1553,7 @@ impl Window {
                     ..
                 } => {
                     echo!("Esc pressed, HomeButton event queued.");
+                    if matches!(event, E::KeyDown { repeat: false, .. }) { self.pending_home.request(now); }
                     Event::HomeButton
                 }
                 E::KeyDown {
@@ -1261,6 +1561,7 @@ impl Window {
                     ..
                 } => {
                     echo!("Back button pressed, HomeButton event queued.");
+                    if matches!(event, E::KeyDown { repeat: false, .. }) { self.pending_home.request(now); }
                     Event::HomeButton
                 }
                 E::KeyDown {
@@ -1285,12 +1586,10 @@ impl Window {
             })
         }
 
-        if let Some(press) = &mut self.home_button_press {
-            if !press.triggered {
-                press.triggered = true;
-                echo!("On-screen Home button touched, HomeButton event queued.");
-                self.event_queue.push_back(Event::HomeButton);
-            }
+        if home_tapped && self.enable_event_polling {
+            echo!("On-screen Home button touched, HomeButton event queued.");
+            self.pending_home.request(now);
+            self.event_queue.push_back(Event::HomeButton);
         }
 
         if let Some(since) = self.controller_back_held_since {
@@ -1298,10 +1597,22 @@ impl Window {
                 // Only once per hold.
                 self.controller_back_held_since = None;
                 echo!("Controller Back button held, HomeButton event queued.");
+                self.pending_home.request(now);
                 self.event_queue.push_back(Event::HomeButton);
             }
         }
 
+        #[cfg(windows)]
+        if crate::pilot_keys::enabled() {
+            let keys = self.event_pump.keyboard_state();
+            let focus = crate::marks::game_focus(unsafe { sdl2_sys::SDL_GetKeyboardFocus() == self.window.raw() });
+            let (vx,vy,w,h)=self.viewport();
+            let events=crate::pilot_keys::poll(&keys,focus,w>h,|(x,y)|{
+                transform_input_coords(self,(vx as f32+x*w as f32/480.,vy as f32+y*h as f32/320.),false)
+            });
+            if !events.is_empty() || crate::pilot_keys::tilt().is_some(){crate::phase1::manual_keys();}
+            self.event_queue.extend(events);
+        }
         if controller_updated {
             let (new_x, new_y, pressed, pressed_changed, moved) =
                 self.update_virtual_cursor(options);
@@ -1440,6 +1751,25 @@ impl Window {
         if !self.on_screen_home_button {
             return;
         }
+        if let Some(update) = GAME_DISPLAY.get() {
+            let now = Instant::now();
+            if self.last_display_update.map_or(true, |t| now.duration_since(t) >= Duration::from_millis(250)) {
+                self.last_display_update = Some(now);
+                let (x, y, w, h) = self.viewport();
+                let (dw, dh) = self.window.drawable_size();
+                let (sw, sh) = self.window.size();
+                if dw > 0 && dh > 0 && sw > 0 && sh > 0 {
+                    let sx = sw as f64 / dw as f64;
+                    let sy = sh as f64 / dh as f64;
+                    let host = self.get_sys_wm_info_ios()._window;
+                    let awake = update(host, x as f64 * sx, y as f64 * sy,
+                        w as f64 * sx, h as f64 * sy, self.pacing.reading(now));
+                    if awake != 0 && self.video_ctx.is_screen_saver_enabled() {
+                        self.video_ctx.disable_screen_saver();
+                    }
+                }
+            }
+        }
         self.ensure_native_home_button();
         let button = self.native_home_button;
         if button.is_null() {
@@ -1572,6 +1902,7 @@ impl Window {
         geometry: Option<(f32, f32, f32)>,
         (vx, vy, vw, vh): (u32, u32, u32, u32),
         home_button_press: &mut Option<HomeButtonPress>,
+        home_tapped: &mut bool,
         kind: TouchKind,
         finger_id: i64,
         (x, y): (f32, f32),
@@ -1599,10 +1930,8 @@ impl Window {
             TouchKind::Down
                 if home_button_press.is_none() && outside_app && distance <= radius * 2.5 =>
             {
-                *home_button_press = Some(HomeButtonPress {
-                    finger_id,
-                    triggered: false,
-                });
+                *home_button_press = Some(HomeButtonPress { finger_id });
+                *home_tapped = true;
                 true
             }
             TouchKind::Move => home_button_press
@@ -1626,9 +1955,16 @@ impl Window {
     /// Pop an event from the queue (in FIFO order, except for high priority
     /// events)
     pub fn pop_event(&mut self) -> Option<Event> {
-        self.high_priority_event
-            .take()
-            .or_else(|| self.event_queue.pop_front())
+        let event = self.high_priority_event.take().or_else(|| self.event_queue.pop_front());
+        if matches!(event, Some(Event::HomeButton)) {
+            self.pending_home.delivered();
+        }
+        event
+    }
+
+    pub(crate) fn unhandled_home_expired(&self) -> bool {
+        self.enable_event_polling && self.high_priority_event.is_none() && self.pending_home.repeated
+            && self.pending_home.expired(Instant::now())
     }
 
     /// Wait for an inactive host application to return. This runs on the host
@@ -1750,6 +2086,8 @@ impl Window {
             (x, y)
         };
 
+        #[cfg(windows)]
+        let (x, y) = crate::phase1::replay_tilt().or_else(crate::pilot_keys::tilt).unwrap_or((x, y));
         // Correct for window rotation
         let [x, y] = self.rotation_matrix().inverse().unwrap().transform([x, y]);
         let (x, y) = (x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0)); // just in case
@@ -1991,10 +2329,14 @@ impl Window {
     }
 
     fn display_splash(&mut self) {
+        #[cfg(windows)]
+        if crate::phase1::automated() { log!("p25 splash hosted begin"); }
         assert!(self.splash_image.is_some());
 
+        // A newly allocated or resized back buffer has no guest content.
+        // Publish only the completed artwork, including on rotation.
         self.rebind_framebuffer();
-        self.swap_surface();
+        self.trace_launch_swap("art-begin");
 
         // A bare negative texture coordinate clamps to the edge and
         // stretches one row or column across the whole launch image.
@@ -2059,6 +2401,8 @@ impl Window {
                 gles11::CLAMP_TO_EDGE as _,
             );
 
+            #[cfg(windows)]
+            if crate::phase1::automated() { log!("p25 splash submit {width}x{height}"); }
             present_frame(
                 gl_ctx.as_mut(),
                 viewport,
@@ -2072,6 +2416,7 @@ impl Window {
         };
 
         self.swap_surface();
+        self.trace_launch_swap("art");
 
         // hold onto GL context so the image doesn't disappear, and hold
         // onto image so we can rotate later if necessary
@@ -2083,6 +2428,32 @@ impl Window {
         // Both direct and composited output end the launch-only exception.
         self.startup_art = None;
         self.swap_surface();
+    }
+
+    pub(crate) fn record_guest_quantum(&mut self) {
+        if self.pacing_trace { self.pacing.quantum(); }
+    }
+
+    pub(crate) fn trace_game_end(&self) {
+        if !self.pacing_trace { return; }
+        let (seen, wait, intervals, span, longest, slow) = self.pacing.final_sample(Instant::now());
+        echo_no_panic!("game-pacing-end process_ms={:.0} seen={seen} since_last_ms={wait} intervals={intervals} span_ms={span} max_gap_ms={longest} gaps_over_50ms={slow} guest_quanta={guest_quanta}",
+            crate::performance_process_elapsed_ms(), guest_quanta=self.pacing.guest_quanta);
+        // Windows owns a separate recorder. Never consume its counters.
+        #[cfg(target_os = "ios")]
+        {
+            let ((starts, callbacks, signal, peak), [player, queue, direct, system, zero, positive]) =
+                crate::audio::openal::meter::snapshot();
+            let rms = crate::audio::openal::meter::rms().unwrap_or(-1.0);
+            let (blocks, stale) = crate::audio::openal::meter::refills();
+            echo_no_panic!("game-audio-end starts={starts} callbacks={callbacks} signal={signal} peak={peak:.5} player={player} queue={queue} direct={direct} system={system} zero_gain={zero} positive_gain={positive} rms={rms:.6} unit_blocks={blocks} drained_pending={stale}");
+        }
+    }
+
+    pub(crate) fn swap_game_frame(&mut self, direct: bool) {
+        self.swap_window();
+        self.pacing.presented(Instant::now(), self.pacing_trace);
+        self.trace_launch_swap(if direct { "direct" } else { "composite" });
     }
 
     fn swap_surface(&mut self) {
@@ -2195,7 +2566,15 @@ impl Window {
                 self.viewport_y_offset = self.max_height - height;
             }
 
+            #[cfg(windows)]
+            let (width,height) = crate::marks::client_size(width,height);
             self.window.set_size(width, height).unwrap();
+            #[cfg(target_os = "windows")]
+            if crate::phase1::automated() {
+                use sdl2::video::WindowPos::Centered;
+                self.window.set_position(Centered, Centered);
+                log!("replay placement rotated {:?} size {:?}",self.window.position(),self.window.size());
+            }
         }
 
         if Self::rotatable_fullscreen() {
@@ -2265,6 +2644,9 @@ impl Window {
             self.scale_hack,
         );
         if !self.fullscreen && !Self::rotatable_fullscreen() {
+            #[cfg(windows)]
+            return crate::marks::input_rect(app_width,app_height);
+            #[cfg(not(windows))]
             return (0, 0, app_width, app_height);
         }
 
@@ -2313,6 +2695,10 @@ impl Window {
     pub fn gl_viewport(&self) -> (u32, u32, u32, u32) {
         let (x, y, width, height) = self.viewport();
         if !self.fullscreen && !Self::rotatable_fullscreen() {
+            // GL measures from the bottom. Only pointer coordinates include the header.
+            #[cfg(windows)]
+            return (x, 0, width, height);
+            #[cfg(not(windows))]
             return (x, y, width, height);
         }
         let (_, drawable_height) = self.window.drawable_size();
@@ -2433,12 +2819,16 @@ impl Window {
     }
 
     pub fn start_text_input(&self) {
+        #[cfg(windows)]
+        crate::pilot_keys::text(true);
         assert!(self.on_main_stack);
         unsafe {
             sdl2_sys::SDL_StartTextInput();
         }
     }
     pub fn stop_text_input(&self) {
+        #[cfg(windows)]
+        crate::pilot_keys::text(false);
         assert!(self.on_main_stack);
         unsafe {
             sdl2_sys::SDL_StopTextInput();
@@ -2463,6 +2853,20 @@ impl Drop for Window {
             }
             let send: unsafe extern "C" fn(HostObjcId, HostObjcId) =
                 std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            // Retire keyboard observers before SDL frees this window, even
+            // when startup failed before the first display update.
+            if let Some(update) = GAME_DISPLAY.get() {
+                let host = self.get_sys_wm_info_ios()._window;
+                update(host, 0.0, 0.0, 0.0, 0.0, -2);
+                if sdl2_sys::SDL_GetKeyboardFocus() == self.window.raw()
+                    && sdl2_sys::SDL_IsTextInputActive() == sdl2_sys::SDL_bool::SDL_TRUE
+                {
+                    sdl2_sys::SDL_StopTextInput();
+                }
+            }
+            if self.last_display_update.is_some() {
+                self.video_ctx.enable_screen_saver();
+            }
             if !self.native_home_button.is_null() {
                 send(
                     self.native_home_button,
@@ -2660,6 +3064,12 @@ fn open_url_host_ios(url: &str) -> Result<(), String> {
 }
 
 pub fn open_url(env: &mut Environment, url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    if crate::phase1::automated() {
+        // A replay must never launch a browser, store, or custom URL handler.
+        return Err("blocked by the isolated Windows pilot".into());
+    }
+
     #[cfg(target_os = "ios")]
     {
         env.on_parent_stack_in_coroutine(|_, _| open_url_host_ios(url))
@@ -2728,6 +3138,9 @@ pub enum PickerReturnReason {
     FailedLaunch = 3,
     GuestExit = 4,
     ExternalUrl = 5,
+    UnhandledHome = 6,
+    TerminationError = 7,
+    TerminationTimeout = 8,
 }
 
 impl PickerReturnReason {
@@ -2739,6 +3152,9 @@ impl PickerReturnReason {
             Self::FailedLaunch => "failed-launch",
             Self::GuestExit => "guest-exit",
             Self::ExternalUrl => "external-url",
+            Self::UnhandledHome => "unhandled-home",
+            Self::TerminationError => "termination-error",
+            Self::TerminationTimeout => "termination-timeout",
         }
     }
 }
@@ -2760,6 +3176,9 @@ pub fn take_picker_return_reason() -> PickerReturnReason {
         3 => PickerReturnReason::FailedLaunch,
         4 => PickerReturnReason::GuestExit,
         5 => PickerReturnReason::ExternalUrl,
+        6 => PickerReturnReason::UnhandledHome,
+        7 => PickerReturnReason::TerminationError,
+        8 => PickerReturnReason::TerminationTimeout,
         _ => PickerReturnReason::Other,
     }
 }
@@ -2901,6 +3320,26 @@ mod tests {
         assert_eq!(clamp_to_viewport((400.0, 19.0), viewport), (400.0, 20.0));
         assert_eq!(clamp_to_viewport((400.0, 501.0), viewport), (400.0, 500.0));
         assert_eq!(clamp_to_viewport((450.0, 250.0), viewport), (450.0, 250.0));
+    }
+
+    #[test]
+    fn touch_source_tracks_overlapping_contacts_across_sdl_clock_wrap() {
+        use super::{ContactTrace, FingerId, TouchKind::*};
+        let mut trace = ContactTrace::default();
+        let a = FingerId::Touch(1);
+        let b = FingerId::Touch(2);
+        assert_eq!(trace.observe(a, Down, u32::MAX - 9), None);
+        assert_eq!(trace.observe(b, Down, 0), None);
+        assert_eq!(trace.observe(a, Down, 3), None);
+        assert_eq!(trace.observe(a, Move, 5), None);
+        assert_eq!(trace.observe(b, Up, 15), Some((2, 15, 0)));
+        assert_eq!(trace.observe(a, Up, 4290), Some((1, 4300, 2)));
+        trace.starts = 63;
+        assert_eq!(trace.observe(a, Down, 5000), None);
+        assert_eq!(trace.observe(b, Down, 5001), None);
+        assert_eq!(trace.observe(b, Up, 5010), None);
+        assert_eq!(trace.observe(a, Up, 5020), Some((64, 20, 0)));
+        assert!(trace.active.is_empty());
     }
 
     #[test]

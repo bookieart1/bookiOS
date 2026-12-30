@@ -28,6 +28,87 @@ pub const UITouchPhaseEnded: UITouchPhase = 3;
 pub struct State {
     pub(super) current_touches: HashMap<FingerId, id>,
     implode_coordinate_events: u8,
+    holds: HoldTrace,
+}
+
+#[derive(Default)]
+struct HoldTrace {
+    started: u8,
+    active: HashMap<id, Hold>,
+}
+
+struct Hold {
+    sequence: u8,
+    start: std::time::Instant,
+    origin: (f32, f32),
+    moves: u32,
+    max_distance: f32,
+}
+
+impl HoldTrace {
+    fn begin(&mut self, touch: id, point: (f32, f32)) -> Option<u8> {
+        if self.started >= 64 { return None; }
+        self.started += 1;
+        self.active.insert(touch, Hold {
+            sequence: self.started, start: std::time::Instant::now(),
+            origin: point, moves: 0, max_distance: 0.0,
+        });
+        Some(self.started)
+    }
+
+    fn moved(&mut self, touch: id, point: (f32, f32)) {
+        if let Some(hold) = self.active.get_mut(&touch) {
+            hold.moves = hold.moves.saturating_add(1);
+            let distance = (point.0 - hold.origin.0).hypot(point.1 - hold.origin.1);
+            hold.max_distance = hold.max_distance.max(distance);
+        }
+    }
+}
+
+// Only log elapsed time, routing and movement size. No raw finger IDs,
+// typed text, or absolute touch positions. Times refer to UIKit dispatch.
+pub(crate) fn trace_delivery(env: &mut Environment, action: &str, touch: id, view: id, x: f32, y: f32) {
+    if !env.options.display_trace { return; }
+    let state = &mut env.framework_state.uikit.ui_touch;
+    match action {
+        "began-delivered" | "began-rejected-existing" | "began-rejected-exclusive" | "began-without-view" => {
+            if let Some(seq) = state.holds.begin(touch, (x,y)) {
+                let class = crate::objc::ObjC::try_read_isa(view, &env.mem)
+                    .and_then(|c| env.objc.try_get_class_name(c)).unwrap_or("none");
+                log!("touch-route seq={seq} action={action} target={class} active={} process_ms={:.1}",
+                    state.current_touches.len(), crate::performance_process_elapsed_ms());
+            }
+        }
+        "moved-delivered" | "moved-without-view" => state.holds.moved(touch, (x,y)),
+        "ended-delivered" | "ended-without-view" => {
+            if let Some(hold) = state.holds.active.remove(&touch) {
+                log!("touch-route seq={} action={action} held_ms={} moves={} max_points={:.1} active={}",
+                    hold.sequence, hold.start.elapsed().as_millis(), hold.moves, hold.max_distance,
+                    state.current_touches.len());
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn hold_trace_keeps_simultaneous_paths_separate_and_caps_output() {
+    let mut trace = HoldTrace::default();
+    let a = id::from_bits(1);
+    let b = id::from_bits(2);
+    assert_eq!(trace.begin(a, (1., 1.)), Some(1));
+    assert_eq!(trace.begin(b, (8., 9.)), Some(2));
+    trace.moved(a, (4., 5.));
+    trace.moved(a, (1., 1.));
+    assert_eq!(trace.active[&a].max_distance, 5.);
+    assert_eq!(trace.active.remove(&b).unwrap().moves, 0);
+    assert_eq!(trace.active.remove(&a).unwrap().moves, 2);
+    for _ in 2..64 {
+        assert!(trace.begin(a, (0., 0.)).is_some());
+        trace.active.remove(&a);
+    }
+    assert_eq!(trace.begin(b, (0., 0.)), None);
+    assert!(trace.active.is_empty());
 }
 
 pub(super) struct UITouchHostObject {
@@ -69,6 +150,13 @@ fn convert_touch_location(
     } else {
         msg![env; target_view convertPoint:screen_location fromView:nil]
     };
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 48 {
+            log!("touchspace28 screen={screen_location:?} window={location_in_window:?} target={target_view:?} local={converted:?}");
+        }
+    }
     (location_in_window, converted)
 }
 
@@ -187,6 +275,20 @@ pub fn handle_event(env: &mut Environment, event: Event) {
 }
 
 fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
+    // A repeated down is movement of the existing finger. Split before
+    // allocating new UITouches so map iteration order cannot discard a
+    // different finger that started in the same batch.
+    let current = &env.framework_state.uikit.ui_touch.current_touches;
+    if !current.is_empty() && map.keys().any(|finger| current.contains_key(finger)) {
+        let (moves, starts): (HashMap<_, _>, HashMap<_, _>) =
+            map.into_iter().partition(|(finger, _)| current.contains_key(finger));
+        handle_touches_move(env, moves);
+        if !starts.is_empty() {
+            handle_event(env, Event::TouchesDown(starts));
+        }
+        return;
+    }
+
     // Capture a few frames after user interaction. This is a bounded,
     // subsystem-wide diagnostic used to correlate visible GL corruption with
     // the exact state transition that triggered it.
@@ -213,19 +315,6 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
     autorelease(env, touches);
 
     for (finger_id, coords) in map {
-        let current_touches = &mut env.framework_state.uikit.ui_touch.current_touches;
-
-        if current_touches.contains_key(&finger_id) {
-            // this seems to happen only on the desktop with a single touch
-            assert_eq!(current_touches.len(), 1);
-            log!(
-                "Warning: New touch {:?} initiated but current touch did not end yet, treating as movement.",
-                finger_id
-            );
-            release(env, pool);
-            return handle_touches_move(env, HashMap::from([(finger_id, coords)]));
-        }
-
         log_dbg!("Finger {:?} touch down: {:?}", finger_id, coords);
 
         let location = CGPoint {
@@ -271,7 +360,7 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
         let _: () = msg![env; all_touches addObject:touch];
     }
 
-    let event = ui_event::new_event(env, all_touches);
+    let event = ui_event::new_event(env, all_touches, timestamp);
     autorelease(env, event);
 
     // views with existing touches (see isMultipleTouchEnabled check below)
@@ -317,12 +406,32 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
         };
 
         let view: id = msg![env; window hitTest:location_in_window withEvent:event];
+        #[cfg(windows)]
+        if crate::phase1::automated() && view != nil {
+            let class = crate::objc::ObjC::read_isa(view, &env.mem);
+            log!("replay hit {} at {:?}", env.objc.get_class_name(class), location_in_window);
+            if env.options.display_trace {
+                // A transient overlay can appear between presentation milestones.
+                thread_local! { static SAMPLES: std::cell::Cell<u16> = const {std::cell::Cell::new(0)}; }
+                SAMPLES.with(|n| {
+                    if n.get()<5 {
+                        n.set(n.get()+1);
+                        log!("Touch layer sample {}",n.get());
+                        crate::frameworks::core_animation::ca_eagl_layer::audit_layers(env,0);
+                    }
+                });
+            }
+            if view == window || env.objc.get_class_name(class) == "UIView" {
+                crate::frameworks::uikit::ui_view::log_bounded_view_hierarchy(env, "p28-replay");
+            }
+        }
         if env.options.display_trace && env.window.is_some() {
             let field = env.framework_state.uikit.ui_responder.first_responder.to_bits();
             let target = view.to_bits();
             env.on_parent_stack_in_coroutine(move |w, _| w.trace_text_focus("down", field, target));
         }
         if view == nil {
+            trace_delivery(env, "began-without-view", touch, nil, location.x, location.y);
             log!(
                 "Couldn't find a view for touch at {:?} in window {:?}, discarding",
                 location_in_window,
@@ -344,6 +453,26 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
                 location_in_window,
                 window,
             );
+        }
+
+        // Exclusive tracking belongs to one view within its window. A
+        // second finger on that view still follows its own multitouch policy.
+        let conflicts = env.framework_state.uikit.ui_touch.current_touches.values().any(|&other| {
+            let held = env.objc.borrow::<UITouchHostObject>(other);
+            held.view != nil && held.view != view && held.window == window
+                && (env.objc.borrow::<super::ui_view::UIViewHostObject>(held.view).exclusive_touch
+                    || env.objc.borrow::<super::ui_view::UIViewHostObject>(view).exclusive_touch)
+        });
+        if conflicts {
+            env.diagnostic_touch_event(
+                "began-rejected-exclusive",
+                touch,
+                view,
+                env.framework_state.uikit.ui_touch.current_touches.len(),
+                location.x,
+                location.y,
+            );
+            continue;
         }
 
         let is_multi_touch_enabled: bool = msg![env; view isMultipleTouchEnabled];
@@ -520,7 +649,7 @@ fn handle_touches_move(env: &mut Environment, map: HashMap<FingerId, Coords>) {
         let _: () = msg![env; all_touches addObject:touch];
     }
 
-    let event = ui_event::new_event(env, all_touches);
+    let event = ui_event::new_event(env, all_touches, timestamp);
     autorelease(env, event);
 
     for (view, touches) in view_touches {
@@ -629,7 +758,7 @@ fn handle_touches_up(env: &mut Environment, map: HashMap<FingerId, Coords>) {
         release(env, touch); // only owner now should be the NSSet
     }
 
-    let event = ui_event::new_event(env, all_touches);
+    let event = ui_event::new_event(env, all_touches, timestamp);
     autorelease(env, event);
 
     for (view, touches) in view_touches {
@@ -767,6 +896,46 @@ mod phase1_ownership {
         crate::frameworks::foundation::ns_autorelease_pool::phase1_depth(env)
     }
     #[test]
+    fn touch_pan_velocity_and_translation_follow_the_same_rotated_axes() {
+        use crate::frameworks::core_graphics::cg_affine_transform::CGAffineTransform;
+        let (mut e, _, v) = setup();
+        let env = &mut e;
+        let pan: id = msg_class![env; UIPanGestureRecognizer new];
+        () = msg![env; v addGestureRecognizer:pan];
+        let rotation = CGAffineTransform { a:0., b:1., c:-1., d:0., tx:5., ty:10. };
+        () = msg![env; v setTransform:rotation];
+        let at = |x| HashMap::from([(FingerId::Touch(9), (x,240.))]);
+        handle_event(env, Event::TouchesDown(at(160.)));
+        handle_event(env, Event::TouchesMove(at(192.)));
+        let screen: CGPoint = msg![env; pan velocityInView:nil];
+        let local: CGPoint = msg![env; pan velocityInView:v];
+        let delta: CGPoint = msg![env; pan translationInView:v];
+        assert!(screen.x > 0. && screen.y == 0.);
+        assert_eq!(delta, CGPoint { x:0., y:-32. });
+        assert!(local.x.abs() < 0.001 && (local.y + screen.x).abs() < screen.x * 0.0001);
+        handle_event(env, Event::TouchesUp(at(192.)));
+        release(env, pan);
+    }
+
+    #[test]
+    fn touch_pinch_velocity_uses_moving_sample_in_either_order() {
+        let (mut e, _, v) = setup();
+        let env = &mut e;
+        let pinch: id = msg_class![env; UIPinchGestureRecognizer new];
+        () = msg![env; v addGestureRecognizer:pinch];
+        let a = FingerId::Touch(17);
+        let b = FingerId::Touch(21);
+        handle_event(env, Event::TouchesDown(HashMap::from([(a,(80.,100.)),(b,(160.,100.))])));
+        for (finger,x) in [(b,200.),(a,40.)] {
+            handle_event(env, Event::TouchesMove(HashMap::from([(finger,(x,100.))])));
+            let velocity: f32 = msg![env; pinch velocity];
+            assert!(velocity.is_finite() && velocity > 0.);
+        }
+        handle_event(env, Event::TouchesUp(HashMap::from([(a,(40.,100.)),(b,(200.,100.))])));
+        release(env, pinch);
+    }
+
+    #[test]
     fn phase14_reordered_target_stays_live_until_retained_event_dies() {
         let (mut e, w, v) = setup();
         let env = &mut e;
@@ -782,13 +951,16 @@ mod phase1_ownership {
         let touch = env.framework_state.uikit.ui_touch.current_touches[&finger];
         let set: id = msg_class![env; NSMutableSet new];
         () = msg![env; set addObject:touch];
-        let event = ui_event::new_event(env, set);
+        let sample: NSTimeInterval = msg![env; touch timestamp];
+        let event = ui_event::new_event(env, set, sample);
         release(env, set);
         () = msg![env; w addSubview:v];
         let found: id = msg![env; w viewWithTag:42i32];
         assert_eq!(found, v);
         handle_event(env, Event::TouchesMove(at(105.0)));
         assert_eq!(env.framework_state.uikit.ui_touch.current_touches[&finger], touch);
+        let original: NSTimeInterval = msg![env; event timestamp];
+        assert_eq!(original, sample);
         let point: CGPoint = msg![env; touch locationInView:v];
         assert_eq!(point, CGPoint { x: 105.0, y: 35.0 });
         handle_event(env, Event::TouchesUp(at(105.0)));
@@ -823,7 +995,9 @@ mod phase1_ownership {
         env.objc.borrow_mut::<UITouchHostObject>(touch).view=v;
         let set:id=msg_class![env; NSMutableSet new];
         ()=msg![env;set addObject:touch];
-        let event=ui_event::new_event(env,set);
+        let event=ui_event::new_event(env,set,12.375);
+        let time: NSTimeInterval = msg![env; event timestamp];
+        assert_eq!(time, 12.375);
         release(env,set);
         let subset:id=msg![env;event touchesForView:v];
         let count:NSUInteger=msg![env;subset count];
@@ -930,6 +1104,76 @@ mod phase1_ownership {
             release(env,button);
             release(env,scroll);
         }
+    }
+
+    #[test]
+    fn exclusive_touch_keeps_ownership_until_release() {
+        let (mut e, w, v) = setup();
+        let env = &mut e;
+        let rect = CGRect {
+            origin: CGPoint { x: 160., y: 0. },
+            size: CGSize { width: 160., height: 480. },
+        };
+        let other: id = msg_class![env; UIView alloc];
+        let other: id = msg![env; other initWithFrame:rect];
+        () = msg![env; w addSubview:other];
+        env.options.display_trace = true;
+        let enabled: bool = msg![env; v isExclusiveTouch];
+        assert!(!enabled);
+        let at = |i, x| HashMap::from([(FingerId::Touch(i), (x, 40.))]);
+        let owner = |env: &Environment, i| {
+            let t = env.framework_state.uikit.ui_touch.current_touches[&FingerId::Touch(i)];
+            env.objc.borrow::<UITouchHostObject>(t).view
+        };
+        for exclusive in [true, false] {
+            () = msg![env; v setExclusiveTouch:exclusive];
+            handle_event(env, Event::TouchesDown(at(1, 25.)));
+            handle_event(env, Event::TouchesDown(at(2, 200.)));
+            handle_event(env, Event::TouchesDown(at(3, 30.)));
+            assert_eq!(owner(env, 1), v);
+            assert_eq!(owner(env, 2), if exclusive { nil } else { other });
+            assert_eq!(owner(env, 3), v);
+            handle_event(env, Event::TouchesUp(at(1, 25.)));
+            handle_event(env, Event::TouchesUp(at(3, 30.)));
+            assert_eq!(owner(env, 2), if exclusive { nil } else { other });
+            handle_event(env, Event::TouchesUp(at(2, 200.)));
+            handle_event(env, Event::TouchesDown(at(4, 200.)));
+            handle_event(env, Event::TouchesDown(at(5, 25.)));
+            assert_eq!(owner(env, 4), other);
+            assert_eq!(owner(env, 5), if exclusive { nil } else { v });
+            handle_event(env, Event::TouchesUp(at(4, 200.)));
+            handle_event(env, Event::TouchesUp(at(5, 25.)));
+            assert!(env.framework_state.uikit.ui_touch.holds.active.is_empty());
+            assert_eq!(env.framework_state.uikit.ui_touch.holds.started, if exclusive { 5 } else { 10 });
+        }
+    }
+
+    #[test]
+    fn mixed_touch_down_preserves_existing_fingers_and_accepts_new_one() {
+        let (mut e, _, view) = setup();
+        let env = &mut e;
+        let a = FingerId::Touch(1);
+        let b = FingerId::Touch(2);
+        let c = FingerId::Touch(3);
+        handle_event(env, Event::TouchesDown(HashMap::from([(a, (25., 35.))])));
+        let original = env.framework_state.uikit.ui_touch.current_touches[&a];
+        let mut batch = HashMap::from([(a, (28., 35.)), (b, (55., 75.))]);
+        handle_event(env, Event::TouchesDown(batch.clone()));
+        assert_eq!(env.framework_state.uikit.ui_touch.current_touches.len(), 2);
+        batch.insert(c, (70., 80.));
+        batch.insert(a, (32., 40.));
+        handle_event(env, Event::TouchesDown(batch.clone()));
+        let active = &env.framework_state.uikit.ui_touch.current_touches;
+        assert_eq!(active.len(), 3);
+        assert_eq!(active[&a], original);
+        for (finger, &(x, y)) in &batch {
+            let touch = env.objc.borrow::<UITouchHostObject>(active[finger]);
+            assert_eq!(touch.view, view);
+            assert_eq!((touch.location.x, touch.location.y), (x, y));
+        }
+        handle_event(env, Event::TouchesUp(batch));
+        assert!(env.framework_state.uikit.ui_touch.current_touches.is_empty());
+        assert!(env.objc.get_host_object(original).is_none());
     }
 
     #[test]

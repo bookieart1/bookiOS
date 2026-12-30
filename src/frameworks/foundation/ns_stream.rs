@@ -3,7 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
-//! File streams and memory output streams. No run loop events yet.
+//! File and memory streams. No run loop events yet.
 
 use super::{ns_string, NSInteger, NSUInteger};
 use crate::dyld::{ConstantExports, HostConstant};
@@ -58,6 +58,40 @@ mod tests {
     }
 
     #[test]
+    fn memory_input_reads_partial_chunks_and_closes() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let buf = env.mem.alloc(4);
+        env.mem.bytes_at_mut(buf.cast(), 4).copy_from_slice(b"abcd");
+        let src = buf.cast_const();
+        let data: id = msg_class![env; NSData dataWithBytes:src length:4u32];
+        let stream: id = msg_class![env; NSInputStream inputStreamWithData:data];
+        let n: i32 = msg![env; stream read:buf maxLength:3u32];
+        assert_eq!(n, -1);
+        () = msg![env; stream open];
+        let n: i32 = msg![env; stream read:buf maxLength:3u32];
+        assert_eq!(n, 3);
+        let available: bool = msg![env; stream hasBytesAvailable];
+        assert!(available);
+        let n: i32 = msg![env; stream read:buf maxLength:4u32];
+        assert_eq!(n, 1);
+        assert_eq!(env.mem.bytes_at(buf.cast(), 4), b"dbcd");
+        let n: i32 = msg![env; stream read:buf maxLength:4u32];
+        assert_eq!(n, 0);
+        let status: u32 = msg![env; stream streamStatus];
+        assert_eq!(status, NSStreamStatusAtEnd);
+        () = msg![env; stream close];
+        let n: i32 = msg![env; stream read:buf maxLength:4u32];
+        assert_eq!(n, -1);
+        () = msg![env; pool drain];
+        env.mem.free(buf);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
     fn stream_schedule_state_tracks_schedule_and_remove() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let env = &mut env;
@@ -80,6 +114,8 @@ const NSStreamStatusError: NSStreamStatus = 7;
 
 #[derive(Default)]
 struct NSStreamHostObject {
+    memory_input: id,
+    input_position: NSUInteger,
     memory_output: id,
     /// `NSString*` of the file's path.
     path: id,
@@ -127,7 +163,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     if status != NSStreamStatusNotOpen {
         return;
     }
-    if env.objc.borrow::<NSStreamHostObject>(this).memory_output != nil {
+    let host = env.objc.borrow::<NSStreamHostObject>(this);
+    if host.memory_output != nil || host.memory_input != nil {
         env.objc.borrow_mut::<NSStreamHostObject>(this).status = NSStreamStatusOpen;
         return;
     }
@@ -193,6 +230,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())dealloc {
     let host_object = env.objc.borrow_mut::<NSStreamHostObject>(this);
     let (path, fd, data) = (host_object.path, host_object.fd.take(), host_object.memory_output);
+    let input = host_object.memory_input;
+    release(env, input);
     release(env, data);
     if let Some(fd) = fd {
         posix_io::close(env, fd);
@@ -205,10 +244,26 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 @implementation NSInputStream: NSStream
 
++ (id)inputStreamWithData:(id)data {
+    let stream: id = msg![env; this alloc];
+    let stream: id = msg![env; stream initWithData:data];
+    autorelease(env, stream)
+}
+
 + (id)inputStreamWithFileAtPath:(id)path { // NSString*
     let new: id = msg_class![env; NSInputStream alloc];
     let new: id = msg![env; new initWithFileAtPath:path];
     autorelease(env, new)
+}
+
+- (id)initWithData:(id)data {
+    if data == nil {
+        release(env, this);
+        return nil;
+    }
+    let snapshot: id = msg![env; data copy];
+    env.objc.borrow_mut::<NSStreamHostObject>(this).memory_input = snapshot;
+    this
 }
 
 - (id)initWithFileAtPath:(id)path { // NSString*
@@ -216,6 +271,22 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (NSInteger)read:(MutVoidPtr)buffer maxLength:(NSUInteger)max_length {
+    let &NSStreamHostObject { memory_input, input_position, status, .. } = env.objc.borrow(this);
+    if memory_input != nil {
+        if status == NSStreamStatusAtEnd { return 0; }
+        if status != NSStreamStatusOpen { return -1; }
+        let length: NSUInteger = msg![env; memory_input length];
+        let count = max_length.min(length - input_position).min(i32::MAX as u32);
+        if count != 0 {
+            if buffer.is_null() { return -1; }
+            let bytes: ConstVoidPtr = msg![env; memory_input bytes];
+            env.mem.memmove(buffer, bytes + input_position, count);
+        }
+        let host = env.objc.borrow_mut::<NSStreamHostObject>(this);
+        host.input_position += count;
+        if host.input_position == length { host.status = NSStreamStatusAtEnd; }
+        return count as NSInteger;
+    }
     let Some(fd) = open_fd(env, this) else {
         return if env.objc.borrow::<NSStreamHostObject>(this).status == NSStreamStatusAtEnd {
             0
@@ -234,6 +305,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (bool)hasBytesAvailable {
+    let &NSStreamHostObject { memory_input, input_position, status, .. } = env.objc.borrow(this);
+    if memory_input != nil {
+        let length: NSUInteger = msg![env; memory_input length];
+        return status == NSStreamStatusOpen && input_position < length;
+    }
     open_fd(env, this).is_some_and(|fd| bytes_left(env, fd) > 0)
 }
 

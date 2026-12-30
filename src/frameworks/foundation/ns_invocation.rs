@@ -135,6 +135,18 @@ fn record_invocation_state(
             set_mask,
         )
     };
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        let host=env.objc.borrow::<NSInvocationHostObject>(invocation);
+        if let Some(sel)=host.selector {
+            let name=sel.as_str(&env.mem);
+            if name.contains("error:") || name.contains("autologin") {
+                let slots:Vec<_>=host.arguments.iter().zip(&host.argument_types)
+                    .filter_map(|(loc,ty)| if ty=="@" { loc.map(|p|{let obj:id=env.mem.read(p.cast().cast_const());obj}) } else { None }).collect();
+                log!("invoke28 {action} {invocation:?} {name} {slots:?} held={}",host.arguments_retained);
+            }
+        }
+    }
     env.diagnostic_invocation_event(
         action,
         invocation.to_bits(),
@@ -537,10 +549,24 @@ pub const CLASSES: ClassExports = objc_classes! {
         // TODO: refactor and simplify
         match arg_type {
             "{CGPoint=ff}" => {
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            log!("coverage26 invoke CGPoint");
+        }
+    }
                 let p: CGPoint = env.mem.read(arg_slot.cast());
                 write_next_arg(&mut reg_offset, env.cpu.regs_mut(), &mut env.mem, p);
             }
             "{CGSize=ff}" => {
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            log!("coverage26 invoke CGSize");
+        }
+    }
                 let p: CGSize = env.mem.read(arg_slot.cast());
                 write_next_arg(&mut reg_offset, env.cpu.regs_mut(), &mut env.mem, p);
             }

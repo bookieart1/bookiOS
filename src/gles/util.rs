@@ -183,6 +183,17 @@ pub fn try_decode_pvrtc(
         width.try_into().unwrap(),
         height.try_into().unwrap(),
     );
+    #[cfg(windows)]
+    let pixels = if crate::phase1::probe("pvrtcrgb") {
+        let mut pixels = pixels;
+        let changed = opaque_rgb_pvrtc(internalformat, &mut pixels);
+        if level == 0 {
+            log!("pvrtc28 {internalformat:x} {width}x{height} alpha_changes={changed}");
+        }
+        pixels
+    } else {
+        pixels
+    };
     unsafe {
         gles.TexImage2D(
             target,
@@ -266,5 +277,31 @@ impl PalettedTextureFormat {
             }),
             _ => None,
         }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn opaque_rgb_pvrtc(format: GLenum, pixels: &mut [u32]) -> usize {
+    if !matches!(format, gles11::COMPRESSED_RGB_PVRTC_4BPPV1_IMG | gles11::COMPRESSED_RGB_PVRTC_2BPPV1_IMG) {
+        return 0;
+    }
+    let alpha = u32::from_ne_bytes([0, 0, 0, 255]);
+    let mut changed = 0;
+    for pixel in pixels {
+        changed += usize::from(*pixel & alpha != alpha);
+        *pixel |= alpha;
+    }
+    changed
+}
+
+#[test]
+fn phase28_pvrtc_only_rgb_forces_opaque() {
+    for format in [0x8c00, 0x8c01, 0x8c02, 0x8c03] {
+        let input = [u32::from_ne_bytes([1, 2, 3, 64]), u32::MAX];
+        let mut pixels = input;
+        let rgb = format < 0x8c02;
+        assert_eq!(opaque_rgb_pvrtc(format, &mut pixels), usize::from(rgb));
+        assert_eq!(pixels[0].to_ne_bytes(), [1, 2, 3, if rgb { 255 } else { 64 }]);
+        assert_eq!(pixels[1], u32::MAX);
     }
 }

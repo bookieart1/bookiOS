@@ -93,6 +93,7 @@ struct MPMoviePlayerControllerHostObject {
     content_url: id,
     movie_source_type: MPMovieSourceType,
     should_autoplay: bool,
+    initial_position: Option<NSTimeInterval>,
     playback_position: NSTimeInterval,
     repeat_mode: MPMovieRepeatMode,
     // UIView *, made when first asked for
@@ -134,6 +135,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         content_url: nil,
         movie_source_type: MPMovieSourceTypeUnknown,
         should_autoplay: true,
+        initial_position: None,
         playback_position: 0.0,
         repeat_mode: MPMovieRepeatModeNone,
         view: nil,
@@ -211,7 +213,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this).should_autoplay = autoplay;
 }
 - (())setInitialPlaybackTime:(NSTimeInterval)initial_time {
-    todo_objc_setter!(this, initial_time);
+    if !initial_time.is_finite() || initial_time < 0.0 { return; }
+    let active = State::get(env).active_player == Some(this);
+    let host = env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this);
+    host.initial_position = Some(initial_time);
+    // Inline clients can configure the start after calling play. Reflect
+    // their first seek without overwriting a later explicit position.
+    if active && host.playback_position == 0.0 {
+        host.playback_position = initial_time;
+    }
+}
+- (NSTimeInterval)initialPlaybackTime {
+    env.objc.borrow::<MPMoviePlayerControllerHostObject>(this).initial_position.unwrap_or(-1.0)
 }
 
 - (MPMovieRepeatMode)repeatMode {
@@ -311,6 +324,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     // Movie player is retained by the runtime until it is stopped
     retain(env, this);
     env.framework_state.media_player.movie_player.active_player = Some(this);
+    let host = env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this);
+    if let Some(start) = host.initial_position {
+        host.playback_position = start;
+    }
 
     // Pre-inline movie players provided a separate full-screen overlay
     // surface. Keep the app's key window and its input focus unchanged.
@@ -598,6 +615,28 @@ mod tests {
         release(env,pool);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);
+    }
+
+    #[test]
+    fn movie_initial_seek_before_and_after_play_is_local() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let a: id = msg_class![env; MPMoviePlayerController alloc];
+        let b: id = msg_class![env; MPMoviePlayerController alloc];
+        () = msg![env; a setInitialPlaybackTime:2.25f64];
+        () = msg![env; a play];
+        let t: NSTimeInterval = msg![env; a currentPlaybackTime];
+        assert_eq!(t, 2.25);
+        () = msg![env; b play];
+        () = msg![env; b setInitialPlaybackTime:4.5f64];
+        let t: NSTimeInterval = msg![env; b currentPlaybackTime];
+        assert_eq!(t, 4.5);
+        () = msg![env; b setCurrentPlaybackTime:6.0f64];
+        () = msg![env; b setInitialPlaybackTime:3.0f64];
+        let t: NSTimeInterval = msg![env; b currentPlaybackTime];
+        assert_eq!(t, 6.0);
+        () = msg![env; b stop];
+        release(env,a);
+        release(env,b);
     }
 
     #[test]

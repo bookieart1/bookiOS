@@ -598,6 +598,13 @@ fn aiff_to_pcm16(bytes: &[u8]) -> Option<symphonia_formats::SymphoniaDecodedToPc
             declared.min(available_frames)
         };
         let mut pcm = Vec::with_capacity(frame_count.checked_mul(channels_usize)?.checked_mul(2)?);
+        #[cfg(windows)]
+        if crate::phase1::automated() {
+            static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if SEEN.fetch_add(1,std::sync::atomic::Ordering::Relaxed) < 20 {
+                log!("ima28 channels={channels} bits={bits} packets={packet_groups} declared={declared} frames={frame_count} rate={rate}");
+            }
+        }
         let mut written_frames = 0usize;
         for packet_group in samples.chunks_exact(packet_group_bytes) {
             if written_frames >= frame_count {
@@ -927,7 +934,95 @@ impl AudioFile {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn phase28_deferred_mp3_matches_eager_pcm_and_packet_counts() {
+        use std::io::Read;
+        use sha2::{Digest, Sha256};
+        let root = std::path::Path::new("C:/Users/booki/Documents/Codex/iDared-IPAs/Full Library");
+        for (file, name, hash) in [
+            ("Gravity Guy - Below IOS 7.ipa","Payload/GSwitch.app/gs_menuMusic.mp3","52e966d871a2879197199b693dbe32c6c99047fdd59f24ce4c85a80bacedcc00"),
+            ("Gravity Guy - Below IOS 7.ipa","Payload/GSwitch.app/gs_ingameMusic.mp3","042263f110c13e35238f6396f08d3fd0439844a317b8b73ec0f5f6d1ce46500e"),
+            ("8bitninja-v1.2-(CaferiusArch-Clutch-1.3.2).ipa","Payload/8bitninja.app/music_mp3/music.mp3","ffd8a39bf7bd5dd7bf147fe12cf8397abd8cfadad6e4c7fb3857908e6cdfc0c7"),
+        ] {
+            if !root.join(file).is_file() { continue; }
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(root.join(file)).unwrap()).unwrap();
+            let mut bytes = Vec::new();
+            archive.by_name(name).unwrap().read_to_end(&mut bytes).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), hash);
+            assert!(pending_mp3(&bytes).is_some(), "{name}");
+            assert!(pending_mp3(&bytes[..bytes.len()-1]).is_none());
+            let mut eager = AudioFile::read_from_vec(bytes.clone()).unwrap();
+            let mut lazy = AudioFile::from_packet_source(bytes).unwrap();
+            let AudioFileInner::PendingMusic { stream, .. } = &lazy.0 else { panic!("{name}") };
+            assert_eq!(stream.next, 1);
+            for offset in [8192, 3, 4097] {
+                let mut a = [0; 33];
+                let mut b = [0; 33];
+                assert_eq!(lazy.read_bytes(offset, &mut a), eager.read_bytes(offset, &mut b));
+                assert_eq!(a, b);
+            }
+            assert_eq!(lazy.byte_count(), eager.byte_count(), "{name}");
+            assert_eq!(lazy.compressed_packet_count(), eager.compressed_packet_count());
+            assert_eq!(lazy.estimated_duration(), eager.estimated_duration());
+            let mut a = vec![0; 8191];
+            let mut b = vec![0; 8191];
+            assert_eq!(lazy.read_bytes(lazy.byte_count(), &mut a), Ok(0));
+            assert!(matches!(lazy.0, AudioFileInner::PendingMusic { .. }));
+            for offset in (0..eager.byte_count()).step_by(8191) {
+                let count = eager.read_bytes(offset, &mut a).unwrap();
+                assert_eq!(lazy.read_bytes(offset, &mut b), Ok(count), "{name}");
+                assert_eq!(a[..count], b[..count]);
+            }
+        }
+    }
 
+    #[cfg(windows)]
+    #[test]
+    fn phase28_deferred_caf_matches_eager_pcm_and_packet_counts() {
+        use std::io::Read;
+        use sha2::{Digest, Sha256};
+        let root = std::path::Path::new("C:/Users/booki/Documents/Codex/iDared-IPAs/Full Library");
+        for (file, name, hash) in [
+            ("Solomons Boneyard - Below IOS 7.ipa", "Payload/SB.app/music/menu.caf", "ea8c8d382ef2d1e00849cf47c76e9f529b1f811c5e5f9127d904331104c13b78"),
+            ("Robot Wants Kitty.ipa", "Payload/RwK.app/music/gameplay3.caf", "9c9e1f5b7ed7c90f0d4f8b88df733524dac2d2efddcaf96df07b455ce1e304c2"),
+            ("Zuma HD-(com.popcap.ios.ZumaHD)-1.1-(iOS_3.2)-5e12609e18446fe76f75891dfadc09d7.ipa", "Payload/ZumaHD.app/music/MUSIC_WON4.caf", "1b3c28c6c031b539f22f935449e26bd7988fed18ed39770bbe92765e30dd9725"),
+            ("com.limbicsoftware.towermadness_1.20_ios-4.3_madness_432474c3.ipa", "Payload/Madness.app/menu.caf", "99f5018b7e3fc8b531466aa7459ff38fefbfc5c7777fbaae82faab1a81c2bf1b"),
+        ] {
+            if !root.join(file).is_file() { continue; }
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(root.join(file)).unwrap()).unwrap();
+            let mut bytes = Vec::new();
+            archive.by_name(name).unwrap().read_to_end(&mut bytes).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), hash);
+            assert!(pending_caf(&bytes[..bytes.len()-1]).is_none());
+            let mut broken = bytes.clone();
+            let table = broken.windows(4).position(|w| w == b"pakt").unwrap();
+            broken[table+36..table+39].fill(0x80);
+            assert!(pending_caf(&broken).is_none());
+            let mut eager = AudioFile::read_from_vec(bytes.clone()).unwrap();
+            let mut lazy = AudioFile::from_packet_source(bytes).unwrap();
+            let AudioFileInner::PendingMusic { stream, .. } = &lazy.0 else { panic!("{name}") };
+            assert_eq!(stream.next, 1);
+            for offset in [8192, 3, 4097] {
+                let mut a = [0; 33];
+                let mut b = [0; 33];
+                assert_eq!(lazy.read_bytes(offset, &mut a), eager.read_bytes(offset, &mut b));
+                assert_eq!(a, b);
+            }
+            assert_eq!(lazy.byte_count(), eager.byte_count(), "{name}");
+            assert_eq!(lazy.compressed_packet_count(), eager.compressed_packet_count());
+            assert_eq!(lazy.estimated_duration(), eager.estimated_duration());
+            let mut a = vec![0; 8191];
+            let mut b = vec![0; 8191];
+            assert_eq!(lazy.read_bytes(lazy.byte_count(), &mut a), Ok(0));
+            assert!(matches!(lazy.0, AudioFileInner::PendingMusic { .. }));
+            for offset in (0..eager.byte_count()).step_by(8191) {
+                let count = eager.read_bytes(offset, &mut a).unwrap();
+                assert_eq!(lazy.read_bytes(offset, &mut b), Ok(count), "{name}");
+                assert_eq!(a[..count], b[..count]);
+            }
+        }
+    }
 
     #[test]
     fn file_types() {

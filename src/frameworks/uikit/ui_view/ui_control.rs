@@ -480,6 +480,13 @@ forControlEvents:(UIControlEvents)events {
             action:(SEL)action
   forControlEvents:(UIControlEvents)events {
     // A missing target or action is a wildcard. Other event bits for the
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            log!("control26 remove target={target:?} action={action:?} events={events:#x}");
+        }
+    }
     // same registration remain active. Targets are weak, even on removal.
     if events == 0 {
         return;

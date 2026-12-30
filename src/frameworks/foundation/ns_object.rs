@@ -280,6 +280,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)alloc {
     let obj: id = msg![env; this allocWithZone:(MutVoidPtr::null())];
+    if env.objc.pool_checkout(obj,this,&mut env.mem,env.current_thread) && env.options.display_trace {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+            log!("p28-pool checkout obj={:?} class={}",obj,env.objc.get_class_name(this));
+        }
+    }
     obj
 }
 + (id)allocWithZone:(NSZonePtr)_zone { // struct _NSZone*
@@ -436,13 +442,20 @@ pub const CLASSES: ClassExports = objc_classes! {
             after,
         );
         if reached_zero {
+            let class = ObjC::read_isa(this, &env.mem);
             env.objc.mark_dealloc_call(this, env.current_thread, true);
             () = msg![env; this dealloc];
-            env.objc.mark_dealloc_call(this, env.current_thread, false);
+            let parked = env.objc.mark_dealloc_call(this, env.current_thread, false);
             // Some framework classes free their host object directly and
             // never call NSObject.dealloc. Do not detach from a live pool.
             if env.objc.get_host_object(this).is_none() {
                 crate::objc::objc_removeAssociatedObjects(env, this);
+            }
+            if parked && env.objc.note_returned_dealloc(this,class,&env.mem) && env.options.display_trace {
+                static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+                    log!("p28-pool returned obj={:?} class={}",this,env.objc.get_class_name(class));
+                }
             }
         }
     }
@@ -768,6 +781,13 @@ pub const CLASSES: ClassExports = objc_classes! {
         env.objc.class_is_subclass_of(value_class, ns_value_class)
     };
 
+    #[cfg(windows)]
+    if crate::phase1::automated() {
+        static H: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if H.fetch_add(1, std::sync::atomic::Ordering::Relaxed)<12 {
+            log!("coverage26 KVC setter {:?} boxed={is_ns_value}",env.objc.try_get_class_name(class));
+        }
+    }
     // Look for the first accessor named set<Key>: or _set<Key>, in that order.
     // If found, invoke it with the input value (or unwrapped value, as needed)
     // and finish.
@@ -786,6 +806,13 @@ pub const CLASSES: ClassExports = objc_classes! {
                     [TYPE_VOID, TYPE_ID | TYPE_CLASS, TYPE_SEL, TYPE_FLOAT])
                 {
                     let number: f32 = msg![env; value floatValue];
+                    #[cfg(windows)]
+                    if crate::phase1::automated() {
+                        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)<36 {
+                            log!("coverage26 KVC extracted {:?} {key_string} {number}",env.objc.try_get_class_name(class));
+                        }
+                    }
                     () = msg_send(env, (this, sel, number));
                     return;
                 }

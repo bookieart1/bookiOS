@@ -26,6 +26,32 @@ fn swapped_descendant(env: &crate::Environment, root: id, depth: usize) -> bool 
 // An inverse-rotated full-screen image may have been installed before
 // the navigation container became landscape. Detect only the previous
 // portrait center. Leave manually positioned children alone.
+#[cfg(windows)]
+fn align_rotated_art(env: &mut crate::Environment, nav: id, container: id) {
+    use crate::frameworks::core_animation::ca_layer::mount_geometry;
+    use crate::objc::ObjC;
+    let class = |o| env.objc.try_get_class_name(ObjC::read_isa(o,&env.mem));
+    if class(nav) != Some("UINavigationController") { return; }
+    let root = env.objc.borrow::<UIViewHostObject>(container);
+    let (size, rot) = mount_geometry(env,root.layer);
+    if size.width <= size.height || (rot.b.abs()-1.).abs() > 0.0001 {return;}
+    let mut iter = root.subviews.iter().copied().filter(|&child| class(child)==Some("UIImageView"));
+    let Some(child) = iter.next() else {return;};
+    if iter.next().is_some() {return;}
+    let obj = env.objc.borrow::<UIViewHostObject>(child);
+    if !obj.subviews.is_empty() || obj.view_controller == nil {return;}
+    let (image, tr) = mount_geometry(env,obj.layer);
+    let eq = |a:f32,b:f32| (a-b).abs()<0.001;
+    if !(eq(image.width,size.height) && eq(image.height,size.width)
+        && eq(tr.a,0.) && eq(tr.d,0.) && eq(tr.b,-rot.b) && eq(tr.c,-rot.c)
+        && tr.tx == 0. && tr.ty == 0.) {return;}
+    let pos: CGPoint = msg![env; child center];
+    if eq(pos.x,image.width/2.) && eq(pos.y,image.height/2.) {
+        let center = CGPoint{x:size.width/2.,y:size.height/2.};
+        log!("p28-nav-art {child:?} {pos:?} -> {center:?}");
+        ()=msg![env;child setCenter:center];
+    }
+}
 
 fn still_mounted(env: &crate::Environment, window: id, vc: id, view: id) -> bool {
     let host = env.objc.borrow::<UIViewHostObject>(view);
@@ -100,9 +126,23 @@ pub struct State {
     installing: Option<(id, id, id)>,
     pub(crate) launch_layout_closed: bool,
     pub(crate) launch_drawable_refit: bool,
+    pending_gl_rotation: Option<(id, id)>,
     // Only a status bar request from this guest during startup can supply
     // missing declaration evidence. An emulator default is not an app request.
+    pub(crate) first_game_present: bool,
+    #[cfg(windows)]
+    pub(crate) late_rotation: Option<crate::window::DeviceOrientation>,
     pub(crate) requested_launch_rotation: Option<crate::window::DeviceOrientation>,
+}
+
+impl State {
+    pub(crate) fn take_launch_orientation(&mut self) -> bool {
+        self.pending_gl_rotation.take().is_some_and(|(window, controller)| {
+            self.key_window == Some(window)
+                && self.windows.contains(&window)
+                && self.root_view_controllers.contains(&(window, controller))
+        })
+    }
 }
 
 // UIInterfaceOrientation names describe the UI rather than the handset.
@@ -296,6 +336,10 @@ fn has_rotated_strip(env: &crate::Environment, window: id, child: id) -> bool {
     let (screen, _) = mount_geometry(env, parent.layer);
     let (size, transform) = mount_geometry(env, env.objc.borrow::<UIViewHostObject>(child).layer);
     let strip = rotated_strip((screen.width, screen.height), (size.width, size.height), transform);
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        log!("overlay mount child={child:?} screen={screen:?} size={size:?} transform={transform:?} strip={strip}");
+    }
     strip
 }
 
@@ -423,7 +467,13 @@ fn mount_window_child(
             UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown,
             UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationLandscapeLeft,
         ].into_iter().enumerate() {
+            let before = env.window().current_rotation();
             supports[index] = msg![env; vc shouldAutorotateToInterfaceOrientation:orientation];
+            if env.options.display_trace && before != env.window().current_rotation() {
+                let after = env.window().current_rotation();
+                let accepted = supports[index];
+                echo!("display-trace rotation-query vc={vc:?} asked={orientation} accepted={accepted} from={before:?} to={after:?}");
+            }
             if !mounted(env) { return; }
         }
         // Some portrait controllers rotate their own GL content inside a
@@ -452,11 +502,21 @@ fn mount_window_child(
         }
         // Lab only. Check the first game view attached after the launch
         // delegate has returned, before the first guest renderbuffer swap.
+        #[cfg(windows)]
+        if env.options.keep_launch_landscape && env.framework_state.uikit.ui_view.ui_window.launch_layout_closed {
+            let state = &mut env.framework_state.uikit.ui_view.ui_window;
+            let pending = state.late_rotation.take();
+            if !state.first_game_present && state.key_window == Some(this)
+                && explicit_launch_conflict(device,supports,env.bundle.has_orientation_declaration(env.window().device_family()),pending) {
+                echo!("display-trace p28 kept explicit pre-present request on key window");
+                return;
+            }
+        }
         if env.options.keep_launch_landscape
             && !env.framework_state.uikit.ui_view.ui_window.launch_layout_closed
-            && (conflicting_launch_policy(device, supports, &env.bundle.supported_interface_orientations(),
+            && (conflicting_launch_policy(device, supports, &env.bundle.supported_interface_orientations(env.window().device_family()),
                     env.framework_state.uikit.ui_view.ui_window.requested_launch_rotation)
-                || explicit_launch_conflict(device, supports, env.bundle.has_orientation_declaration(),
+                || explicit_launch_conflict(device, supports, env.bundle.has_orientation_declaration(env.window().device_family()),
                     env.framework_state.uikit.ui_view.ui_window.requested_launch_rotation))
         {
             if env.options.display_trace {
@@ -466,6 +526,28 @@ fn mount_window_child(
         }
         // A legacy nib can attach a landscape drawable before its controller
         // has finished configuring its autorotation policy.
+        #[cfg(windows)]
+        if !appeared && device == crate::window::DeviceOrientation::Portrait
+            && supports == [true, true, false, false]
+            && env.framework_state.uikit.ui_view.ui_window.requested_launch_rotation.is_none()
+            && !env.framework_state.uikit.ui_view.ui_window.first_game_present
+        {
+            use crate::frameworks::core_animation::ca_layer::origin_aligned_size;
+            let window = env.objc.borrow::<UIViewHostObject>(this);
+            let layer = env.objc.borrow::<UIViewHostObject>(view).layer;
+            let declared = env.bundle.supported_interface_orientations(env.window().device_family());
+            if window.subviews.as_slice() == [view]
+                && declared.contains(&"UIInterfaceOrientationLandscapeLeft")
+                && declared.contains(&"UIInterfaceOrientationLandscapeRight")
+                && env.objc.try_get_class_name(crate::objc::ObjC::read_isa(layer, &env.mem)) == Some("CAEAGLLayer")
+                && origin_aligned_size(env, window.layer).zip(origin_aligned_size(env, layer))
+                    .is_some_and(|(w,v)| w.width > 0.0 && w.height > w.width
+                        && w.height == v.width && w.width == v.height)
+            {
+                if env.options.display_trace { echo!("display-trace swapped initial GL view"); }
+                supports = [false, false, true, true];
+            }
+        }
         let current_orientation = controller_orientation(
             device, env.options.align_controller_orientation, supports,
         );
@@ -508,11 +590,78 @@ fn mount_window_child(
                     () = msg![env; view setFrame:window_frame];
 
                     if !mounted(env) { return; }
+                    // During initial controller rotation, a single fullscreen GL
+                    // surface can still occupy its wrapper's old portrait bounds.
+                    #[cfg(windows)]
+                    if !env.framework_state.uikit.ui_view.ui_window.first_game_present
+                        && !env.framework_state.uikit.ui_view.ui_window.launch_layout_closed
+                        && env.objc.borrow::<UIViewHostObject>(this).subviews.as_slice() == [view]
+                    {
+                        use crate::frameworks::core_animation::ca_layer::{mount_geometry,origin_aligned_size};
+                        let wrapper = env.objc.borrow::<UIViewHostObject>(view);
+                        let size = mount_geometry(env,wrapper.layer).0;
+                        if let [child] = wrapper.subviews.as_slice() {
+                            let child = *child;
+                            let surface = env.objc.borrow::<UIViewHostObject>(child);
+                            if wrapper.autoresizes_subviews && surface.autoresizing_mask == 0
+                                && env.objc.try_get_class_name(crate::objc::ObjC::read_isa(surface.layer,&env.mem)) == Some("CAEAGLLayer")
+                                && origin_aligned_size(env,surface.layer).is_some_and(|old|
+                                    old == window_frame.size && old.height > old.width
+                                    && (size.width-old.height).abs()<0.01 && (size.height-old.width).abs()<0.01)
+                            {
+                                let mut frame = window_frame;
+                                frame.size.width = window_frame.size.height;
+                                frame.size.height = window_frame.size.width;
+                                if env.options.display_trace { echo!("geometry37 fit GL surface {child:?} to {frame:?}"); }
+                                retain(env,child);
+                                () = msg![env; child setFrame:frame];
+                                if mounted(env) && env.objc.borrow::<UIViewHostObject>(child).superview == view {
+                                    () = msg![env; child layoutIfNeeded];
+                                }
+                                release(env,child);
+                                if !mounted(env) { return; }
+                            }
+                        }
+                    }
                     // A GL root can cache its first scene dimensions as soon as
                     // setRootViewController returns. Flush pending drawable
                     // layout after rotation, before the guest constructs that scene.
+                    // Promoting an already-visible child can also resize its
+                    // drawable before the first frame. Flush that pending layout
+                    // without repeating the controller appearance callbacks.
+                    if is_root && !env.framework_state.uikit.ui_view.ui_window.first_game_present
+                        && env.objc.borrow::<UIViewHostObject>(view).needs_layout
+                    {
+                        let layer = env.objc.borrow::<UIViewHostObject>(view).layer;
+                        let target: crate::objc::Class = msg_class![env; CAEAGLLayer class];
+                        let gl: bool = msg![env; layer isKindOfClass:target];
+                        if gl && mounted(env) {
+                            if env.options.display_trace { echo!("drawable28 flush rotated root {view:?}"); }
+                            // Defer notification until observers installed during launch can
+                            // update their projection to match the rotated drawable.
+                            let state = &mut env.framework_state.uikit.ui_view.ui_window;
+                            if !state.launch_layout_closed && matches!(orientation,
+                                UIInterfaceOrientationLandscapeLeft | UIInterfaceOrientationLandscapeRight)
+                            {
+                                state.pending_gl_rotation = Some((this, view_controller));
+                            }
+                            () = msg![env; view layoutIfNeeded];
+                            if !mounted(env) { return; }
+                        }
+                    }
                     let view_frame: CGRect = msg![env; view frame];
                     log_dbg!("New view frame after re-applying old view frame: {view_frame:?}");
+                    #[cfg(windows)]
+                    if env.options.test_nav_art && mounted(env) {
+                        align_rotated_art(env,vc,view);
+                    }
+                    #[cfg(windows)]
+                    if crate::phase1::automated() {
+                        static SAMPLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                        if SAMPLES.fetch_add(1,std::sync::atomic::Ordering::Relaxed) < 2 {
+                        crate::frameworks::core_animation::ca_eagl_layer::audit_layers(env,0);
+                        }
+                    }
                 };
                 #[cfg(windows)]
                 if first {
@@ -1316,6 +1465,30 @@ mod tests {
         assert!(!conflicting_launch_policy(LandscapeRight, portrait, &[], Some(LandscapeRight)));
         assert!(!conflicting_launch_policy(LandscapeRight, portrait, &[left, "UIInterfaceOrientationPortrait"], Some(LandscapeRight)));
         assert!(!conflicting_launch_policy(LandscapeRight, [true; 4], &[left], Some(LandscapeRight)));
+    }
+
+    #[test]
+    fn launch_orientation_only_once_for_visible_current_root() {
+        let mut state = State::default();
+        let pair = (id::from_bits(4), id::from_bits(8));
+        state.key_window = Some(pair.0);
+        state.root_view_controllers.push(pair);
+        state.pending_gl_rotation = Some(pair);
+        assert!(!state.take_launch_orientation());
+        state.windows.push(pair.0);
+        assert!(!state.take_launch_orientation());
+        state.pending_gl_rotation = Some(pair);
+        assert!(state.take_launch_orientation());
+        assert!(!state.take_launch_orientation());
+        state.pending_gl_rotation = Some(pair);
+        state.root_view_controllers.clear();
+        assert!(!state.take_launch_orientation());
+        state.root_view_controllers.push(pair);
+        state.pending_gl_rotation = Some(pair);
+        state.key_window = Some(id::from_bits(12));
+        assert!(!state.take_launch_orientation());
+        state.key_window = Some(pair.0);
+        assert!(!state.take_launch_orientation());
     }
 
     #[test]

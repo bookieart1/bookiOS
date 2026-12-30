@@ -6,7 +6,7 @@
 //! IPA file format support, allowing it to be used as part of the guest
 //! filesystem.
 use crate::fs::{FsNode, GuestPath};
-use crate::libc::time::{calendar_date_to_timestamp, time_t, tm};
+use crate::libc::time::{calendar_date_to_timestamp, tm};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -14,7 +14,6 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use zip::result::ZipError;
 use zip::ZipArchive;
 
 /// A helper struct to build an FsNode with files and directories coming in
@@ -230,7 +229,7 @@ impl BundleData {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 struct ArchivedFileMetadata {
     /// Unix timestamp of file modification
     last_modified: i64,
@@ -255,80 +254,101 @@ pub struct IpaFileRef {
 }
 
 impl IpaFileRef {
-    pub fn open(&self) -> IpaFile {
-        // Some games, like THPS2, use a single resource bundle file which is
-        // opened each time a new game resource is being read.
-        // As IPA is basically an archive, this pattern requires unzipping to be
-        // done each time, which is extremely slow.
-        // The solution here is to cache unzipped data in memory, which should
-        // be OK as early iOS IPA files are relatively small in size.
-        let mut archive_cache = (*self.archive_files_cache).borrow_mut();
-        archive_cache.entry(self.index).or_insert_with(|| {
-            let mut archive = (*self.archive).borrow_mut();
-            let mut file = match archive.by_index(self.index) {
-                Ok(file) => file,
-                Err(ZipError::Io(e)) => {
-                    // this is a runtime error, which we __probably__ should not
-                    // bubble up to the guest
-                    panic!("IO error while opening file from IPA bundle: {e}")
-                }
-                // anything other than IO error is a bug in the code, we should
-                // always have a valid index
-                Err(e) => panic!("BUG: could not open file from IPA bundle: {e}"),
-            };
-            let mut metadata_map = (*self.metadata_map).borrow_mut();
-            assert!(!metadata_map.contains_key(&self.index));
-            let modified = file.last_modified();
-            // This is not the cleanest way!
-            // TODO: just use `time` or `chrono` crates for time conversions
-            // (this also entails a lot of refactoring in [crate::libc:time])
-            let tm = tm::from(
-                modified.year(),
-                modified.month(),
-                modified.day(),
-                modified.hour(),
-                modified.minute(),
-                modified.second(),
-            );
-            let timestamp = calendar_date_to_timestamp(tm);
-            metadata_map.insert(
-                self.index,
-                ArchivedFileMetadata {
-                    last_modified: timestamp.into(),
-                    size: file.size(),
-                },
-            );
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf).unwrap();
-            Rc::from(buf)
-        });
-        let cached_file = Rc::clone(archive_cache.get(&self.index).unwrap());
-        IpaFile {
-            file: Cursor::new(cached_file),
-        }
+    pub fn open(&self) -> std::io::Result<IpaFile> {
+        use std::collections::hash_map::Entry;
+        let mut cache = self.archive_files_cache.borrow_mut();
+        let bytes = match cache.entry(self.index) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let mut archive = self.archive.borrow_mut();
+                let mut file = archive.by_index(self.index)?;
+                let mut buf = Vec::new();
+                // Do not publish partial bytes if decompression or CRC validation fails.
+                file.read_to_end(&mut buf)?;
+                #[cfg(windows)]
+                crate::phase1::try_materials(&mut buf);
+                entry.insert(Rc::from(buf))
+            }
+        };
+        Ok(IpaFile {
+            file: Cursor::new(Rc::clone(bytes)),
+        })
     }
 
-    pub fn get_last_modified(&self) -> time_t {
-        if !self.metadata_map.borrow().contains_key(&self.index) {
-            // This will force metadata loading
-            // TODO: get metadata without reading the file
-            _ = self.open();
+    // A stat request needs only the archive header, even for large resources.
+    fn metadata(&self) -> Result<ArchivedFileMetadata, ()> {
+        if let Some(metadata) = self.metadata_map.borrow().get(&self.index) {
+            return Ok(*metadata);
         }
-        self.metadata_map
-            .borrow()
-            .get(&self.index)
-            .unwrap()
-            .last_modified
-            .try_into()
-            .unwrap()
+        let mut archive = self.archive.borrow_mut();
+        let file = archive.by_index(self.index).map_err(|_| ())?;
+        let modified = file.last_modified();
+        let date = tm::from(
+            modified.year(),
+            modified.month(),
+            modified.day(),
+            modified.hour(),
+            modified.minute(),
+            modified.second(),
+        );
+        let metadata = ArchivedFileMetadata {
+            last_modified: calendar_date_to_timestamp(date).into(),
+            size: file.size(),
+        };
+        self.metadata_map.borrow_mut().insert(self.index, metadata);
+        Ok(metadata)
     }
-    pub fn get_size(&self) -> u64 {
-        if !self.metadata_map.borrow().contains_key(&self.index) {
-            // This will force metadata loading
-            // TODO: get metadata without reading the file
-            _ = self.open();
+
+    pub fn get_last_modified(&self) -> Result<i64, ()> {
+        Ok(self.metadata()?.last_modified)
+    }
+
+    pub fn get_size(&self) -> Result<u64, ()> {
+        Ok(self.metadata()?.size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use zip::{write::FileOptions, CompressionMethod, ZipWriter};
+
+    #[test]
+    fn damaged_entry_never_enters_cache_or_blocks_neighbors() {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = FileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("broken", options).unwrap();
+        writer.write_all(b"bad-check").unwrap();
+        writer.start_file("neighbor", options).unwrap();
+        writer.write_all(b"good").unwrap();
+        let mut bytes = writer.finish().unwrap().into_inner();
+        let offset = bytes.windows(9).position(|w| w == b"bad-check").unwrap();
+        bytes[offset] ^= 1;
+        let path = std::env::temp_dir().join(format!("idared-crc-{}.zip", std::process::id()));
+        let mut output = std::fs::File::create_new(&path).unwrap();
+        output.write_all(&bytes).unwrap();
+        drop(output);
+        {
+            let archive = ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+            let mut member = IpaFileRef {
+                archive: Rc::new(RefCell::new(archive)),
+                archive_files_cache: Default::default(),
+                metadata_map: Default::default(),
+                index: 0,
+            };
+            assert_eq!(member.get_size(), Ok(9));
+            assert!(member.get_last_modified().is_ok());
+            assert!(member.archive_files_cache.borrow().is_empty());
+            for _ in 0..2 {
+                assert!(member.open().is_err());
+                assert!(member.archive_files_cache.borrow().is_empty());
+            }
+            member.index = 1;
+            assert_eq!(&**member.open().unwrap().file.get_ref(), b"good");
+            assert_eq!(member.archive_files_cache.borrow().len(), 1);
         }
-        self.metadata_map.borrow().get(&self.index).unwrap().size
+        std::fs::remove_file(path).unwrap();
     }
 }
 

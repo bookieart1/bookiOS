@@ -42,6 +42,25 @@ pub(super) fn full_screen_owner(env: &Environment, nib: id) -> bool {
 }
 
 #[derive(Default)]
+struct UIProxyHostObject {
+    first_responder: bool,
+}
+impl HostObject for UIProxyHostObject {}
+
+fn event_target(env: &Environment, destination: id) -> id {
+    // Keep placeholders alive in the decoded object graph, but connect a
+    // First Responder action through the live responder chain at dispatch.
+    if destination != nil && env.objc.get_host_object(destination)
+        .and_then(|h| h.as_any().downcast_ref::<UIProxyHostObject>())
+        .is_some_and(|proxy| proxy.first_responder)
+    {
+        nil
+    } else {
+        destination
+    }
+}
+
+#[derive(Default)]
 struct UIRuntimeConnectionHostObject {
     destination: id,
     label: id,
@@ -125,6 +144,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 // find and instantiate this class.
 @implementation UIProxyObject: NSObject
 
++ (id)allocWithZone:(crate::objc::NSZonePtr)_zone {
+    env.objc.alloc_object(this, Box::<UIProxyHostObject>::default(), &mut env.mem)
+}
+
 // NSCoding implementation
 - (id)initWithCoder:(id)coder {
     let id_key = get_static_str(env, "UIProxiedObjectIdentifier");
@@ -158,6 +181,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         // a file owner! Thus, we must retain it on behalf of the coder.
         retain(env, file_owner);
         file_owner
+    } else if id == "IBFirstResponder" {
+        env.objc.borrow_mut::<UIProxyHostObject>(this).first_responder = true;
+        this
     } else {
         log!("TODO: UIProxyObject replacement for {}, instance {:?} left unreplaced", id, this);
         this
@@ -279,9 +305,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         event_mask
     } = env.objc.borrow(this);
 
-    let selector = to_rust_string(env, label);
-    let action = env.objc.lookup_selector(&selector).unwrap();
+    // An action name can occur only in the archive, before any class or
+    // compiled selector references it. Intern it just like NSSelectorFromString.
+    let selector = to_rust_string(env, label).into_owned();
+    let action = env.objc.register_host_selector(selector, &mut env.mem);
 
+    let destination = event_target(env, destination);
     () = msg![env; source addTarget:destination action:action forControlEvents:event_mask];
 }
 
@@ -335,6 +364,64 @@ pub const CLASSES: ClassExports = objc_classes! {
 fn receives_nib_awake(env: &Environment, owner: id, object: id) -> bool {
     object != owner && crate::objc::ObjC::try_read_isa(object, &env.mem)
         .and_then(|class| env.objc.try_get_class_name(class)) != Some("UIProxyObject")
+}
+
+#[test]
+fn nib_archived_action_need_not_be_pre_registered() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let button: id = msg_class![env; UIControl new];
+    let connection: id = msg_class![env; UIRuntimeEventConnection new];
+    let name = "archiveOnlyAction:";
+    assert!(env.objc.lookup_selector(name).is_none());
+    let label = get_static_str(env, name);
+    let object = env.objc.borrow_mut::<UIRuntimeEventConnectionHostObject>(connection);
+    object.superclass = UIRuntimeConnectionHostObject { destination: nil, label, source: button };
+    object.event_mask = 64;
+    () = msg![env; connection connect];
+    assert!(env.objc.lookup_selector(name).is_some());
+    () = msg![env; button sendActionsForControlEvents:64u32];
+    release(env, connection);
+    () = msg![env; pool drain];
+    env.mem.free(stack);
+}
+
+#[test]
+fn nib_action_uses_live_responder_after_archive_release() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let root: id = msg_class![env; UIView new];
+    let parent: id = msg_class![env; UIView new];
+    () = msg![env; root addSubview:parent];
+    let button: id = msg_class![env; UIControl new];
+    let proxy: id = msg_class![env; UIProxyObject new];
+    assert_eq!(event_target(env, button), button);
+    assert_eq!(event_target(env, proxy), proxy);
+    env.objc.borrow_mut::<UIProxyHostObject>(proxy).first_responder = true;
+    let connection: id = msg_class![env; UIRuntimeEventConnection new];
+    let label = get_static_str(env, "removeFromSuperview");
+    let source = retain(env, button);
+    let object = env.objc.borrow_mut::<UIRuntimeEventConnectionHostObject>(connection);
+    object.superclass = UIRuntimeConnectionHostObject { destination: proxy, label, source };
+    object.event_mask = 64;
+    () = msg![env; connection connect];
+    release(env, connection);
+    assert!(env.objc.get_host_object(proxy).is_none());
+    () = msg![env; parent addSubview:button];
+    () = msg![env; button sendActionsForControlEvents:64u32];
+    let attached: id = msg![env; button superview];
+    assert_eq!(attached, parent);
+    let outer: id = msg![env; parent superview];
+    assert_eq!(outer, nil);
+    release(env, root);
+    release(env, button);
+    release(env, parent);
+    () = msg![env; pool drain];
+    env.mem.free(stack);
 }
 
 #[test]

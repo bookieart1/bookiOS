@@ -873,6 +873,13 @@ fn CGContextClipToMask(
 ) {
     let transform = env.objc.borrow::<CGContextHostObject>(context).transform;
     let (width, height, samples) = super::cg_image::clip_samples(&env.objc, image);
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+            log!("coverage26 mask {width}x{height} rect={rect:?} transparent={} opaque={}", samples.iter().filter(|v| **v == 0).count(), samples.iter().filter(|v| **v == 255).count());
+        }
+    }
     let determinant = transform.a * transform.d - transform.b * transform.c;
     let mut clip = ClipPath::from_subpaths(Vec::new());
     if width != 0 && height != 0 && determinant.is_finite() && determinant != 0.0 {
@@ -884,6 +891,13 @@ fn CGContextClipToMask(
 }
 
 pub fn CGContextClipToRect(env: &mut Environment, context: CGContextRef, rect: CGRect) {
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+            log!("coverage26 rectangle {rect:?}");
+        }
+    }
     let transform = env.objc.borrow::<CGContextHostObject>(context).transform;
     let corners = vec![
         rect.origin,
@@ -2047,6 +2061,15 @@ fn CGContextSetRenderingIntent(
 fn CGContextSetLineWidth(env: &mut Environment, context: CGContextRef, width: CGFloat) {
     log_dbg!("CGContextSetLineWidth({:?}, {})", context, width);
 
+    #[cfg(windows)]
+    if width == 0.0 && env.options.test_zero_width && crate::phase1::automated() {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+            let old = env.objc.borrow::<CGContextHostObject>(context);
+            log!("width28 zero {context:?} previous={} mode={} lr={:#x}",old.line_width,old.text_drawing_mode,env.cpu.regs()[14]);
+        }
+        return;
+    }
     assert!(width > 0.0);
     env.objc
         .borrow_mut::<CGContextHostObject>(context)

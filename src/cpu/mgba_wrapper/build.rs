@@ -11,6 +11,13 @@ fn main() {
     let mgba_root = workspace_root.join("vendor/mgba_arm");
 
     let mut build = cc::Build::new();
+    // Windows development runs execute every guest instruction here.
+    // Keep the Rust debugger and the arithmetic constraints below intact.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("OPT_LEVEL").as_deref() == Ok("0")
+    {
+        build.opt_level(2);
+    }
     build
         .std("c11")
         // VFPv3 does not fuse multiply-accumulate, so VMLA must round the

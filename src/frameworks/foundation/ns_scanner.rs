@@ -59,13 +59,20 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initWithString:(id)string { // NSString *
-    // A nil initializer result leaves the caller's scan output untouched.
-    // Comparison only until a historical device establishes return semantics.
-    if string == nil && env.options.test_nil_scanner {
+
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+            log!("coverage26 scanner missing={}",string == nil);
+        }
+    }
+    // Missing input cannot produce a token. Fail initialization without
+    // touching the caller's destination or inventing a numeric value.
+    if string == nil {
         release(env, this);
         return nil;
     }
-    assert!(string != nil);
     let string: id = msg![env; string copy]; // Same behaviour as simulator
     let len: NSUInteger = msg![env; string length];
     let default_set = msg_class![env; NSCharacterSet whitespaceAndNewlineCharacterSet];
@@ -525,12 +532,10 @@ mod tests {
 }
 
 #[test]
-fn phase26_missing_scanner_is_opt_in_and_does_not_write_zero() {
+fn phase28_missing_scanner_preserves_output_and_valid_hex_still_scans() {
     let env = &mut Environment::new_fake_for_test_with_thread();
     let stack = env.mem.alloc(0x10000);
     env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
-    assert!(!env.options.test_nil_scanner);
-    assert_eq!(env.options.parse_argument("--test-nil-scanner"), Ok(true));
     let pool: id = msg_class![env; NSAutoreleasePool new];
     let scanner: id = msg_class![env; NSScanner scannerWithString:nil];
     assert_eq!(scanner, nil);

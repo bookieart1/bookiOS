@@ -143,3 +143,36 @@ pub fn present_pixels(env: &mut Environment, layer: id, pixels: Vec<u8>, width: 
 
 // Lab-only front-to-back visibility audit, sampled at two guest presents.
 // Read host metadata without dispatching extra selectors into the guest.
+#[cfg(windows)]
+pub(crate) fn audit_layers(env: &Environment, frame: u16) {
+    use crate::objc::ObjC;
+    fn name(env: &Environment, object:id) -> &str {
+        ObjC::try_read_isa(object,&env.mem)
+            .and_then(|c|env.objc.try_get_class_name(c)).unwrap_or("?")
+    }
+    fn visit(env: &Environment, layer:id, depth:usize, budget:&mut usize) {
+        if *budget==0 || depth>10 || layer==nil {return;}
+        let Some(host)=env.objc.get_host_object(layer).and_then(|h|h.as_any().downcast_ref::<CALayerHostObject>()) else{return;};
+        if host.hidden || host.opacity<=0. {return;}
+        *budget-=1;
+        log!("stack28 d={} {:?} {} {:?} {} bounds={} center={:?} a={} z={} img={:?} GL={} n={} tr={:?}",
+            depth,layer,name(env,layer),host.delegate,name(env,host.delegate),host.bounds,host.position,
+            host.opacity,host.z_position,host.contents,host.presented_pixels.is_some(),host.sublayers.len(),host.affine_transform);
+        if host.cg_context.is_some() || host.needs_display {
+            log!("stack28 backing {:?} bitmap={} dirty={}",layer,host.cg_context.is_some(),host.needs_display);
+        }
+        let mut children=host.sublayers.clone();
+        children.sort_by(|a,b|env.objc.borrow::<CALayerHostObject>(*a).z_position.total_cmp(
+            &env.objc.borrow::<CALayerHostObject>(*b).z_position));
+        for child in children.into_iter().rev() {
+            visit(env,child,depth+1,budget);
+        }
+    }
+    let mut budget=48;
+    log!("stack28 guest frame {frame}");
+    for &window in env.framework_state.uikit.ui_view.ui_window.windows.iter().rev() {
+        if let Some(state)=crate::frameworks::uikit::ui_view::diagnostic_state(&env.objc,window) {
+            visit(env,state.layer,0,&mut budget);
+        }
+    }
+}

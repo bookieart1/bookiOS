@@ -600,6 +600,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, old);
 }
 - (id)indexPathsForVisibleRows {
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            log!("coverage26 rows");
+        }
+    }
     // reloadData mounts a bounded set of equal-height cells across sections.
     // Bounds already include the content offset. Count partially visible rows
     // and exclude exact edge contacts. Do not trigger data-source callbacks.

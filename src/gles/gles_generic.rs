@@ -71,14 +71,14 @@ pub trait GLESContext {
 #[allow(clippy::upper_case_acronyms)]
 #[allow(clippy::too_many_arguments)] // not our fault :(
 pub trait GLES {
-    fn palette_entry_points_available(&self) -> bool {
-        true
-    }
+    fn palette_entry_points_available(&self) -> bool;
 
     /// Get some string describing the underlying driver. For OpenGL this is
     /// `GL_VENDOR`, `GL_RENDERER` and `GL_VERSION`.
     unsafe fn driver_description(&self) -> String;
     // Generic state manipulation
+    // An ES1 context cannot expose any guest program objects.
+    fn reject_program_query(&mut self);
     unsafe fn GetError(&mut self) -> GLenum;
     unsafe fn Enable(&mut self, cap: GLenum);
     unsafe fn IsEnabled(&mut self, cap: GLenum) -> GLboolean;
@@ -232,6 +232,15 @@ pub trait GLES {
         stride: GLsizei,
         pointer: *const GLvoid,
     );
+
+    #[cfg(windows)]
+    unsafe fn pilot_mesh(&mut self, _mem:&crate::mem::Mem, _mode:GLenum, _n:i32, _ty:GLenum, _ptr:usize) {}
+    #[cfg(windows)]
+    unsafe fn pilot_positions(&mut self, _ids: &[u16]) -> Option<Vec<[f32;3]>> { None }
+
+    // Software matrix palette needs bounded access to vertex data.
+    unsafe fn palette_draw(&mut self, _mem: &crate::mem::Mem, _mode: GLenum,
+        _first: GLint, _count: GLsizei, _indices: Option<(GLenum, usize)>) -> bool { false }
 
     // GLES1 signed bytes need conversion before desktop GL consumes them.
     unsafe fn byte_vertex_draw(&mut self, _mem: &crate::mem::Mem, _mode: GLenum,

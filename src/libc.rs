@@ -141,8 +141,8 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
 #[derive(Default)]
 pub struct State {
     asl: asl::State,
+    streams: crypto::Streams,
     inet: arpa::inet::State,
-    crypto: crypto::State,
     dirent: dirent::State,
     dlfcn: dlfcn::State,
     pub dispatch: dispatch::State,

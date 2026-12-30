@@ -37,6 +37,33 @@ pub(crate) mod tests {
     };
 
     #[test]
+    fn decoded_single_root_waits_for_container_then_appears_once() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let nav: id = msg_class![env; UINavigationController alloc];
+        let root: id = msg_class![env; PhaseSevenNavigationProbe new];
+        let controllers: id = msg_class![env; NSArray arrayWithObject:root];
+        APPEARANCE.with(|v| v.borrow_mut().clear());
+        defer_unloaded_root(env, nav);
+        () = msg![env; nav setViewControllers:controllers animated:false];
+        let top: id = msg![env; nav topViewController];
+        assert_eq!(top, root);
+        APPEARANCE.with(|v| assert!(v.borrow().is_empty()));
+        let container: id = msg_class![env; UIView new];
+        let child: id = msg_class![env; UIView new];
+        () = msg![env; nav setView:container];
+        () = msg![env; root setView:child];
+        for _ in 0..2 {
+            let _: id = msg![env; nav view];
+        }
+        APPEARANCE.with(|v| assert_eq!(v.borrow().as_slice(), &[(root, false), (root, true)]));
+        for value in [child, container, root, nav, pool] { release(env, value); }
+        env.mem.free(stack);
+    }
+
+    #[test]
     fn phase23_navigation_queries_visible_orientation() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let stack = env.mem.alloc(0x10000);
@@ -244,6 +271,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     if controllers != nil {
         let count: NSUInteger = msg![env; controllers count];
         if count > 0 {
+            // Decoding a lone root must not force its view to appear while
+            // the enclosing nib is still restoring outlets and waking owners.
+            // Use the same lazy mount as initWithRootViewController:.
+            if count == 1 {
+                defer_unloaded_root(env, this);
+            }
             () = msg![env; this setViewControllers:controllers animated:false];
         }
     }
@@ -254,8 +287,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithRootViewController:(id)root_vc { // UIViewController *
     // Retain stack and item state, but allow the caller to finish
     // configuring its navigation item before the root view loads.
-    let host = env.objc.borrow_mut::<UINavigationControllerHostObject>(this);
-    host.defer_root = host.superclass.view == nil && host.navigation_stack.is_empty();
+    defer_unloaded_root(env, this);
     () = msg![env; this pushViewController:root_vc animated:false];
     this
 }
@@ -505,6 +537,11 @@ pub(super) fn refresh_presented_nav(env: &mut crate::Environment, controller: id
             .is_some_and(|o| o.as_any().is::<UINavigationControllerHostObject>()) {
         refresh_back_control(env, controller);
     }
+}
+
+fn defer_unloaded_root(env: &mut crate::Environment, nav: id) {
+    let host = env.objc.borrow_mut::<UINavigationControllerHostObject>(nav);
+    host.defer_root = host.superclass.view == nil && host.navigation_stack.is_empty();
 }
 
 fn show_top(env: &mut crate::Environment, this: id, view_controller: id) {

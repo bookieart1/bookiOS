@@ -59,6 +59,23 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())stopLoading {}
 
 - (())loadRequest:(id)request { // NSURLRequest*
+    #[cfg(windows)]
+    if env.options.test_web_policy && crate::phase1::automated() && request != nil {
+        let delegate: id = msg![env; this delegate];
+        let selector = env.objc.register_host_selector(
+            "webView:shouldStartLoadWithRequest:navigationType:".to_owned(), &mut env.mem);
+        let consult: bool = msg![env; delegate respondsToSelector:selector];
+        if consult {
+            let proposal = proposed_request(env, request);
+            // UIWebViewNavigationTypeOther, for programmatic loads. This
+            // probe only consults policy. It cannot initiate a network load.
+            let allow: bool = msg![env; delegate webView:this
+                shouldStartLoadWithRequest:proposal navigationType:5i32];
+            release(env, proposal);
+            log!("policy28 navigation allowed={} (offline replay)", allow);
+            if !allow { return; }
+        }
+    }
     let url_string = if request != nil {
         let url = msg![env; request URL];
         let url_desc = msg![env; url description];
@@ -146,7 +163,59 @@ fn add_scroll_view(env: &mut Environment, web_view: id) {
     release(env, scroll_view);
 }
 
+#[cfg(windows)]
+fn proposed_request(env: &mut Environment, request: id) -> id {
+    use crate::frameworks::foundation::ns_string::get_static_str;
+    let mutable: id = msg![env; request mutableCopy];
+    let field = get_static_str(env, "User-Agent");
+    let fields: id = msg![env; mutable allHTTPHeaderFields];
+    let keys: id = msg![env; fields allKeys];
+    let count: NSUInteger = msg![env; keys count];
+    let present = (0..count).any(|index| {
+        let key: id = msg![env; keys objectAtIndex:index];
+        to_rust_string(env, key).eq_ignore_ascii_case("User-Agent")
+    });
+    if !present {
+        let agent = get_static_str(env, "iDared/1.0 (offline)");
+        () = msg![env; mutable setValue:agent forHTTPHeaderField:field];
+    }
+    let result: id = msg![env; mutable copy];
+    release(env, mutable);
+    result
+}
 
+#[cfg(all(test, windows))]
+#[test]
+fn phase28_policy_snapshot_preserves_request_and_explicit_user_agent() {
+    use crate::frameworks::foundation::ns_string::get_static_str;
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let address = get_static_str(env, "https://example.invalid/");
+    let url: id = msg_class![env; NSURL URLWithString:address];
+    let req: id = msg_class![env; NSMutableURLRequest requestWithURL:url];
+    let field = get_static_str(env, "User-Agent");
+    let a = proposed_request(env, req);
+    let original: id = msg![env; req valueForHTTPHeaderField:field];
+    let added: id = msg![env; a valueForHTTPHeaderField:field];
+    assert_eq!(original, nil);
+    assert_ne!(added, nil);
+    let lower = get_static_str(env, "user-agent");
+    let own = get_static_str(env, "existing");
+    () = msg![env; req setValue:own forHTTPHeaderField:lower];
+    let b = proposed_request(env, req);
+    let fields: id = msg![env; b allHTTPHeaderFields];
+    let count: NSUInteger = msg![env; fields count];
+    assert_eq!(count, 1);
+    let value: id = msg![env; b valueForHTTPHeaderField:lower];
+    assert_eq!(to_rust_string(env, value), "existing");
+    release(env, b);
+    release(env, a);
+    release(env, pool);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+    env.mem.free(stack);
+}
 
 #[cfg(test)]
 mod tests {

@@ -45,6 +45,13 @@ fn gzopen(env: &mut Environment, path: ConstPtr<u8>, mode: ConstPtr<u8>) -> MutV
         return Ptr::null();
     }
 
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static SAMPLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if SAMPLES.fetch_add(1,std::sync::atomic::Ordering::Relaxed) < 180 {
+            log!("fs38 gzopen {path:?}");
+        }
+    }
     let Ok(mut file) = env.fs.open(GuestPath::new(&path)) else {
         set_errno(env, ENOENT);
         return Ptr::null();
@@ -69,6 +76,9 @@ fn gzopen(env: &mut Environment, path: ConstPtr<u8>, mode: ConstPtr<u8>) -> MutV
         compressed
     };
 
+    if env.options.display_trace {
+        log!("gzip read stream opened decoded_bytes={} direct={direct}", data.len());
+    }
     let handle = env.mem.alloc(1);
     let previous = env.libc_state.zlib.streams.insert(
         handle,
@@ -97,6 +107,9 @@ fn gzread(
     let Some(stream) = libc_state.zlib.streams.get_mut(&file) else {
         return Z_STREAM_ERROR;
     };
+    if env.options.display_trace && stream.position == 0 {
+        log!("gzip initial block requested={requested} available={}", stream.data.len());
+    }
     let read = requested.min(stream.data.len().saturating_sub(stream.position));
     if read != 0 {
         mem
@@ -106,6 +119,20 @@ fn gzread(
     }
     stream.eof = read < requested || stream.position == stream.data.len();
     read.try_into().unwrap_or(i32::MAX)
+}
+
+// A handle returned by this module belongs to the host stream table.
+// Passing it to a guest library would treat a one-byte token as a gzFile.
+fn gzgetc(env: &mut Environment, file: MutVoidPtr) -> i32 {
+    let Some(stream) = env.libc_state.zlib.streams.get_mut(&file) else {
+        return -1;
+    };
+    let Some(&byte) = stream.data.get(stream.position) else {
+        stream.eof = true;
+        return -1;
+    };
+    stream.position += 1;
+    i32::from(byte)
 }
 
 fn gzclose(env: &mut Environment, file: MutVoidPtr) -> i32 {
@@ -153,6 +180,7 @@ fn gzdirect(env: &mut Environment, file: MutVoidPtr) -> i32 {
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(gzopen(_, _)),
     export_c_func!(gzread(_, _, _)),
+    export_c_func!(gzgetc(_)),
     export_c_func!(gzclose(_)),
     export_c_func!(gzeof(_)),
     export_c_func!(gzrewind(_)),
@@ -163,6 +191,31 @@ pub const FUNCTIONS: FunctionExports = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase59_gzip_mixed_reads_share_position_and_preserve_unsigned_bytes() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let handle = env.mem.alloc(1);
+        let buf = env.mem.alloc(4);
+        env.libc_state.zlib.streams.insert(handle, GzStream {
+            data: vec![11, 22, 0, 255, 128, 77],
+            position: 0, eof: false, direct: false,
+        });
+        assert_eq!(gzread(&mut env, handle, buf, 2), 2);
+        assert_eq!(gzgetc(&mut env, handle), 0);
+        assert_eq!(gzgetc(&mut env, handle), 255);
+        assert_eq!(gztell(&mut env, handle), 4);
+        assert_eq!(gzread(&mut env, handle, buf, 1), 1);
+        assert_eq!(env.mem.bytes_at(buf.cast(), 1), &[128]);
+        assert_eq!(gzgetc(&mut env, handle), 77);
+        assert_eq!(gzgetc(&mut env, handle), -1);
+        assert_eq!(gzeof(&mut env, handle), 1);
+        assert_eq!(gzrewind(&mut env, handle), 0);
+        assert_eq!(gzgetc(&mut env, handle), 11);
+        assert_eq!(gzclose(&mut env, handle), Z_OK);
+        assert_eq!(gzgetc(&mut env, handle), -1);
+        env.mem.free(buf);
+    }
 
     #[test]
     fn buffered_gzip_stream_reads_tracks_eof_and_rewinds() {

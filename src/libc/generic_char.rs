@@ -334,14 +334,15 @@ impl<T: Copy + Default + Eq + Ord + SafeRead + Debug> GenericChar<T> {
     }
 
     pub(super) fn strchr(env: &mut Environment, string: ConstPtr<T>, char: T) -> ConstPtr<T> {
-        let len = Self::strlen(env, string);
+        // Parsers often search successive suffixes of a large input.
+        // Stop at the first match instead of scanning to the end each time.
         let mut offset = 0;
         loop {
-            // if c is '\0', the function should locate the terminating '\0'
-            if env.mem.read(string + offset) == char {
+            let value = env.mem.read(string + offset);
+            if value == char {
                 return string + offset;
             }
-            if offset == len {
+            if value == Self::null() {
                 return Ptr::null();
             }
             offset += 1;

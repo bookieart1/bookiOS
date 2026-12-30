@@ -125,6 +125,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 ///
 /// Returns the time an accelerometer update is due, if any.
 pub(super) fn handle_accelerometer(env: &mut Environment) -> Option<Instant> {
+    // Home can terminate the guest inside the same event pass that would
+    // deliver a motion sample. Its weak delegate may already be gone, even
+    // during a nested run loop inside applicationWillTerminate:.
+    if env.quit_deadline.is_some() || env.return_to_app_picker {
+        return None;
+    }
     let state = &mut env.framework_state.uikit.ui_accelerometer;
 
     let delegate = state.delegate?;
@@ -192,11 +198,26 @@ pub(super) fn handle_accelerometer(env: &mut Environment) -> Option<Instant> {
     if responds {
         let _: () = msg![env; delegate accelerometer:accelerometer
                                        didAccelerate:acceleration];
+        #[cfg(windows)]
+        crate::phase1::motion_callback(x, y, z);
     }
 
     release(env, pool);
 
     env.framework_state.uikit.ui_accelerometer.due_by
+}
+
+#[test]
+fn accelerometer_scheduling_ends_when_shutdown_begins() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    env.framework_state.uikit.ui_accelerometer.delegate = Some(id::from_bits(16));
+    assert!(handle_accelerometer(env).is_some());
+    env.framework_state.uikit.ui_accelerometer.due_by = Some(Instant::now());
+    env.quit_deadline = Some(Instant::now() + Duration::from_secs(5));
+    assert_eq!(handle_accelerometer(env), None);
+    env.quit_deadline = None;
+    env.return_to_app_picker = true;
+    assert_eq!(handle_accelerometer(env), None);
 }
 
 /// Samples the same real/simulated device acceleration and monotonic timestamp

@@ -10,6 +10,34 @@
 //! topic.
 
 mod eagl;
+
+// Match the Windows recorder's sampling pattern on existing RGBA copies.
+// Keep alpha separate so transparent artwork is distinguishable from black.
+pub(crate) fn layer_sample(bytes: &[u8]) -> (u32, usize) {
+    let mut hash = 2166136261u32;
+    let mut opaque = 0;
+    for pixel in bytes.chunks_exact(4).step_by(97) {
+        let rgb = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]);
+        hash = (hash ^ rgb).wrapping_mul(16777619);
+        opaque += usize::from(pixel[3] == 255);
+    }
+    (hash, opaque)
+}
+
+
+#[test]
+fn eagl_layer_sample_distinguishes_transparent_and_changing_pixels() {
+    let mut pixels = [0u8; 4 * 98];
+    let empty = layer_sample(&pixels);
+    pixels[97 * 4] = 255;
+    let art = layer_sample(&pixels);
+    assert_ne!(empty.0, art.0);
+    assert_eq!(art.1, 0);
+    pixels[97 * 4 + 3] = 255;
+    assert_eq!(layer_sample(&pixels), (art.0, 1));
+    assert_eq!(layer_sample(&[]).1, 0);
+}
+
 mod gles_guest;
 
 use touchHLE_gl_bindings::gles11::types::GLenum;
@@ -109,10 +137,10 @@ impl State {
             .input_diagnostic_remaining
             .max(FRAMES_PER_INPUT.min(available));
 
-        const DRAW_TOTAL_BUDGET: u8 = 32;
+        let draw_budget = Self::draw_budget();
         const DRAWS_PER_INPUT: u8 = 8;
         let draw_available =
-            DRAW_TOTAL_BUDGET.saturating_sub(self.input_draw_diagnostic_emitted);
+            draw_budget.saturating_sub(self.input_draw_diagnostic_emitted);
         self.input_draw_diagnostic_remaining = self
             .input_draw_diagnostic_remaining
             .max(DRAWS_PER_INPUT.min(draw_available));
@@ -127,9 +155,18 @@ impl State {
         Some(self.input_diagnostic_emitted)
     }
 
+    fn draw_budget() -> u8 {
+        #[cfg(windows)]
+        if crate::phase1::automated() {
+            // Keep bounded samples available after menus and cutscenes.
+            return 160;
+        }
+        32
+    }
+
     fn take_input_draw_diagnostic(&mut self) -> Option<u8> {
         if self.input_draw_diagnostic_remaining == 0
-            || self.input_draw_diagnostic_emitted >= 32
+            || self.input_draw_diagnostic_emitted >= Self::draw_budget()
         {
             return None;
         }

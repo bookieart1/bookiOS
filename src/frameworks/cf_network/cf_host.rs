@@ -12,7 +12,7 @@ use crate::frameworks::core_foundation::{CFIndex, CFTypeRef};
 use crate::frameworks::foundation::ns_string::to_rust_string;
 use crate::libc::errno::ENETUNREACH;
 use crate::mem::{MutPtr, MutVoidPtr, SafeRead};
-use crate::objc::{id, msg_class, nil, objc_classes, release, retain, ClassExports, HostObject};
+use crate::objc::{id, msg, msg_class, nil, objc_classes, release, retain, ClassExports, HostObject};
 use crate::Environment;
 
 type CFHostRef = CFTypeRef;
@@ -204,6 +204,35 @@ fn CFNetworkCopySystemProxySettings(env: &mut Environment) -> CFTypeRef {
     msg_class![env; NSDictionary new]
 }
 
+pub const PROXY_CONSTANTS: crate::dyld::ConstantExports = &[
+    ("_kCFProxyTypeKey", crate::dyld::HostConstant::NSString("kCFProxyTypeKey")),
+    ("_kCFProxyTypeNone", crate::dyld::HostConstant::NSString("kCFProxyTypeNone")),
+    ("_kCFProxyTypeHTTP", crate::dyld::HostConstant::NSString("kCFProxyTypeHTTP")),
+    ("_kCFProxyTypeHTTPS", crate::dyld::HostConstant::NSString("kCFProxyTypeHTTPS")),
+    ("_kCFProxyTypeSOCKS", crate::dyld::HostConstant::NSString("kCFProxyTypeSOCKS")),
+    ("_kCFProxyHostNameKey", crate::dyld::HostConstant::NSString("kCFProxyHostNameKey")),
+    ("_kCFProxyPortNumberKey", crate::dyld::HostConstant::NSString("kCFProxyPortNumberKey")),
+    ("_kCFProxyAutoConfigurationURLKey", crate::dyld::HostConstant::NSString("kCFProxyAutoConfigurationURLKey")),
+];
+
+fn CFNetworkCopyProxiesForURL(env: &mut Environment, url: id, settings: id) -> id {
+    if url == nil || settings == nil {
+        return nil;
+    }
+    // Only resolve the offline guest's empty settings. Do not silently
+    // reinterpret custom proxy configuration as permission to connect.
+    let count: u32 = msg![env; settings count];
+    if count != 0 {
+        return msg_class![env; NSArray new];
+    }
+    use crate::frameworks::foundation::ns_string::get_static_str;
+    let key = get_static_str(env, "kCFProxyTypeKey");
+    let none = get_static_str(env, "kCFProxyTypeNone");
+    let entry: id = msg_class![env; NSDictionary dictionaryWithObject:none forKey:key];
+    let list: id = msg_class![env; NSArray arrayWithObject:entry];
+    retain(env, list)
+}
+
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFHostCreateWithName(_, _)),
     export_c_func!(CFHostCreateCopy(_, _)),
@@ -217,12 +246,32 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFHostCancelInfoResolution(_, _)),
     export_c_func!(CFStreamCreatePairWithSocketToCFHost(_, _, _, _, _)),
     export_c_func!(CFNetworkCopySystemProxySettings()),
+    export_c_func!(CFNetworkCopyProxiesForURL(_, _)),
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::frameworks::foundation::ns_string;
+
+    #[test]
+    fn offline_proxy_list_survives_autorelease_pool() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let text = ns_string::get_static_str(env, "https://offline.invalid/");
+        let url: id = msg_class![env; NSURL URLWithString:text];
+        let settings = CFNetworkCopySystemProxySettings(env);
+        let proxies = CFNetworkCopyProxiesForURL(env, url, settings);
+        release(env, settings);
+        () = msg![env; pool drain];
+        let count: u32 = msg![env; proxies count];
+        assert_eq!(count, 1);
+        let entry: id = msg![env; proxies objectAtIndex:0u32];
+        let key = ns_string::get_static_str(env, "kCFProxyTypeKey");
+        let kind: id = msg![env; entry objectForKey:key];
+        assert_eq!(kind, ns_string::get_static_str(env, "kCFProxyTypeNone"));
+        release(env, proxies);
+    }
 
     #[test]
     fn system_proxy_settings_function_is_exported() {

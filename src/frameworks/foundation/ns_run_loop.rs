@@ -381,6 +381,10 @@ fn add_perform_request_with_order(
         selector.as_str(env.mem.as_mut())
     );
     let selector_name = selector.as_str(&env.mem).to_owned();
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() && (selector_name.contains("login") || selector_name.contains("error:") || selector_name=="invoke") {
+        log!("runloop28 scheduled {target:?} {selector_name} {argument:?} lr={:#x}",env.cpu.regs()[14]);
+    }
     env.diagnostic_selector_event(
         "scheduled",
         run_loop,
@@ -653,6 +657,13 @@ pub(crate) fn run_with_timer_mode(
             uikit::ui_view::complete_animations(env);
             crate::frameworks::game_kit::complete_pending(env);
             let next_due = uikit::handle_events(env);
+            if env.return_to_app_picker && env.quit_deadline.is_some() {
+                // Home finished its save callbacks. Yield to the existing
+                // scheduler teardown before layout, timers or further guest
+                // messages (even draining the pool could call guest code).
+                env.sleep(Duration::ZERO);
+                return;
+            }
             limit_sleep_time(&mut sleep_until, next_due);
 
             uikit::ui_view::layout_if_needed(env);
@@ -734,6 +745,10 @@ pub(crate) fn run_with_timer_mode(
                     } = selector_objects.remove(index).unwrap();
                     log_dbg!("Running object selector request {target:?} {:?} {argument:?} on run loop {run_loop:?}", selector.as_str(env.mem.as_mut()));
                     let selector_name = selector.as_str(&env.mem).to_owned();
+                    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() && (selector_name.contains("login") || selector_name.contains("error:") || selector_name=="invoke") {
+        log!("runloop28 delivered {target:?} {selector_name} {argument:?} lr={:#x}",env.cpu.regs()[14]);
+    }
     env.diagnostic_selector_event(
                         "delivered",
                         run_loop,
@@ -743,9 +758,15 @@ pub(crate) fn run_with_timer_mode(
                         None,
                     );
 
-                    if selector.as_str(&env.mem).ends_with(':') {
-                        // The method may take a non-object argument.
-                        () = msg_send_no_type_checking(env, (target, selector, argument));
+                    if selector_name.ends_with(':') {
+                        if needs_empty_second_argument(&selector_name, argument) {
+                            if env.options.display_trace {
+                                log!("runloop empty second argument for {selector_name}");
+                            }
+                            () = msg_send_no_type_checking(env, (target, selector, argument, nil));
+                        } else {
+                            () = msg_send_no_type_checking(env, (target, selector, argument));
+                        }
                     } else {
                         // As on a device, a method without one ignores it.
                         () = msg_send(env, (target, selector));
@@ -993,5 +1014,22 @@ mod tests {
         );
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);
+    }
+}
+
+/// The single-object scheduling API cannot supply a second argument.
+/// Some legacy callers nevertheless enqueue a two-part selector with
+/// no object. Never expose a stale object left in r3 by an earlier call.
+/// Leave non-null arguments alone (they may carry non-object values).
+fn needs_empty_second_argument(name: &str, argument: id) -> bool {
+    argument == nil && name.ends_with(':') && name.matches(':').count() == 2
+}
+
+#[test]
+fn phase28_deferred_pair_excludes_ordinary_requests() {
+    assert!(needs_empty_second_argument("finished:error:", nil));
+    assert!(!needs_empty_second_argument("finished:error:", id::from_bits(12)));
+    for name in ["description", "setValue:", "a:b:c:", "a:b:c"] {
+        assert!(!needs_empty_second_argument(name, nil));
     }
 }

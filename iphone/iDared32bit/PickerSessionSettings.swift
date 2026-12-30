@@ -7,6 +7,58 @@
 import Combine
 import Foundation
 
+/// Sample the previous picker only when the next one starts. UIKit can
+/// legitimately keep views alive until the current run loop has drained.
+final class PickerLifetimeSample {
+    private weak var window: AnyObject?
+    private weak var controller: AnyObject?
+    private weak var model: AnyObject?
+    private var sampled = false
+
+    func observe(window: AnyObject, controller: AnyObject, model: AnyObject) {
+        self.window = window
+        self.controller = controller
+        self.model = model
+        sampled = true
+    }
+
+    var previous: String? {
+        guard sampled else { return nil }
+        return "previous picker window=\(window != nil) controller=\(controller != nil) model=\(model != nil)"
+    }
+}
+
+/// The picker receives a synchronous image source valid only during its
+/// call into Swift. Invalidate it before returning to Rust. Detached views
+/// must not load another image, even one previously in the cache.
+final class PickerPageCache<Value: AnyObject> {
+    private var source: ((Int) -> Value?)?
+    private let cache = NSCache<NSNumber, Value>()
+    private let count: Int
+    private(set) var loads = 0
+
+    init(count: Int, source: @escaping (Int) -> Value?) {
+        self.count = count
+        self.source = source
+        cache.countLimit = 96
+    }
+
+    func image(at index: Int) -> Value? {
+        guard Thread.isMainThread, index >= 0, index < count, let source else { return nil }
+        let key = NSNumber(value: index)
+        if let image = cache.object(forKey: key) { return image }
+        guard let image = source(index) else { return nil }
+        loads += 1
+        cache.setObject(image, forKey: key)
+        return image
+    }
+
+    func close() {
+        source = nil
+        cache.removeAllObjects()
+    }
+}
+
 /// A choice (`choices` set) or a switch. Values are a choice's index, or
 /// 1 for a switch that's on.
 struct PickerQuickOption: Decodable {
@@ -14,13 +66,6 @@ struct PickerQuickOption: Decodable {
     let footer: String
     let choices: [String]?
     let defaultValue: Int
-    struct Comparison: Decodable {
-        let identifier: String
-        let name: String
-        let action: String
-    }
-    let tests: [Comparison]
-    var pickerDefault: Int { tests.isEmpty ? defaultValue : 1 }
     func accepts(_ value: Int) -> Bool {
         if let choices = choices { return choices.indices.contains(value) }
         return value == 0 || value == 1
@@ -58,7 +103,7 @@ final class PickerSessionSettings: ObservableObject {
 
     func value(for option: PickerQuickOption) -> Int {
         guard let saved = overrides[option.label], option.accepts(saved) else {
-            return option.pickerDefault
+            return option.defaultValue
         }
         return saved
     }
@@ -66,15 +111,7 @@ final class PickerSessionSettings: ObservableObject {
     func set(_ option: PickerQuickOption, to value: Int) {
         guard option.accepts(value), self.value(for: option) != value else { return }
         var next = overrides
-        next[option.label] = value == option.pickerDefault ? nil : value
-        save(next)
-    }
-
-    func setExperiments(_ options: [PickerQuickOption], enabled: Bool) {
-        var next = overrides
-        for option in options where !option.tests.isEmpty {
-            next[option.label] = enabled ? nil : 0
-        }
+        next[option.label] = value == option.defaultValue ? nil : value
         save(next)
     }
 
@@ -82,12 +119,7 @@ final class PickerSessionSettings: ObservableObject {
         save([:])
     }
 
-    func launchValues(_ options: [PickerQuickOption], identifier: String) -> [Int] {
-        let game = identifier.lowercased()
-        return options.map { option in
-            if option.tests.isEmpty { return value(for: option) }
-            guard option.tests.contains(where: { $0.identifier.lowercased() == game }) else { return 0 }
-            return value(for: option)
-        }
+    func launchValues(_ options: [PickerQuickOption]) -> [Int] {
+        options.map { value(for: $0) }
     }
 }

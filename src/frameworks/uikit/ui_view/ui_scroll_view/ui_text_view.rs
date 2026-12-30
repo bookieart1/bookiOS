@@ -350,6 +350,22 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     };
 
+    #[cfg(windows)]
+    let rect = if crate::phase1::automated() {
+        static COUNT: std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+        if COUNT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)<48 {
+            let view_frame: CGRect = msg![env; this frame];
+            log!("text28 {this:?} rect={rect:?} frame={view_frame:?} offset={content_offset:?} trial={}",env.options.test_text_inset);
+        }
+        if env.options.test_text_inset {
+            // Diagnostic: test vertical padding before changing measurement
+            // or line wrapping. Do not alter the view or hit rectangle.
+            let mut r=rect;
+            r.origin.y += 8.0;
+            r.size.height=(rect.size.height-8.0).max(0.0);
+            r
+        } else { rect }
+    } else { rect };
 
     log_dbg!("UItextView text rendering in rect {:?}", rect);
     let _size: CGSize = msg![env; text drawInRect:rect

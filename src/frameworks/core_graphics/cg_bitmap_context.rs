@@ -1142,6 +1142,13 @@ pub(crate) fn draw_image_rows(
     //);
 
     let (image_width, image_height) = image.dimensions();
+    #[cfg(windows)]
+    if crate::phase1::automated() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if true && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)<96 {
+            log!("pixels26 draw {}x{} dst={}x{} addr={:?} ctm={:?} rect={:?} lr={:x}",image_width,image_height,drawer.width(),drawer.height(),drawer.bitmap_info.data,drawer.transform,rect,env.cpu.regs()[14]);
+        }
+    }
 
     // TODO: non-nearest-neighbour filtering? (what does CG actually do?)
 

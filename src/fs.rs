@@ -393,8 +393,11 @@ impl GuestFile {
         GuestFile::File(file)
     }
 
-    fn from_ipa_file(file: &IpaFileRef) -> GuestFile {
-        GuestFile::IpaBundleFile(file.open())
+    fn from_ipa_file(file: &IpaFileRef) -> std::io::Result<GuestFile> {
+        file.open().map(GuestFile::IpaBundleFile).map_err(|err| {
+            log!("IPA resource unavailable: {}", err);
+            err
+        })
     }
 
     fn from_resource_file(file: paths::ResourceFile) -> GuestFile {
@@ -574,7 +577,7 @@ fn node_modified(node: &FsNode) -> Result<i64, ()> {
             // This shouldn't be a big problem as we're always assuming
             // GMT in the codebase right now.
             // TODO: double check that when we support different timezones
-            FileLocation::IpaFileRef(ipa_file_ref) => Ok(ipa_file_ref.get_last_modified().into()),
+            FileLocation::IpaFileRef(ipa_file_ref) => ipa_file_ref.get_last_modified(),
             FileLocation::Path(path) => host_modified(path),
             FileLocation::GuestLink { .. } => Err(()),
             _ => unimplemented!(),
@@ -969,7 +972,7 @@ impl Fs {
         let node = self.lookup_node(path).ok_or(())?;
         match node {
             FsNode::File { location, .. } => match location {
-                FileLocation::IpaFileRef(ipa_file_ref) => Ok(ipa_file_ref.get_size()),
+                FileLocation::IpaFileRef(ipa_file_ref) => ipa_file_ref.get_size(),
                 FileLocation::Path(path) => {
                     fs::metadata(path).map(|meta| meta.len()).map_err(|_| ())
                 }
@@ -1040,7 +1043,7 @@ impl Fs {
                     let host_file = handle_open_err(File::open(host_path), host_path);
                     Ok(GuestFile::from_host_file(host_file))
                 }
-                FileLocation::IpaFileRef(file) => Ok(GuestFile::from_ipa_file(file)),
+                FileLocation::IpaFileRef(file) => GuestFile::from_ipa_file(file).map_err(|_| ()),
                 FileLocation::ResourceFilePath(name) => {
                     let resource_file = handle_open_err(paths::ResourceFile::open(name), name);
                     Ok(GuestFile::from_resource_file(resource_file))
@@ -1173,7 +1176,7 @@ impl Fs {
                         }
                         FileLocation::IpaFileRef(file) => {
                             assert!(!(writeable || append || write));
-                            return Ok(GuestFile::from_ipa_file(file));
+                            return GuestFile::from_ipa_file(file).map_err(FsError::IoError);
                         }
                         FileLocation::ResourceFilePath(name) => {
                             assert!(!(writeable || append || write));

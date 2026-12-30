@@ -168,13 +168,16 @@ fn view_contains_touch_view(env: &mut Environment, ancestor: id, mut touch_view:
     false
 }
 
-fn event_touch_for_view(env: &mut Environment, event: id, view: id) -> Option<id> {
+fn event_touch_for_view(env: &mut Environment, event: id, view: id, phase: UITouchPhase) -> Option<id> {
     let touches = env.objc.borrow::<UIEventHostObject>(event).touches;
     let array: id = msg![env; touches allObjects];
     let count: NSUInteger = msg![env; array count];
     (0..count).find_map(|index| {
         let touch: id = msg![env; array objectAtIndex:index];
-        let touch_view = env.objc.borrow::<UITouchHostObject>(touch).view;
+        // allTouches also contains stationary contacts from earlier events.
+        let host = env.objc.borrow::<UITouchHostObject>(touch);
+        if host.phase != phase { return None; }
+        let touch_view = host.view;
         view_contains_touch_view(env, view, touch_view).then_some(touch)
     })
 }
@@ -265,7 +268,7 @@ fn process_recognizers_for_view(
         let pan_class = env.objc.get_known_class("UIPanGestureRecognizer", &mut env.mem);
 
         if env.objc.class_is_subclass_of(class, tap_class) {
-            let touch = event_touch_for_view(env, event, view);
+            let touch = event_touch_for_view(env, event, view, delivered_phase);
             let Some(touch) = touch else { continue };
             let location = touch_location(env, touch);
             match delivered_phase {
@@ -309,7 +312,7 @@ fn process_recognizers_for_view(
         }
 
         if env.objc.class_is_subclass_of(class, pan_class) {
-            let touch = event_touch_for_view(env, event, view);
+            let touch = event_touch_for_view(env, event, view, delivered_phase);
             let Some(touch) = touch else { continue };
             let location = touch_location(env, touch);
             let timestamp = env.objc.borrow::<UITouchHostObject>(touch).timestamp;
@@ -389,7 +392,8 @@ fn process_recognizers_for_view(
             let dx = b.x - a.x;
             let dy = b.y - a.y;
             let distance = (dx * dx + dy * dy).sqrt();
-            let timestamp = env.objc.borrow::<UITouchHostObject>(touches[0]).timestamp;
+            // Either finger may be stationary. The event timestamps the pair.
+            let timestamp = env.objc.borrow::<UIEventHostObject>(event).timestamp;
             let host = env
                 .objc
                 .borrow_mut::<UIPinchGestureRecognizerHostObject>(recognizer);
@@ -447,6 +451,16 @@ pub(super) fn process_touches(
         process_recognizers_for_view(env, recognizer_view, event, delivered_phase);
         recognizer_view = msg![env; recognizer_view superview];
     }
+}
+
+// Translation and velocity are both vectors. Subtract the converted
+// origin to exclude offsets introduced by the view hierarchy.
+fn vector_in_view(env: &mut Environment, view: id, vector: CGPoint) -> CGPoint {
+    if view == nil { return vector; }
+    let zero = CGPoint { x: 0.0, y: 0.0 };
+    let start: CGPoint = msg![env; view convertPoint:zero fromView:nil];
+    let end: CGPoint = msg![env; view convertPoint:vector fromView:nil];
+    CGPoint { x: end.x - start.x, y: end.y - start.y }
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -637,12 +651,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (CGPoint)translationInView:(id)view {
     let translation = env.objc.borrow::<UIPanGestureRecognizerHostObject>(this).translation;
-    if view == nil { translation } else {
-        let zero = CGPoint { x: 0.0, y: 0.0 };
-        let start: CGPoint = msg![env; view convertPoint:zero fromView:nil];
-        let end: CGPoint = msg![env; view convertPoint:translation fromView:nil];
-        CGPoint { x: end.x - start.x, y: end.y - start.y }
-    }
+    vector_in_view(env, view, translation)
 }
 - (())setTranslation:(CGPoint)translation inView:(id)view {
     let translation = if view == nil { translation } else {
@@ -653,8 +662,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     };
     env.objc.borrow_mut::<UIPanGestureRecognizerHostObject>(this).translation = translation;
 }
-- (CGPoint)velocityInView:(id)_view {
-    env.objc.borrow::<UIPanGestureRecognizerHostObject>(this).velocity
+- (CGPoint)velocityInView:(id)view {
+    let velocity = env.objc.borrow::<UIPanGestureRecognizerHostObject>(this).velocity;
+    vector_in_view(env, view, velocity)
 }
 - (())dealloc {
     let _ = std::mem::take(env.objc.borrow_mut::<UIPanGestureRecognizerHostObject>(this));

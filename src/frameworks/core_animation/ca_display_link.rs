@@ -82,7 +82,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setFrameInterval:(NSInteger)frameInterval {
     log_dbg!("[(CADisplayLink*){:?} setFrameInterval:{}]", this, frameInterval);
-    assert!(frameInterval >= 1);
+    // Values below one are undefined. Preserve the last valid timer and
+    // reported interval rather than creating a zero-period busy loop.
+    if frameInterval < 1 {
+        log_once!("Ignoring invalid display link frame interval");
+        return;
+    }
     let interval = frameInterval as f64 / 60.0;
     let ns_timer = env.objc.borrow::<CADisplayLinkHostObject>(this).ns_timer;
     set_time_interval(env, ns_timer, interval);
@@ -172,6 +177,14 @@ mod tests {
         () = msg![env; link setFrameInterval:3i32];
         let updated: NSInteger = msg![env; link frameInterval];
         assert_eq!(updated, 3);
+        for invalid in [0i32, -1, i32::MIN] {
+            () = msg![env; link setFrameInterval:invalid];
+            let retained: NSInteger = msg![env; link frameInterval];
+            assert_eq!(retained, 3);
+        }
+        () = msg![env; link setFrameInterval:1i32];
+        let restored: NSInteger = msg![env; link frameInterval];
+        assert_eq!(restored, 1);
         release(env, link);
         release(env, timer);
     }

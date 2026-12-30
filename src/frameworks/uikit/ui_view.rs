@@ -94,6 +94,7 @@ pub struct State {
     /// intentionally stores no strong object references.
     recent_view_transitions: VecDeque<ViewTransitionDiagnostic>,
     implode_hit_test_events: u8,
+    touch_policy_events: u8,
     /// The intermediary detach in insertSubview is not a second move.
     moving_view: Option<id>,
 }
@@ -134,11 +135,12 @@ pub struct UIViewHostObject {
     clears_context_before_drawing: bool,
     user_interaction_enabled: bool,
     multiple_touch_enabled: bool,
+    pub(super) exclusive_touch: bool,
     /// Gesture recognizers attached to the view. These are strong references;
     /// each recognizer's view property is weak.
     pub(super) gesture_recognizers: Vec<id>,
     /// Whether `layoutSubviews` should be called before the next frame.
-    needs_layout: bool,
+    pub(super) needs_layout: bool,
     accessibility_element: bool,
     accessibility_traits: u64,
     autoresizes_subviews: bool,
@@ -163,6 +165,7 @@ impl Default for UIViewHostObject {
             clears_context_before_drawing: true,
             user_interaction_enabled: true,
             multiple_touch_enabled: false,
+            exclusive_touch: false,
             gesture_recognizers: Vec::new(),
             needs_layout: true,
             accessibility_element: false,
@@ -190,6 +193,58 @@ pub(super) fn empty_wrapper_parent(env: &Environment, view: id) -> Option<id> {
     let host = env.objc.borrow::<UIViewHostObject>(view);
     (host.superview != nil && host.subviews.is_empty() && host.gesture_recognizers.is_empty())
         .then_some(host.superview)
+}
+
+/// A nested presenter may share its window root with a separate GL surface.
+/// Removing that whole root would also disconnect the active renderer.
+pub(super) fn shares_root_with_drawable(env: &mut Environment, root: id, view: id) -> bool {
+    if root == nil || root == view {
+        return false;
+    }
+    let mut branch = view;
+    while branch != nil {
+        let parent = env.objc.borrow::<UIViewHostObject>(branch).superview;
+        if parent == root { break; }
+        branch = parent;
+    }
+    if branch == nil { return false; }
+    let siblings = env.objc.borrow::<UIViewHostObject>(root).subviews.clone();
+    let gl = env.objc.get_known_class("CAEAGLLayer", &mut env.mem);
+    siblings.into_iter().filter(|&v| v != branch).any(|v| {
+        let layer = env.objc.borrow::<UIViewHostObject>(v).layer;
+        if layer == nil { return false; }
+        let class: Class = msg![env; layer class];
+        env.objc.class_is_subclass_of(class, gl)
+    })
+}
+
+#[test]
+fn nested_modal_preserves_only_a_separate_drawable() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    env.bundle.set_fake_identity_for_test();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let root: id = msg_class![env; UIView new];
+    let child: id = msg_class![env; UIView new];
+    let other: id = msg_class![env; UIView new];
+    () = msg![env; root addSubview:child];
+    () = msg![env; root addSubview:other];
+    assert!(!shares_root_with_drawable(env, root, child));
+    let gl: id = msg_class![env; CAEAGLLayer new];
+    let layer = &mut env.objc.borrow_mut::<UIViewHostObject>(other).layer;
+    let old = std::mem::replace(layer, gl);
+    assert!(shares_root_with_drawable(env, root, child));
+    assert!(!shares_root_with_drawable(env, root, other));
+    assert!(!shares_root_with_drawable(env, root, root));
+    env.objc.borrow_mut::<UIViewHostObject>(other).layer = old;
+    release(env, gl);
+    release(env, child);
+    release(env, other);
+    release(env, root);
+    release(env, pool);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+    env.mem.free(stack);
 }
 
 pub fn set_view_controller(env: &mut Environment, view: id, controller: id) {
@@ -593,7 +648,7 @@ pub(crate) fn interrupt_animation_group(env: &mut Environment, group: id) {
 // marker is restored across nested moves of unrelated views.
 fn prepare_insert(env: &mut Environment, view: id, parent: id) -> bool {
     retain(env, view);
-    if !env.options.test_launch_views {
+    if !env.options.test_move_callbacks {
         () = msg![env; view removeFromSuperview];
         return false;
     }
@@ -776,10 +831,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (())commitAnimations {
     log_dbg!("[UIView commitAnimations]");
-    // Windows comparison only. A guest can conditionally open a block,
-    // then commit unconditionally. Do not consume a lower-level CA transaction.
     #[cfg(windows)]
-    if env.options.test_unpaired_view_commit && env.framework_state.uikit.ui_view.animation_block_count == 0 {
+    if env.options.display_trace && crate::phase1::automated() {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            log!("control26 commit depth={}",env.framework_state.uikit.ui_view.animation_block_count);
+        }
+    }
+    // A commit without a UIView animation block has no matching begin.
+    // Never consume an unrelated Core Animation transaction here.
+    if env.framework_state.uikit.ui_view.animation_block_count == 0 {
         return;
     }
 
@@ -835,6 +896,10 @@ pub const CLASSES: ClassExports = objc_classes! {
             let stop_key = get_static_str(env, touchHLE_kCATransactionAnimationDidStopSelector);
             let explicit_stop: id = msg_class![env; CATransaction valueForKey:stop_key];
             let empty_stop = total_animation_count == 0 && explicit_stop != nil && did_stop_selector.is_some();
+            #[cfg(windows)]
+            if crate::phase1::probe("audioFlow") {
+                log!("transition29 count={total_animation_count} delegate={delegate:?} stop={:?}", did_stop_selector.map(|s| s.as_str(&env.mem)));
+            }
             let expected = total_animation_count + u32::from(empty_stop);
             () = msg![env; animation_delegate setTotalAnimationCount:expected];
             if empty_stop {
@@ -1080,6 +1145,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow::<UIViewHostObject>(this).multiple_touch_enabled
 }
 - (())setMultipleTouchEnabled:(bool)enabled {
+    if env.options.display_trace && env.framework_state.uikit.ui_view.touch_policy_events < 32 {
+        env.framework_state.uikit.ui_view.touch_policy_events += 1;
+        let previous = env.objc.borrow::<UIViewHostObject>(this).multiple_touch_enabled;
+        let class = crate::objc::ObjC::try_read_isa(this, &env.mem)
+            .and_then(|c| env.objc.try_get_class_name(c)).unwrap_or("unknown");
+        log!("touch-policy view={this:?} class={class} previous={previous} enabled={enabled}");
+    }
     env.objc.borrow_mut::<UIViewHostObject>(this).multiple_touch_enabled = enabled;
 }
 
@@ -1123,7 +1195,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())setExclusiveTouch:(bool)exclusive {
-    log!("TODO: ignoring setExclusiveTouch:{} for view {:?}", exclusive, this);
+    env.objc.borrow_mut::<UIViewHostObject>(this).exclusive_touch = exclusive;
+}
+
+- (bool)isExclusiveTouch {
+    env.objc.borrow::<UIViewHostObject>(this).exclusive_touch
 }
 
 - (())layoutSubviews {
@@ -1379,7 +1455,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let idx = subviews.iter().position(|&subview| subview == this).unwrap();
     let subview = subviews.remove(idx);
     assert!(subview == this);
-    if env.options.test_launch_views && env.framework_state.uikit.ui_view.moving_view != Some(this) {
+    if env.options.test_move_callbacks && env.framework_state.uikit.ui_view.moving_view != Some(this) {
         notify_move(env, this);
     }
     release(env, this);
@@ -1400,6 +1476,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         clears_context_before_drawing: _,
         user_interaction_enabled: _,
         multiple_touch_enabled: _,
+        exclusive_touch: _,
         gesture_recognizers,
         needs_layout: _,
         accessibility_element: _,
@@ -1900,6 +1977,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         ..
     } = *env.objc.borrow::<UIViewAnimationDelegateHostObject>(this);
     if finished_animation_count == total_animation_count && delegate != nil && did_stop_selector.is_some() {
+        #[cfg(windows)]
+        if crate::phase1::probe("audioFlow") { log!("transition29 finished delegate={delegate:?}"); }
         let did_stop_selector = did_stop_selector.unwrap();
         let finished: id = msg_class![env; NSNumber numberWithBool:finished];
         log_dbg!("Notifying delegate {:?} {:?} {} with args {:?}, {:?}, {:?}", delegate, did_stop_selector, did_stop_selector.as_str(&env.mem), animation_id, finished, context);
@@ -1923,7 +2002,7 @@ mod tests {
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
         let pool: id = msg_class![env; NSAutoreleasePool new];
         assert!(!env.options.test_unpaired_view_commit);
-        assert_eq!(env.options.parse_argument("--test-unpaired-view-commit"), Ok(true));
+        // The unmatched commit must be safe under default settings.
         () = msg_class![env; UIView commitAnimations];
         assert!(ca_transaction::ThreadLocalState::get_current_transaction(env).is_none());
         () = msg_class![env; CATransaction begin];
@@ -2343,10 +2422,10 @@ fn phase28_view_move_notifies_once_after_each_change_and_handles_removal() {
     let other:id=msg_class![env;UIView new];
     let view:id=msg_class![env;Phase28MoveView new];
     MOVES.with(|calls|calls.borrow_mut().clear());
+    assert!(env.options.test_move_callbacks);
     ()=msg![env;a addSubview:view];
     ()=msg![env;view removeFromSuperview];
-    MOVES.with(|calls|assert!(calls.borrow().is_empty()));
-    env.options.test_launch_views=true;
+    MOVES.with(|calls|assert_eq!(calls.take(), [a, nil]));
     ()=msg![env;a addSubview:other];
     ()=msg![env;a addSubview:view];
     ()=msg![env;a addSubview:view];

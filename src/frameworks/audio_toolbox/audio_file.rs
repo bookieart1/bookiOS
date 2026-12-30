@@ -97,6 +97,13 @@ pub fn AudioFileOpenURL(
     return_if_null!(in_file_ref);
 
     assert!(in_permissions == kAudioFileReadPermission); // writing TODO
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+            log!("coverage26 audio hint={in_file_type_hint:#x}");
+        }
+    }
 
     // The hint is optional and is supposed to only be used for certain file
     // formats that can't be uniquely identified, which we don't support so far.
@@ -116,6 +123,8 @@ pub fn AudioFileOpenURL(
     }
 
     let path = to_rust_path(env, in_file_ref);
+    #[cfg(windows)]
+    if crate::phase1::probe("audioFlow") { log!("audioFlow opening {path:?}"); }
     let audio_file = match audio::AudioFile::open_for_packets(path.as_ref(), &env.fs) {
         Ok(audio_file) => audio_file,
         Err(error) => {

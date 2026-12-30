@@ -53,7 +53,7 @@ pub(super) fn pattern_image(env: &Environment, color: id) -> id {
         .map(|obj| obj.pattern).unwrap_or(nil)
 }
 
-pub(crate) fn solid_cg_color(env: &Environment, color: id) -> Option<CGColorRef> {
+pub(crate) fn solid_layer_color(env: &Environment, color: id) -> Option<CGColorRef> {
     let color = env.objc.get_host_object(color)?.as_any().downcast_ref::<UIColorHostObject>()?;
     (color.pattern == nil && color.cg_color != nil).then_some(color.cg_color)
 }
@@ -372,6 +372,9 @@ fn phase28_static_text_colors_are_stable_and_distinct() {
     let white: id = msg_class![env; UIColor whiteColor];
     let again: id = msg_class![env; UIColor lightTextColor];
     assert_eq!(light, again);
+    let cg = solid_layer_color(env, light).unwrap();
+    assert_eq!(cg_color::to_rgba(&env.objc, cg), (1.0, 1.0, 1.0, 0.6));
+    assert!(solid_layer_color(env, cg).is_none());
     assert_eq!(get_rgba(&env.objc, light), (1.0, 1.0, 1.0, 0.6));
     assert_eq!(get_rgba(&env.objc, dark), (0.0, 0.0, 0.0, 1.0));
     assert_eq!(get_rgba(&env.objc, white), (1.0, 1.0, 1.0, 1.0));

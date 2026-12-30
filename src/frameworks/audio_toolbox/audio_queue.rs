@@ -61,6 +61,7 @@ struct AudioQueueHostObject {
     format: AudioStreamBasicDescription,
     callback_proc: AudioQueueOutputCallback,
     callback_user_data: MutVoidPtr,
+    on_drain: Option<fn(&mut Environment, MutVoidPtr, AudioQueueRef)>,
     /// Weak reference
     run_loop: CFRunLoopRef,
     volume: f32,
@@ -226,6 +227,7 @@ pub fn AudioQueueNewOutput(
         aq_is_running_proc: None,
         aq_is_running_user_data: None,
         is_running_handler: false,
+        on_drain: None,
         dispose_when_stopped: false,
         frames_played: 0,
         started: false,
@@ -284,6 +286,8 @@ pub fn AudioQueueSetParameter(
     in_param_id: AudioQueueParameterID,
     in_value: AudioQueueParameterValue,
 ) -> OSStatus {
+    #[cfg(any(windows, target_os = "ios"))]
+    if in_param_id == kAudioQueueParam_Volume { crate::audio::openal::meter::gain(in_value); }
     return_if_null!(in_aq);
 
     assert!(in_param_id == kAudioQueueParam_Volume); // others unimplemented
@@ -1102,7 +1106,21 @@ pub fn decode_buffer(
     }
 }
 
+#[cfg(windows)]
+fn windows_pcm_depth(frames: u32, hz: f64) -> usize {
+    if frames == 0 || !hz.is_finite() || hz <= 0.0 { return 2; }
+    (0.2 * hz / f64::from(frames)).ceil().clamp(2.0,4.0) as usize
+}
 
+#[cfg(all(windows,test))]
+#[test]
+fn phase28_pcm_depth_is_bounded() {
+    assert_eq!(windows_pcm_depth(0,44100.0),2);
+    assert_eq!(windows_pcm_depth(1024,f64::NAN),2);
+    assert_eq!(windows_pcm_depth(2048,44100.0),4);
+    assert_eq!(windows_pcm_depth(4096,44100.0),3);
+    assert_eq!(windows_pcm_depth(8192,44100.0),2);
+}
 
 /// Ensure an audio queue has an OpenAL source and at least one queued OpenAL
 /// buffer.
@@ -1153,6 +1171,22 @@ fn prime_audio_queue(env: &mut Environment, in_aq: AudioQueueRef) -> Result<u32,
         let unprocessed_buffers = al_buffers_queued - al_buffers_processed;
 
         let depth = 2;
+        #[cfg(windows)]
+        let depth = if crate::phase1::bounce_audio()
+            && host_object.offline_render_format.is_none()
+            && host_object.format.format_id == kAudioFormatLinearPCM
+            && host_object.format.bytes_per_frame != 0
+        {
+            let supplied = host_object.buffer_queue.len();
+            crate::phase1::render_stat(3, supplied as u32);
+            crate::phase1::render_stat(4, unprocessed_buffers as u32);
+            host_object.buffer_queue.front().map_or(depth, |buffer| {
+                let frames = env.mem.read(*buffer).audio_data_byte_size / host_object.format.bytes_per_frame;
+                let hz = host_object.format.sample_rate;
+                crate::phase1::render_stat(5, (1000.0 * f64::from(frames) / hz) as u32);
+                windows_pcm_depth(frames, hz)
+            })
+        } else { depth };
         if unprocessed_buffers >= depth || al_buffers_queued == host_object.buffer_queue.len() {
             break;
         }
@@ -1409,6 +1443,18 @@ pub(crate) fn fully_stopped_for_test(env: &mut Environment, queue: AudioQueueRef
     !host.started && !host.is_running_handler && host.is_running == AudioQueueIsRunning::Stopped
 }
 
+pub(crate) fn on_running_queue_drain(
+    env: &mut Environment,
+    queue: AudioQueueRef,
+    callback: fn(&mut Environment, MutVoidPtr, AudioQueueRef),
+) {
+    let host = State::get(&mut env.framework_state).audio_queues.get_mut(&queue).unwrap();
+    // Short clips can hit EOF while prefetching, before playback starts.
+    if host.is_running == AudioQueueIsRunning::Running {
+        host.on_drain = Some(callback);
+    }
+}
+
 pub(crate) fn handle_with_callback(
     env: &mut Environment,
     in_aq: AudioQueueRef,
@@ -1497,6 +1543,8 @@ pub(crate) fn handle_with_callback(
             // one buffer it hasn't processed yet. We need to change our queue
             // handling.
             if al_source_state == al::AL_STOPPED {
+                #[cfg(windows)]
+                if crate::phase1::bounce_audio() { crate::phase1::render_stat(0,1); }
                 context.SourcePlay(al_source);
                 log_dbg!("Restarted OpenAL source for queue {:?}", in_aq);
             }
@@ -1517,7 +1565,18 @@ pub(crate) fn handle_with_callback(
                 "OpenAL source stopped for queue {:?}, completing asynchronous stop.",
                 in_aq
             );
+            let queue = State::get(&mut env.framework_state).audio_queues.get_mut(&in_aq).unwrap();
+            let completion = queue.on_drain.take();
+            let data = queue.callback_user_data;
             finish_stopping_audio_queue(env, in_aq);
+            if let Some(callback) = completion {
+                if let Some(queue) = State::get(&mut env.framework_state).audio_queues.get_mut(&in_aq) {
+                    queue.is_running_handler = false;
+                    // The callback may synchronously dispose this queue or start another.
+                    callback(env, data, in_aq);
+                }
+                return;
+            }
 
             if !State::get(&mut env.framework_state)
                 .audio_queues
@@ -1592,6 +1651,11 @@ pub fn AudioQueueStart(
     in_aq: AudioQueueRef,
     in_device_start_time: ConstPtr<AudioTimeStamp>,
 ) -> OSStatus {
+    #[cfg(any(windows, target_os = "ios"))]
+    {
+        use crate::audio::openal::meter::{record, Stage};
+        record(Stage::Queue);
+    }
     return_if_null!(in_aq);
 
     assert!(in_device_start_time.is_null()); // TODO

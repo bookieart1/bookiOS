@@ -314,7 +314,7 @@ Other options:
         chosen carefully on a per-game basis.
 
     --diagnostics=off|flight
-        Default: flight for every app. A bounded API/Objective-C flight
+        Off by default. Level 3 also enables recording. A bounded API/Objective-C flight
         recorder keeps 96 recent boundaries, 24 candidate nil/resource
         failures, and 24 five-second progress samples. Reports on panic or
         return to the picker, plus at most 12 live progress lines per launch.
@@ -330,7 +330,7 @@ Other options:
         history from startup without retaining objects or changing validity.
         These share a 64-address cap with automatic resource-name watches.
         Addresses can move between launches/builds; a missing record does not
-        rule out a lifetime bug. Has no effect with --diagnostics=off.
+        rule out a lifetime bug. Only active while recording.
 
     --ns-user-defaults-profile=baseline|rfq-10b500-old-linked-v1
         Selects the ordinary NSUserDefaults property-list contract or an
@@ -340,8 +340,6 @@ Other options:
         baseline is retained only for controlled reversal and diagnosis.
 
     --openfeint-profile=baseline|guest-local-init-v1
-        Selects ordinary guest OpenFeint class loading or an explicit
-        diagnostic rollback. guest-local-init-v1 is the default for every
-        application containing OpenFeint classes. baseline restores the old
-        fake-class behavior for controlled reversal. Networking remains
-        independently disabled unless explicitly enabled.
+        The default baseline uses substitute classes. Select guest-local-init-v1
+        to load the guest classes for comparison. Network access remains off
+        unless explicitly enabled.

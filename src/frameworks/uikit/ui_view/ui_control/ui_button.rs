@@ -156,6 +156,16 @@ fn update(env: &mut Environment, this: id) {
     let background_image_view: id = msg![env; this backgroundImageView];
     let background_image: id = msg![env; this currentBackgroundImage];
     () = msg![env; background_image_view setImage:background_image];
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
+
+        use crate::frameworks::uikit::ui_image::probe_size;
+        if (image!=nil || background_image!=nil) && N.fetch_add(1,Relaxed)<90 {
+            log!("button28 {this:?} front={:?} bg={:?}",probe_size(env,image),probe_size(env,background_image));
+        }
+    }
 }
 
 fn init_common(env: &mut Environment, this: id) -> id {

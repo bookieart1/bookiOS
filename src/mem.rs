@@ -41,6 +41,16 @@ pub(crate) fn picker_memory_snapshot() {
         host::live_mapping_count(), host::host_virtual_memory_state());
 }
 
+// Sample on both sides of the native picker with the same Rust catalog,
+// JSON, and icon pointers still live. No guest VM should exist here.
+#[cfg(target_os = "ios")]
+pub(crate) fn picker_bridge_snapshot(scan_id: u64, phase: &str) {
+    echo_no_panic!(
+        "Guest lifecycle picker bridge: scan={} phase={} live_mapping_count={} {}",
+        scan_id, phase, host::live_mapping_count(), host::host_virtual_memory_state()
+    );
+}
+
 pub(crate) fn guest_attempt_start() -> u64 {
     host::next_generation()
 }
@@ -730,7 +740,8 @@ impl Mem {
 
         if !self.zero_memory_on_free && alloc.size.get() <= HeapAllocator::HEAP_ALLOCATION_THRESHOLD
         {
-            self.bytes_at_mut(ptr.cast(), size).fill(0);
+            // malloc_size exposes the whole rounded allocation to the guest.
+            self.bytes_at_mut(ptr.cast(), alloc.size.get()).fill(0);
         }
         log_dbg!("Allocated {:?} ({:#x} bytes)", ptr, size);
         ptr
@@ -950,6 +961,27 @@ impl Mem {
 #[cfg(test)]
 mod diagnostic_write_tests {
     use super::*;
+
+    #[test]
+    fn phase28_heap_clear_timing_keeps_reused_capacity_clean() {
+        for on_free in [true, false] {
+            let mut mem = Mem::new();
+            mem.zero_memory_on_free = on_free;
+            let p = mem.alloc(13);
+            let capacity = mem.malloc_size(p.cast_const());
+            mem.bytes_at_mut(p.cast(), capacity).fill(0xab);
+            mem.free(p);
+            let expected = if on_free { 0 } else { 0xab };
+            assert!(mem
+                .bytes_at_mut(p.cast(), capacity)
+                .iter()
+                .all(|&v| v == expected));
+            let q = mem.alloc(13);
+            assert_eq!(p, q);
+            assert!(mem.bytes_at_mut(q.cast(), capacity).iter().all(|&v| v == 0));
+            mem.free(q);
+        }
+    }
 
     #[test]
     fn configured_guest_write_watch_is_overlap_aware_and_bounded() {

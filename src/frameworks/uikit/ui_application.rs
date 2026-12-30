@@ -198,6 +198,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     if !env.framework_state.uikit.ui_view.ui_window.launch_layout_closed {
         env.framework_state.uikit.ui_view.ui_window.requested_launch_rotation = Some(env.window().current_rotation());
     }
+    #[cfg(windows)]
+    if env.options.keep_launch_landscape {
+        let current = env.window().current_rotation();
+        let state = &mut env.framework_state.uikit.ui_view.ui_window;
+        if state.launch_layout_closed && !state.first_game_present {
+            state.late_rotation = Some(current);
+        }
+    }
     if prev_orientation != env.window().current_rotation() {
         generate_device_orientation_notification(env);
     }
@@ -247,6 +255,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (bool)openURL:(id)url { // NSURL
+    #[cfg(windows)]
+    if crate::phase1::automated() {
+        echo!("Pilot blocked an external URL before host dispatch. Stopping this replay.");
+        crate::window::set_picker_return_reason(crate::window::PickerReturnReason::ExternalUrl);
+        env.return_to_app_picker = true;
+        return false;
+    }
 
     // Already quitting: Super Monkey Ball keeps opening the URL every frame!
     if env.return_to_app_picker {
@@ -437,7 +452,7 @@ fn visit_launch_views(env: &mut Environment, mut visit: impl FnMut(&mut Environm
     let registry = &env.framework_state.uikit.ui_view;
     // layoutIfNeeded walks the children itself. Unattached staging views
     // have no hierarchy to render until the application installs them.
-    let views = if env.options.test_launch_views {
+    let views = if env.options.test_mounted_layout {
         registry.ui_window.windows.clone()
     } else {
         registry.views.clone()
@@ -725,11 +740,14 @@ pub(super) fn notify_did_become_active(env: &mut Environment) {
     let notif_name = get_static_str(env, UIApplicationDidBecomeActiveNotification);
     () = msg![env; center postNotificationName:notif_name object:ui_application userInfo:nil];
 
+    // Consume the pending event even when normal orientation delivery is enabled.
+    let rotated_root = env.framework_state.uikit.ui_view.ui_window.take_launch_orientation();
     if env
         .framework_state
         .uikit
         .ui_device
         .is_generating_device_orientation_notifications()
+        || rotated_root
     {
         // Some games wait for their first device-orientation notification
         // before laying out the window. Seed it after every activation, as a
@@ -862,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn phase28_launch_snapshot_can_restrict_forced_layout_to_windows() {
+    fn launch_layout_visits_attached_windows_by_default() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         env.bundle.set_fake_identity_for_test();
         let stack = env.mem.alloc(0x10000);
@@ -872,13 +890,17 @@ mod tests {
         let child: id = msg_class![env; UIView new];
         let staged: id = msg_class![env; UIView new];
         () = msg![env; window addSubview:child];
-        env.options.test_launch_views = true;
+        () = msg![env; staged setNeedsLayout];
+        () = msg![env; child setNeedsLayout];
+        assert!(env.options.test_mounted_layout);
         let mut seen = Vec::new();
         visit_launch_views(env, |env, view| {
             seen.push(view);
             () = msg![env; view layoutIfNeeded];
         });
         assert_eq!(seen, [window]);
+        assert!(env.objc.borrow::<crate::frameworks::uikit::ui_view::UIViewHostObject>(staged).needs_layout);
+        assert!(!env.objc.borrow::<crate::frameworks::uikit::ui_view::UIViewHostObject>(child).needs_layout);
         assert_eq!(env.objc.refcount_for_diagnostics(staged), Some(1));
         () = msg![env; child removeFromSuperview];
         release(env, staged);
@@ -892,6 +914,8 @@ mod tests {
     #[test]
     fn phase28_launch_snapshot_pins_later_view_until_visited_once() {
         let env = &mut Environment::new_fake_for_test_with_thread();
+        // Exercise snapshot ownership under the old all-views traversal.
+        env.options.test_mounted_layout = false;
         let stack = env.mem.alloc(0x10000);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
         let pool: id = msg_class![env; NSAutoreleasePool new];

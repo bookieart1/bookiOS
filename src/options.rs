@@ -116,6 +116,7 @@ impl UserDefaultsCompatibilityProfile {
 #[derive(Clone)]
 pub struct Options {
     pub diagnostics: bool,
+    explicit_flight_recorder: bool,
     pub diagnostic_campaign: DiagnosticCampaign,
     pub diagnostic_watch_addresses: Vec<u32>,
     pub user_defaults_compatibility_profile: UserDefaultsCompatibilityProfile,
@@ -127,7 +128,7 @@ pub struct Options {
     pub align_controller_orientation: bool,
     /// Opt-in early layout for a pending change of drawable orientation at launch.
     pub layout_swapped_drawable: bool,
-    /// Diagnostic only. Preserve landscape during conflicting launch queries.
+    /// Preserve an explicit or landscape-only launch direction across a portrait fallback.
     pub keep_launch_landscape: bool,
     pub rotate_indexed_window: bool,
     pub fit_legacy_gl_root: bool,
@@ -137,21 +138,39 @@ pub struct Options {
     pub direct_instances: bool,
     /// Diagnostic only. Hold the first landscape splash direction until game output.
     pub stable_launch_art: bool,
-    /// Experimental default Back control on pushed navigation screens.
+    /// Default Back control on pushed navigation screens.
     pub navigation_back_control: bool,
-    /// Diagnostic only. Treat a missing argument to plain compare: as unequal.
+    /// Treat a missing argument to plain compare: as unequal.
     pub compare_missing_string: bool,
     pub test_mutable_split: bool,
-    pub test_array_file: bool,
-    pub test_nil_scanner: bool,
-    pub test_nil_date: bool,
-    pub test_layer_color: bool,
-    pub test_launch_views: bool,
-    pub test_atlas_rows: bool,
+    #[cfg(windows)]
+    pub test_palette: bool,
     pub test_wrapper_detach: bool,
+    pub test_mounted_layout: bool,
+    pub test_move_callbacks: bool,
+    #[cfg(windows)]
+    pub test_nav_art: bool,
     pub test_button_pan: bool,
     #[cfg(windows)]
+    pub test_zero_width: bool,
+    #[cfg(windows)]
+    pub test_bundle_cache: bool,
+    #[cfg(windows)]
+    pub test_text_inset: bool,
+    #[cfg(windows)]
+    pub test_omit_controller: bool,
+    #[cfg(windows)]
+    pub test_nil_plist: bool,
+    #[cfg(windows)]
+    pub test_embedded_load: bool,
+    #[cfg(windows)]
+    pub test_web_policy: bool,
+    #[cfg(windows)]
+    pub test_resource_cwd: bool,
+    #[cfg(windows)]
     pub test_unpaired_view_commit: bool,
+    #[cfg(windows)]
+    pub test_clear_on_alloc: bool,
     #[cfg(windows)]
     pub test_view_image_rows: bool,
     /// Windows experiment for launch geometry sampled before the first frame.
@@ -159,9 +178,8 @@ pub struct Options {
     pub layout_visible_window: bool,
     #[cfg(windows)]
     pub launch_rotation_events: bool,
-    /// Windows comparison for three setters after empty bitmap creation.
-    #[cfg(windows)]
-    pub compare_null_setters: bool,
+    // The host-limit comparison override is only parsed on Windows.
+    pub trial_texture_limit: bool,
     pub limited_npot: bool,
     pub preserve_controller_geometry: bool,
     pub scale_hack: NonZeroU32,
@@ -194,6 +212,132 @@ pub struct Options {
     pub zero_stack_after_guest_to_host_call: Option<u32>,
 }
 
+impl Options {
+    pub(crate) fn active_write_watches(&self) -> &[u32] {
+        if self.diagnostics { &self.diagnostic_watch_addresses } else { &[] }
+    }
+
+    /// Record only emulator switches. Never include file paths or guest values.
+    pub(crate) fn resolved_summary(&self) -> String {
+        #[cfg(windows)]
+        let trials = [
+            ("test_palette", self.test_palette),
+            ("test_nav_art", self.test_nav_art),
+            ("test_zero_width", self.test_zero_width),
+            ("test_bundle_cache", self.test_bundle_cache),
+            ("test_text_inset", self.test_text_inset),
+            ("test_omit_controller", self.test_omit_controller),
+            ("test_nil_plist", self.test_nil_plist),
+            ("test_embedded_load", self.test_embedded_load),
+            ("test_web_policy", self.test_web_policy),
+            ("test_resource_cwd", self.test_resource_cwd),
+            ("test_unpaired_view_commit", self.test_unpaired_view_commit),
+            ("test_clear_on_alloc", self.test_clear_on_alloc),
+            ("test_view_image_rows", self.test_view_image_rows),
+            ("layout_visible_window", self.layout_visible_window),
+            ("launch_rotation_events", self.launch_rotation_events),
+        ]
+        .into_iter()
+        .filter_map(|(name, enabled)| enabled.then_some(name))
+        .collect::<Vec<_>>()
+        .join(",");
+        #[cfg(not(windows))]
+        let trials = String::new();
+        format!(
+            "device={:?} orientation={:?} defaults={} social={} fps={:?} campaign={} diagnostics={} memory={} navigation={} geometry={} align={} swapped={} landscape={} indexed={} fit={} flexible={} stable={} gl_ignore={} clear_stack={:?} renderer_request={} locale_override={} tilt={},{},{},{} controls={},{},{},{},{},{} desktop_trials={}",
+            self.device_family, self.initial_orientation,
+            self.user_defaults_compatibility_profile.as_str(),
+            self.openfeint_compatibility_profile.as_str(), self.fps_limit,
+            self.diagnostic_campaign.as_str(), self.diagnostics,
+            self.direct_memory_access && self.active_write_watches().is_empty(),
+            self.navigation_back_control, self.preserve_controller_geometry,
+            self.align_controller_orientation, self.layout_swapped_drawable,
+            self.keep_launch_landscape, self.rotate_indexed_window, self.fit_legacy_gl_root,
+            self.resize_flexible_views, self.stable_launch_art,
+            self.ignore_gl_errors, self.zero_stack_after_guest_to_host_call,
+            match self.gles1_implementation {
+                Some(GLESImplementation::GLES1Native) => "native",
+                Some(GLESImplementation::GLES1OnGL2) => "translated",
+                None => "auto",
+            },
+            self.preferred_languages.is_some(),
+            self.x_tilt_range, self.y_tilt_range, self.x_tilt_offset, self.y_tilt_offset,
+            self.analog_stick_tilt_controls, self.deadzone, self.button_to_touch.len(),
+            self.dpad_to_touch.is_some(), self.stick_to_touch.is_some(),
+            self.stabilize_virtual_cursor.is_some(),
+            if trials.is_empty() { "none" } else { trials.as_str() },
+        )
+    }
+
+    /// Effective settings after defaults, user preferences and launch arguments.
+    /// Exclude paths, identifiers and guest data.
+    pub(crate) fn compatibility_summary(&self) -> String {
+        format!(
+            "layout={} moves={} texture_cap={} members={} weak_refs={} direct={} missing_text={} split={} detach={} pan={} pool=guarded network={}",
+            self.test_mounted_layout, self.test_move_callbacks, self.trial_texture_limit,
+            self.objc_cxx_members, self.weak_class_refs, self.direct_instances,
+            self.compare_missing_string, self.test_mutable_split, self.test_wrapper_detach,
+            self.test_button_pan, self.network_access,
+        )
+    }
+}
+
+#[test]
+fn options_retired_261_flags_accept_saved_entries_without_reenabling_trials() {
+    let mut opts = Options::default();
+    let compatibility = opts.compatibility_summary();
+    let resolved = opts.resolved_summary();
+    for name in [
+        "--test-array-file", "--test-atlas-rows", "--test-nil-date",
+        "--test-nil-scanner", "--test-layer-color", "--test-launch-views", "--test-pool-reuse",
+    ] {
+        assert_eq!(opts.parse_argument(name), Ok(true));
+    }
+    assert_eq!(opts.compatibility_summary(), compatibility);
+    assert_eq!(opts.resolved_summary(), resolved);
+    assert_eq!(opts.parse_argument("--test-launch-views-unknown"), Ok(false));
+}
+
+#[test]
+fn phase66_launch_overrides_are_visible_without_logging_language_contents() {
+    let mut opts = Options::default();
+    assert!(opts.resolved_summary().contains("gl_ignore=false clear_stack=None renderer_request=auto locale_override=false tilt=60,60,0,0 controls=true,0.1,0,false,false,false "));
+    opts.ignore_gl_errors = true;
+    opts.zero_stack_after_guest_to_host_call = Some(25);
+    opts.gles1_implementation = Some(GLESImplementation::GLES1OnGL2);
+    opts.preferred_languages = Some(vec!["private-value".into()]);
+    opts.y_tilt_offset = 24.;
+    opts.stick_to_touch = Some((1., 2., 3., 4.));
+    let text = opts.resolved_summary();
+    assert!(text.contains("gl_ignore=true clear_stack=Some(25) renderer_request=translated locale_override=true tilt=60,60,0,24 controls=true,0.1,0,false,true,false "));
+    assert!(!text.contains("private-value"));
+    opts.gles1_implementation = Some(GLESImplementation::GLES1Native);
+    assert!(opts.resolved_summary().contains("renderer_request=native "));
+}
+
+#[test]
+fn phase59_shared_launch_defaults_are_observable() {
+    let mut opts = Options::default();
+    assert_eq!(opts.compatibility_summary(), "layout=true moves=true texture_cap=true members=true weak_refs=true direct=true missing_text=true split=false detach=false pan=false pool=guarded network=false");
+    let resolved = opts.resolved_summary();
+    assert!(resolved.contains("defaults=rfq-10b500-old-linked-v1 social=baseline fps=Some(60.0)"));
+    assert!(resolved.ends_with("desktop_trials=none"));
+    opts.user_defaults_compatibility_profile = UserDefaultsCompatibilityProfile::Baseline;
+    opts.fps_limit = None;
+    assert!(opts.resolved_summary().contains("defaults=baseline social=baseline fps=None"));
+    #[cfg(windows)]
+    {
+        opts.test_palette = true;
+        opts.test_resource_cwd = true;
+        assert!(opts.resolved_summary().ends_with("desktop_trials=test_palette,test_resource_cwd"));
+    }
+    opts.test_mounted_layout = false;
+    opts.test_button_pan = true;
+    let current = opts.compatibility_summary();
+    assert!(current.starts_with("layout=false moves=true "));
+    assert!(current.contains("detach=false pan=true pool=guarded"));
+}
+
 impl Default for Options {
     fn default() -> Self {
         Options {
@@ -213,24 +357,41 @@ impl Default for Options {
             navigation_back_control: true,
             compare_missing_string: true,
             test_mutable_split: false,
-            test_array_file: false,
-            test_nil_scanner: false,
-            test_nil_date: false,
-            test_layer_color: false,
-            test_launch_views: false,
-            test_atlas_rows: false,
+            #[cfg(windows)]
+            test_palette: false,
             test_wrapper_detach: false,
+            test_mounted_layout: true,
+            test_move_callbacks: true,
+            #[cfg(windows)]
+            test_nav_art: false,
             test_button_pan: false,
             #[cfg(windows)]
+            test_zero_width: false,
+            #[cfg(windows)]
+            test_bundle_cache: false,
+            #[cfg(windows)]
+            test_text_inset: false,
+            #[cfg(windows)]
+            test_omit_controller: false,
+            #[cfg(windows)]
+            test_nil_plist: false,
+            #[cfg(windows)]
+            test_embedded_load: false,
+            #[cfg(windows)]
+            test_web_policy: false,
+            #[cfg(windows)]
+            test_resource_cwd: false,
+            #[cfg(windows)]
             test_unpaired_view_commit: false,
+            #[cfg(windows)]
+            test_clear_on_alloc: false,
             #[cfg(windows)]
             test_view_image_rows: false,
             #[cfg(windows)]
             layout_visible_window: false,
             #[cfg(windows)]
             launch_rotation_events: false,
-            #[cfg(windows)]
-            compare_null_setters: false,
+            trial_texture_limit: true,
             limited_npot: true,
             preserve_controller_geometry: false,
             scale_hack: NonZeroU32::new(1).unwrap(),
@@ -263,6 +424,7 @@ impl Default for Options {
             // Consolidated Development keeps diagnostic capability available
             // but does not record an ordinary launch unless explicitly enabled.
             diagnostics: false,
+            explicit_flight_recorder: false,
             diagnostic_campaign: DiagnosticCampaign::Off,
             diagnostic_watch_addresses: Vec::new(),
             // NSUserDefaults remains an ordinary shared contract. Guest
@@ -290,11 +452,6 @@ impl Options {
             Ok(arg)
         }
 
-        #[cfg(windows)]
-        if arg == "--compare-null-setters" {
-            self.compare_null_setters = true;
-            return Ok(true);
-        }
         if arg == "--navigation-back-control" {
             self.navigation_back_control = true;
             return Ok(true);
@@ -303,8 +460,23 @@ impl Options {
             self.stable_launch_art = true;
             return Ok(true);
         }
+        #[cfg(any(windows, test))]
+        if arg == "--test-legacy-texture-profile" {
+            self.limited_npot = false;
+            return Ok(true);
+        }
+        #[cfg(any(windows, test))]
+        if arg == "--test-strict-direct-instances" {
+            self.direct_instances = false;
+            return Ok(true);
+        }
         if arg == "--direct-instances" {
             self.direct_instances = true;
+            return Ok(true);
+        }
+        #[cfg(any(windows, test))]
+        if arg == "--test-strict-class-refs" {
+            self.weak_class_refs = false;
             return Ok(true);
         }
         if arg == "--weak-class-refs" {
@@ -333,6 +505,11 @@ impl Options {
             return Ok(true);
         }
         #[cfg(windows)]
+        if arg == "--test-clear-on-alloc" {
+            self.test_clear_on_alloc = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
         if arg == "--test-view-image-rows" {
             self.test_view_image_rows = true;
             return Ok(true);
@@ -342,40 +519,88 @@ impl Options {
             self.test_unpaired_view_commit = true;
             return Ok(true);
         }
-        if arg == "--test-nil-scanner" {
-            self.test_nil_scanner = true;
-            return Ok(true);
-        }
-        if arg == "--test-nil-date" {
-            self.test_nil_date = true;
-            return Ok(true);
-        }
-        if arg == "--test-layer-color" {
-            self.test_layer_color = true;
-            return Ok(true);
-        }
-        if arg == "--test-launch-views" {
-            self.test_launch_views = true;
-            return Ok(true);
-        }
-        if arg == "--test-atlas-rows" {
-            self.test_atlas_rows = true;
+        if arg == "--test-mutable-split" {
+            self.test_mutable_split = true;
             return Ok(true);
         }
         if arg == "--test-wrapper-detach" {
             self.test_wrapper_detach = true;
             return Ok(true);
         }
+        if arg == "--test-mounted-layout" {
+            self.test_mounted_layout = true;
+            return Ok(true);
+        }
+        // Both hosts accept saved 2.61 opt-ins after the corresponding
+        // behavior becomes standard. Unknown names still fail validation.
+        if matches!(
+            arg,
+            "--test-atlas-rows"
+                | "--test-array-file"
+                | "--test-nil-scanner"
+                | "--test-nil-date"
+                | "--test-layer-color"
+                | "--test-launch-views"
+                | "--test-pool-reuse"
+        ) {
+            return Ok(true);
+        }
+        if arg == "--test-move-callbacks" {
+            self.test_move_callbacks = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--test-nav-art" {
+            self.test_nav_art = true;
+            return Ok(true);
+        }
         if arg == "--test-button-pan" {
             self.test_button_pan = true;
             return Ok(true);
         }
-        if arg == "--test-array-file" {
-            self.test_array_file = true;
+        #[cfg(windows)]
+        if arg == "--test-zero-width" {
+            self.test_zero_width = true;
             return Ok(true);
         }
-        if arg == "--test-mutable-split" {
-            self.test_mutable_split = true;
+        #[cfg(windows)]
+        if arg == "--test-bundle-cache" {
+            self.test_bundle_cache = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--test-text-inset" {
+            self.test_text_inset = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--test-omit-controller" {
+            self.test_omit_controller = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--test-palette" {
+            self.test_palette = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--test-resource-cwd" {
+            self.test_resource_cwd = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--test-web-policy" {
+            self.test_web_policy = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--test-nil-plist" {
+            self.test_nil_plist = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--test-embedded-load" {
+            self.test_embedded_load = true;
             return Ok(true);
         }
         if arg == "--compare-missing-string" {
@@ -397,6 +622,16 @@ impl Options {
                 return Err("Launch rotation events require controller geometry updates".into());
             }
             self.launch_rotation_events = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--test-host-texture-limit" {
+            self.trial_texture_limit = false;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--trial-texture-limit" {
+            self.trial_texture_limit = true;
             return Ok(true);
         }
         if arg == "--fullscreen" {
@@ -511,11 +746,12 @@ impl Options {
         } else if arg == "--disable-direct-memory-access" {
             self.direct_memory_access = false;
         } else if let Some(value) = arg.strip_prefix("--diagnostics=") {
-            self.diagnostics = match value {
+            self.explicit_flight_recorder = match value {
                 "off" => false,
                 "flight" => true,
                 _ => return Err("Expected --diagnostics=off or --diagnostics=flight".into()),
             };
+            self.diagnostics = self.explicit_flight_recorder || self.diagnostic_campaign.is_enabled();
         } else if let Some(value) = arg.strip_prefix("--diagnostic-campaign=") {
             self.diagnostic_campaign = match value {
                 "off" => DiagnosticCampaign::Off,
@@ -526,9 +762,7 @@ impl Options {
                         .into(),
                 ),
             };
-            if self.diagnostic_campaign.is_enabled() {
-                self.diagnostics = true;
-            }
+            self.diagnostics = self.explicit_flight_recorder || self.diagnostic_campaign.is_enabled();
         } else if let Some(value) = arg.strip_prefix("--diagnostic-watch-addresses=") {
             let addresses = value
                 .split(',')
@@ -711,6 +945,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn options_diagnostic_levels_reset_independently_of_explicit_recording() {
+        let mut opts = Options::default();
+        assert_eq!(opts.parse_argument("--diagnostic-watch-addresses=0x1230"), Ok(true));
+        assert!(opts.active_write_watches().is_empty());
+        for requested in [false, true] {
+            let flight = if requested { "--diagnostics=flight" } else { "--diagnostics=off" };
+            assert_eq!(opts.parse_argument(flight), Ok(true));
+            assert_eq!(opts.parse_argument("--diagnostic-campaign=level3-provenance"), Ok(true));
+            assert!(opts.diagnostics);
+            assert_eq!(opts.active_write_watches(), &[0x1230]);
+            assert_eq!(opts.parse_argument("--diagnostic-campaign=off"), Ok(true));
+            assert_eq!(opts.diagnostics, requested);
+            assert_eq!(opts.active_write_watches().len(), usize::from(requested));
+        }
+        assert_eq!(opts.parse_argument("--diagnostics=off"), Ok(true));
+        assert!(opts.active_write_watches().is_empty());
+        assert!(opts.resolved_summary().contains("diagnostics=false memory=true"));
+    }
+
+    #[test]
+    fn options_shipped_defaults_never_select_diagnostic_games() {
+        for line in include_str!("../touchHLE_default_options.txt").lines() {
+            let body = line.split('#').next().unwrap().trim();
+            if body.is_empty() { continue; }
+            let (_, args) = body.split_once(':').unwrap();
+            assert!(!args.contains("--diagnostic"));
+            let mut opts = Options::default();
+            for arg in args.split_ascii_whitespace() {
+                assert_eq!(opts.parse_argument(arg), Ok(true), "{arg}");
+            }
+            assert!(!opts.diagnostics && opts.active_write_watches().is_empty());
+        }
+    }
+
+    #[test]
     fn recorder_defaults_off_but_allows_explicit_override() {
         let mut options = Options::default();
         assert!(!options.diagnostics);
@@ -840,4 +1109,18 @@ mod tests {
             OpenFeintCompatibilityProfile::Baseline
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn phase32_texture_default_requires_no_package_selection() {
+    assert!(Options::default().trial_texture_limit);
+}
+
+#[cfg(all(windows,test))]
+#[test]
+fn phase32_texture_host_comparison_remains_available() {
+    let mut opts = Options::default();
+    assert_eq!(opts.parse_argument("--test-host-texture-limit"), Ok(true));
+    assert!(!opts.trial_texture_limit);
 }

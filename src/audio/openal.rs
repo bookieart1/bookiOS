@@ -264,6 +264,8 @@ impl Source {
 
     /// Start (or restart) playback. Resuming from pause keeps the cursor.
     fn play(&mut self) {
+        #[cfg(any(windows, target_os = "ios"))]
+        meter::STARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.state == SourceState::Paused {
             self.state = SourceState::Playing;
             return;
@@ -700,6 +702,46 @@ mod phase28_mixer {
     }
 
     #[test]
+    fn audio_unit_refill_after_drain_starts_at_fresh_samples() {
+        let mut state = fixture(2, &[&[0.5, -0.5], &[-0.25, 0.25]]);
+        source(&mut state).queue.pop_back();
+        let mixer = Arc::new(Mutex::new(state));
+        let al = OpenAL { mixer: mixer.clone(), ctx_id: 1, _al_lifetime: PhantomData };
+        // The guest starts filling while the old clip is still playing.
+        let mut processed = -1;
+        unsafe { al.GetSourcei(1, AL_BUFFERS_PROCESSED, &mut processed); }
+        assert_eq!(processed, 0);
+        let mut out = [0.; 4];
+        mixer.lock().unwrap().mix(&mut out);
+        assert_eq!(out, [0.5, -0.5, 0., 0.]);
+        // The mixer reached the end before the guest supplied buffer two.
+        assert!(al.append_audio_unit_buffer(1, 2));
+        mixer.lock().unwrap().mix(&mut out);
+        assert_eq!(out, [-0.25, 0.25, 0., 0.]);
+        assert_eq!(source(&mut mixer.lock().unwrap()).processed, 2);
+    }
+
+    #[test]
+    fn audio_unit_refill_preserves_active_cursor_and_recycles_once() {
+        let mut state = fixture(2, &[&[0.5, -0.5, 0.125, -0.125], &[-0.25, 0.25]]);
+        source(&mut state).queue.pop_back();
+        let mixer = Arc::new(Mutex::new(state));
+        let al = OpenAL { mixer: mixer.clone(), ctx_id: 1, _al_lifetime: PhantomData };
+        let mut out = [0.; 4];
+        mixer.lock().unwrap().mix(&mut out[..2]);
+        assert!(!al.append_audio_unit_buffer(1, 2));
+        mixer.lock().unwrap().mix(&mut out);
+        assert_eq!(out, [0.125, -0.125, -0.25, 0.25]);
+        mixer.lock().unwrap().mix(&mut out);
+        let mut ids = [0; 2];
+        unsafe { al.SourceUnqueueBuffers(1, 2, ids.as_mut_ptr()); }
+        assert_eq!(ids, [1, 2]);
+        assert!(al.append_audio_unit_buffer(1, 2));
+        mixer.lock().unwrap().mix(&mut out);
+        assert_eq!(out, [-0.25, 0.25, 0., 0.]);
+    }
+
+    #[test]
     fn mono_effect_can_finish_and_replay() {
         let mut mixer = fixture(1, &[&[0.5, -0.5]]);
         let mut output = [1.0; 6];
@@ -737,6 +779,129 @@ mod phase28_mixer {
 
 type SharedMixer = Arc<Mutex<MixerState>>;
 
+// Count output, never record audio or do I/O
+// from the callback. Read the counters on the presentation thread.
+#[cfg(any(windows, target_os = "ios"))]
+pub(crate) mod meter {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    pub static STARTS: AtomicU32 = AtomicU32::new(0);
+    // Count only refills with completed buffers still in the queue.
+    // A stopped source with an empty queue cannot replay stale samples.
+    #[derive(Default)]
+    struct Refills { blocks: AtomicU32, stale: AtomicU32 }
+    impl Refills {
+        fn record(&self, stopped: bool, queued: usize) {
+            self.blocks.fetch_add(1, Relaxed);
+            if stopped && queued != 0 { self.stale.fetch_add(1, Relaxed); }
+        }
+        fn take(&self) -> (u32, u32) {
+            (self.blocks.swap(0, Relaxed), self.stale.swap(0, Relaxed))
+        }
+    }
+    static REFILLS: Refills = Refills { blocks: AtomicU32::new(0), stale: AtomicU32::new(0) };
+    pub fn refill(stopped: bool, queued: usize) { REFILLS.record(stopped, queued); }
+    pub fn refills() -> (u32, u32) { REFILLS.take() }
+    #[test]
+    fn audio_unit_meter_excludes_empty_and_active_sources() {
+        let stats = Refills::default();
+        stats.record(true, 0);
+        stats.record(false, 2);
+        stats.record(true, 2);
+        assert_eq!(stats.take(), (3, 1));
+        assert_eq!(stats.take(), (0, 0));
+    }
+    // Guest calls are counted independently of successful mixer starts.
+    // AVAudioPlayer also goes through AudioQueue, so these are stages.
+    #[derive(Clone, Copy)]
+    pub enum Stage { Player, Queue, Direct, System, ZeroGain, PositiveGain }
+    static REQUESTS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+    pub fn record(stage: Stage) {
+        REQUESTS[stage as usize].fetch_add(1, Relaxed);
+    }
+    pub fn gain(value: f32) {
+        record(if value > 0.0 { Stage::PositiveGain } else { Stage::ZeroGain });
+    }
+    pub fn requests() -> [u32; 6] {
+        REQUESTS.each_ref().map(|v| v.swap(0, Relaxed))
+    }
+    static CALLBACKS: AtomicU32 = AtomicU32::new(0);
+    static SIGNAL: AtomicU32 = AtomicU32::new(0);
+    static PEAK: AtomicU32 = AtomicU32::new(0);
+    // Sample count and squared amplitude travel together across a reset.
+    // Ignore further blocks after ~11 minutes without a report at 48 kHz stereo.
+    #[derive(Default)]
+    struct Energy(std::sync::atomic::AtomicU64);
+    impl Energy {
+        const MASK: u64 = (1 << 26) - 1;
+        fn add(&self, count: usize, sum: f64) {
+            let count = count as u64;
+            if count == 0 || count > Self::MASK { return; }
+            let units = (sum.clamp(0.0, count as f64) * 4095.0).round() as u64;
+            let _ = self.0.fetch_update(Relaxed, Relaxed, |old| {
+                ((old & Self::MASK) + count <= Self::MASK)
+                    .then(|| old + (units << 26) + count)
+            });
+        }
+        fn take(&self) -> Option<f64> {
+            let raw = self.0.swap(0, Relaxed);
+            let count = raw & Self::MASK;
+            (count > 0).then(|| ((raw >> 26) as f64 / (4095.0 * count as f64)).sqrt())
+        }
+    }
+    static ENERGY: Energy = Energy(std::sync::atomic::AtomicU64::new(0));
+    pub fn rms() -> Option<f64> { ENERGY.take() }
+
+    #[test]
+    fn audio_energy_weights_unequal_blocks_and_resets() {
+        let e = Energy::default();
+        assert_eq!(e.take(), None);
+        e.add(1, 1.0);
+        e.add(99, 0.0);
+        assert!((e.take().unwrap() - 0.1).abs() < 1e-8);
+        e.add(24, 0.0);
+        assert_eq!(e.take(), Some(0.0));
+        e.add(Energy::MASK as usize, Energy::MASK as f64);
+        e.add(1, 0.0);
+        assert_eq!(e.take(), Some(1.0));
+        assert_eq!(e.take(), None);
+    }
+
+    pub fn output(samples: &[f32]) {
+        let mut peak = 0f32;
+        let mut sum = 0f64;
+        for &sample in samples {
+            if sample.is_finite() {
+                peak = peak.max(sample.abs());
+                sum += f64::from(sample) * f64::from(sample);
+            }
+        }
+        ENERGY.add(samples.len(), sum);
+        CALLBACKS.fetch_add(1, Relaxed);
+        if peak > 0.0001 { SIGNAL.fetch_add(1, Relaxed); }
+        PEAK.fetch_max(peak.to_bits(), Relaxed);
+    }
+    #[cfg(any(target_os = "ios", test))]
+    pub fn snapshot() -> ((u32,u32,u32,f32), [u32; 6]) {
+        (report(), requests())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn audio_snapshot_separates_silence_and_signal_and_resets() {
+        let _ = snapshot();
+        output(&[0.0, 0.0]);
+        output(&[-0.25, 0.125]);
+        let ((_, calls, signal, peak), _) = snapshot();
+        assert_eq!((calls, signal, peak), (2, 1, 0.25));
+        assert_eq!(snapshot().0.1, 0);
+    }
+
+    pub fn report() -> (u32,u32,u32,f32) {
+        (STARTS.swap(0,Relaxed), CALLBACKS.swap(0,Relaxed),
+         SIGNAL.swap(0,Relaxed), f32::from_bits(PEAK.swap(0,Relaxed)))
+    }
+}
+
 /// The SDL audio callback: pulls samples from the shared mixer state.
 pub struct MixerCallback {
     mixer: SharedMixer,
@@ -746,6 +911,11 @@ impl AudioCallback for MixerCallback {
     fn callback(&mut self, out: &mut [f32]) {
         let mut state = self.mixer.lock().unwrap();
         state.mix(out);
+        #[cfg(any(windows, target_os = "ios"))]
+        {
+            drop(state);
+            meter::output(out);
+        }
     }
 }
 
@@ -785,9 +955,17 @@ impl OpenALManager {
             return Err("Only one OpenALManager can exist at a time!".to_string());
         }
 
+        #[cfg(any(windows, target_os = "ios"))]
+        { let _ = meter::rms(); let _ = meter::refills(); }
+        #[cfg(target_os = "ios")]
+        let _ = meter::snapshot(); // Discard the previous game before opening the device.
         let mixer: SharedMixer = Arc::new(Mutex::new(MixerState::new()));
 
         let device = if let Some(ref audio_subsystem) = audio_subsystem {
+            #[cfg(windows)]
+            if crate::phase1::automated() {
+                log!("Windows playback driver {}", audio_subsystem.current_audio_driver());
+            }
             let desired = AudioSpecDesired {
                 freq: Some(44100),
                 channels: Some(2),
@@ -1462,6 +1640,29 @@ impl OpenAL<'_> {
         if !values.is_null() {
             self.GetSourcei(source, param, values);
         }
+    }
+
+    // AudioUnit owns a continuous stream. A callback can finish mixing the
+    // last queued block while guest code prepares the next one. Append and
+    // resume under one lock, leaving the consumed prefix for normal recycling.
+    // Explicit OpenAL play still restarts from the beginning.
+    pub(crate) fn append_audio_unit_buffer(&self, source: ALuint, buffer: ALuint) -> bool {
+        self.with_source(source, false, |src| {
+            debug_assert!(!src.is_static && !src.looping);
+            let resume = src.state == SourceState::Stopped;
+            #[cfg(any(windows, target_os = "ios"))]
+            meter::refill(resume, src.queue.len());
+            if resume {
+                src.current = src.queue.len();
+                src.processed = src.current as u32;
+                src.sample_pos = 0.0;
+                src.state = SourceState::Playing;
+                #[cfg(any(windows, target_os = "ios"))]
+                meter::STARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            src.queue.push_back(buffer);
+            resume
+        })
     }
 
     pub unsafe fn SourcePlay(&self, source: ALuint) {

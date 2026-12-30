@@ -135,6 +135,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dealloc {
+    // Focus is non-owning. A form may release its field during a callback
+    // without resigning. Never dispatch another key to its former address.
+    if env.framework_state.uikit.ui_responder.first_responder == this {
+        env.framework_state.uikit.ui_responder.first_responder = nil;
+    }
     let UITextFieldHostObject {
         text_label,
         placeholder,
@@ -358,36 +363,44 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 
     let delegate: id = env.objc.borrow::<UITextFieldHostObject>(this).delegate;
+    // The begin callback for another field may already have transferred
+    // ownership of the keyboard. A late resignation cannot undo that.
+    let _held = crate::objc::retain(env, this);
     let sel: SEL = env.objc.register_host_selector("textFieldShouldEndEditing:".to_string(), &mut env.mem);
     let responds: bool = msg![env; delegate respondsToSelector:sel];
     if delegate != nil && responds && !msg![env; delegate textFieldShouldEndEditing:this] {
+        release(env, this);
         return false;
     }
 
-    let center: id = msg_class![env; NSNotificationCenter defaultCenter];
-    let name = ns_string::get_static_str(env, UIKeyboardWillHideNotification);
-    // TODO: userInfo
-    let _: () = msg![env; center postNotificationName:name object:this userInfo:nil];
+    if env.framework_state.uikit.ui_responder.first_responder == this {
+        let center: id = msg_class![env; NSNotificationCenter defaultCenter];
+        let name = ns_string::get_static_str(env, UIKeyboardWillHideNotification);
+        let _: () = msg![env; center postNotificationName:name object:this userInfo:nil];
 
-    env.framework_state.uikit.ui_responder.first_responder = nil;
-    let field = this.to_bits();
-    env.on_parent_stack_in_coroutine(move |window, _| {
-        window.stop_text_input();
-        window.trace_text_focus("stop-after", field, field);
-    });
-
-    let name = ns_string::get_static_str(env, UIKeyboardDidHideNotification);
-    // TODO: userInfo
-    let _: () = msg![env; center postNotificationName:name object:this userInfo:nil];
+        // A notification observer can move focus synchronously.
+        if env.framework_state.uikit.ui_responder.first_responder == this {
+            env.framework_state.uikit.ui_responder.first_responder = nil;
+            let field = this.to_bits();
+            env.on_parent_stack_in_coroutine(move |window, _| {
+                window.stop_text_input();
+                window.trace_text_focus("stop-after", field, field);
+            });
+            let name = ns_string::get_static_str(env, UIKeyboardDidHideNotification);
+            let _: () = msg![env; center postNotificationName:name object:this userInfo:nil];
+        }
+    }
 
     // TODO: is it the right spot?
     env.objc.borrow_mut::<UITextFieldHostObject>(this).editing = false;
 
+    let delegate = env.objc.borrow::<UITextFieldHostObject>(this).delegate;
     let sel: SEL = env.objc.register_host_selector("textFieldDidEndEditing:".to_string(), &mut env.mem);
     if msg![env; delegate respondsToSelector:sel] {
         () = msg![env; delegate textFieldDidEndEditing:this];
     }
     send_actions(env, this, nil, UIControlEventEditingDidEnd);
+    release(env, this);
 
     true
 }
@@ -428,8 +441,11 @@ pub fn handle_text(env: &mut Environment, text_field: id, text: String) {
         .objc
         .borrow::<UITextFieldHostObject>(text_field)
         .delegate;
+    // A delegate can dismiss the form or replace its text during validation.
+    let text_field = crate::objc::retain(env, text_field);
+    let curr_text = crate::objc::retain(env, curr_text);
     let sel: SEL = env.objc.register_host_selector(
-        "textField:shouldChangeCharactersInRange:replacementString:".to_string(),
+        String::from("textField:shouldChangeCharactersInRange:replacementString:"),
         &mut env.mem,
     );
     let responds: bool = msg![env; delegate respondsToSelector:sel];
@@ -448,6 +464,8 @@ pub fn handle_text(env: &mut Environment, text_field: id, text: String) {
         release(env, new_text);
         send_actions(env, text_field, nil, UIControlEventEditingChanged);
     }
+    release(env, curr_text);
+    release(env, text_field);
     release(env, txt);
 }
 
@@ -483,8 +501,11 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
         .objc
         .borrow::<UITextFieldHostObject>(text_field)
         .delegate;
+    // A delegate can dismiss the form or replace its text during validation.
+    let text_field = crate::objc::retain(env, text_field);
+    let curr_text = crate::objc::retain(env, curr_text);
     let sel: SEL = env.objc.register_host_selector(
-        "textField:shouldChangeCharactersInRange:replacementString:".to_string(),
+        String::from("textField:shouldChangeCharactersInRange:replacementString:"),
         &mut env.mem,
     );
     let responds: bool = msg![env; delegate respondsToSelector:sel];
@@ -503,6 +524,8 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
         () = msg![env; text_field setNeedsDisplay];
         send_actions(env, text_field, nil, UIControlEventEditingChanged);
     }
+    release(env, curr_text);
+    release(env, text_field);
 }
 
 pub fn handle_return(env: &mut Environment, text_field: id) {
@@ -538,6 +561,12 @@ pub fn handle_return(env: &mut Environment, text_field: id) {
 pub(crate) const RETURN_TEST: ClassExports = objc_classes! {
     (env, this, _cmd);
     @implementation PhaseSevenFieldDelegate: NSObject
+    - (bool)textField:(id)field shouldChangeCharactersInRange:(NSRange)_range replacementString:(id)_replacement {
+        () = msg![env; field setDelegate:nil];
+        () = msg![env; field setText:nil];
+        release(env, field);
+        true
+    }
     - (bool)textFieldShouldReturn:(id)field {
         () = msg![env; field setDelegate:nil];
         release(env, field); // dismiss the form, dropping its sole ownership
@@ -545,6 +574,70 @@ pub(crate) const RETURN_TEST: ClassExports = objc_classes! {
     }
     @end
 };
+
+#[test]
+fn phase28_field_change_delegate_can_dismiss_while_typing_or_deleting() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let delegate: id = msg_class![env; PhaseSevenFieldDelegate new];
+    for deleting in [false, true] {
+        let field: id = msg_class![env; UITextField new];
+        handle_text(env, field, "abc".to_owned());
+        () = msg![env; field setDelegate:delegate];
+        env.framework_state.uikit.ui_responder.first_responder = field;
+        if deleting {
+            handle_backspace(env, field);
+        } else {
+            handle_text(env, field, "d".to_owned());
+        }
+        assert!(env.objc.get_host_object(field).is_none());
+        assert_eq!(env.framework_state.uikit.ui_responder.first_responder, nil);
+    }
+    release(env, delegate);
+    () = msg![env; pool drain];
+    env.mem.free(stack);
+}
+
+#[test]
+fn phase28_field_teardown_clears_only_its_own_focus() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let old: id = msg_class![env; UITextField new];
+    let active: id = msg_class![env; UITextField new];
+    env.framework_state.uikit.ui_responder.first_responder = active;
+    release(env, old);
+    assert_eq!(env.framework_state.uikit.ui_responder.first_responder, active);
+    release(env, active);
+    assert_eq!(env.framework_state.uikit.ui_responder.first_responder, nil);
+    () = msg![env; pool drain];
+    env.mem.free(stack);
+}
+
+#[test]
+fn phase28_old_field_resignation_cannot_hide_a_new_keyboard() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let old: id = msg_class![env; UITextField new];
+    let active: id = msg_class![env; UITextField new];
+    env.objc.borrow_mut::<UITextFieldHostObject>(old).editing = true;
+    env.objc.borrow_mut::<UITextFieldHostObject>(active).editing = true;
+    env.framework_state.uikit.ui_responder.first_responder = active;
+    let ok: bool = msg![env; old resignFirstResponder];
+    assert!(ok);
+    assert_eq!(env.framework_state.uikit.ui_responder.first_responder, active);
+    assert!(!env.objc.borrow::<UITextFieldHostObject>(old).editing);
+    assert!(env.objc.borrow::<UITextFieldHostObject>(active).editing);
+    release(env, old);
+    release(env, active);
+    () = msg![env; pool drain];
+    env.mem.free(stack);
+}
 
 #[test]
 fn phase28_field_alignment_round_trip() {
@@ -603,8 +696,10 @@ fn phase7_return_delegate_can_drop_the_field_owner() {
     let delegate: id = msg_class![env; PhaseSevenFieldDelegate new];
     let field: id = msg_class![env; UITextField new];
     () = msg![env; field setDelegate:delegate];
+    env.framework_state.uikit.ui_responder.first_responder = field;
     handle_return(env, field);
     release(env, delegate);
     release(env, pool);
     assert!(env.objc.get_host_object(field).is_none());
+    assert_eq!(env.framework_state.uikit.ui_responder.first_responder, nil);
 }

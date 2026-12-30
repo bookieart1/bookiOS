@@ -37,7 +37,14 @@ pub fn branding() -> &'static str {
 #[cfg(test)]
 mod development_version_tests {
     #[test]
-    fn development_256_display_uses_canonical_delivered_version() {
-        assert_eq!(super::DISPLAY_VERSION, "2.56");
+    fn display_matches_the_phone_marketing_version() {
+        let mut versions = include_str!("../../iphone/Config.xcconfig")
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .filter(|(key, _)| key.trim() == "MARKETING_VERSION")
+            .map(|(_, value)| value.trim());
+        assert!(!super::DISPLAY_VERSION.is_empty());
+        assert_eq!(versions.next(), Some(super::DISPLAY_VERSION));
+        assert_eq!(versions.next(), None);
     }
 }

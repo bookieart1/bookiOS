@@ -43,6 +43,8 @@ pub const LANG_ID_TO_LANG_PROJ: &[(&str, &[&str])] = &[
 pub struct State {
     main_bundle: Option<id>,
     // Diagnostic only: a short, environment-owned window of packaged resources.
+    #[cfg(windows)]
+    recent: std::collections::VecDeque<(String, id)>,
 }
 
 pub struct NSBundleHostObject {
@@ -194,6 +196,14 @@ fn paths_in_directory(env: &mut Environment, extension: id, directory: id) -> id
             log!("Failed to read guest directory {:?}", dir_path);
         }
     }
+    #[cfg(windows)]
+    if env.options.display_trace {
+        static REPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if REPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+            let names = found_paths.iter().take(120).filter_map(|s| s.rsplit('/').next()).collect::<Vec<_>>();
+            log!("bundle28 ext={target_ext:?} count={} before={names:?}", found_paths.len());
+        }
+    }
     order_bundle_paths(&mut found_paths);
     let array: id = msg_class![env; NSMutableArray new];
     for path in found_paths {
@@ -312,6 +322,26 @@ pub const CLASSES: ClassExports = objc_classes! {
         return retain(env, main_bundle);
     }
 
+    #[cfg(windows)]
+    let trial_path = if env.options.test_bundle_cache
+        && crate::objc::ObjC::read_isa(this, &env.mem) == env.objc.get_known_class("NSBundle", &mut env.mem)
+    {
+        let key = ns_string::to_rust_string(env,path).into_owned();
+        let base = ns_string::to_rust_string(env,main_path).into_owned();
+        let valid = key.starts_with(&format!("{base}/"))
+            && !key.split('/').any(|part| matches!(part, "." | ".."))
+            && env.fs.is_dir(GuestPath::new(&key));
+        if valid {
+            let found = env.framework_state.foundation.ns_bundle.recent.iter()
+                .find_map(|(k,b)| if k == &key { Some(*b) } else { None });
+            if let Some(existing) = found {
+                retain(env, existing);
+                release(env, this);
+                return existing;
+            }
+        }
+        valid.then_some(key)
+    } else {None};
 
     let info_name = ns_string::get_static_str(env, "Info.plist");
     let info_path: id = msg![env; path stringByAppendingPathComponent:info_name];
@@ -358,6 +388,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     if let Some(old_info) = old_info {
         release(env, old_info);
     }
+    #[cfg(windows)]
+    if let Some(key) = trial_path {
+        retain(env,this);
+        let recent = &mut env.framework_state.foundation.ns_bundle.recent;
+        recent.push_back((key,this));
+        if recent.len() > 12 {
+            let (_,victim) = recent.pop_front().unwrap();
+            release(env,victim);
+        }
+    }
     this
 }
 
@@ -398,7 +438,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     } else {
         let bundle_path: id = msg![env; this bundlePath];
         let new: id = msg_class![env; NSURL alloc];
-        let new: id = msg![env; new initFileURLWithPath:bundle_path];
+        let new: id = msg![env; new initFileURLWithPath:bundle_path isDirectory:true];
         env.objc.borrow_mut::<NSBundleHostObject>(this).bundle_url = Some(new);
         new
     }
@@ -819,6 +859,32 @@ mod tests {
         assert_eq!(count, 0);
     }
 
+    #[test]
+    #[cfg(windows)]
+    fn phase28_cached_resource_bundle_has_one_owner_and_misses_are_not_cached() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        env.options.test_bundle_cache = true;
+        let env = &mut env;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let path = ns_string::from_rust_string(env, "/".to_owned());
+        let bundle: id = msg_class![env; NSBundle bundleWithPath:path];
+        assert_ne!(bundle, nil);
+        let another: id = msg_class![env; NSBundle bundleWithPath:path];
+        assert_eq!(another, bundle);
+        let missing = ns_string::from_rust_string(env, "/missing/absent.bundle".to_owned());
+        let absent: id = msg_class![env; NSBundle bundleWithPath:missing];
+        assert_eq!(absent,nil);
+        release(env,missing);
+        release(env,path);
+        () = msg![env; pool drain];
+        assert!(env.objc.get_host_object(bundle).is_some());
+        let recent = &mut env.framework_state.foundation.ns_bundle.recent;
+        assert_eq!(recent.len(),1);
+        let victim = recent.pop_front().unwrap().1;
+        release(env,victim);
+        assert!(env.objc.get_host_object(bundle).is_none());
+    }
 
     #[test]
     fn development_255_legacy_bundle_layout_uses_contents_resources() {

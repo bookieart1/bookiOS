@@ -425,15 +425,18 @@ impl super::ObjC {
         }
     }
 
-    pub(crate) fn mark_dealloc_call(&mut self, object: id, thread: ThreadId, active: bool) {
+    pub(crate) fn mark_dealloc_call(&mut self, object: id, thread: ThreadId, active: bool) -> bool {
         // A normal super dealloc removes the entry before the call returns.
         // A replacement allocated at that address must not be touched.
         if let Some(origin) = self.objects.get_mut(&object)
             .and_then(|entry| entry.zero_refcount_origin.as_mut()) {
             if origin.thread == thread {
+                let completed = origin.inside_dealloc && !active;
                 origin.inside_dealloc = active;
+                return completed;
             }
         }
+        false
     }
 
     // objc4-532.2 _objc_rootRetainCount reports one while only the
@@ -522,21 +525,18 @@ impl super::ObjC {
         let Some(pair) = self.pool_methods(object, cls, mem) else { return false };
         let entry = self.objects.get_mut(&object).unwrap();
         let origin = entry.zero_refcount_origin.as_mut().unwrap();
-        if origin.returned.is_some() { return false; }
+        if origin.inside_dealloc || origin.returned.is_some() { return false; }
         origin.returned = Some(pair);
         true
     }
 
     pub(crate) fn pool_checkout(&mut self, object: id, cls: Class, mem: &mut Mem,
-                                thread: ThreadId, allow: bool) -> bool {
+                                thread: ThreadId) -> bool {
         let Some(entry) = self.objects.get(&object) else { return false };
         let Some(origin) = entry.zero_refcount_origin else { return false };
         if origin.thread != thread || origin.returned.is_none()
             || origin.returned != self.pool_methods(object, cls, mem) {
             return false;
-        }
-        if !allow {
-            return true;
         }
         let entry = self.objects.get_mut(&object).unwrap();
         entry.zero_refcount_origin = None;
@@ -686,30 +686,34 @@ fn phase28_pool_needs_completed_custom_dealloc_and_same_class_allocator() {
     env.objc.borrow_mut::<ClassHostObject>(cls).methods.insert(finish, method(0x6000,"@8@0:4"));
     assert!(!env.objc.note_returned_dealloc(obj, cls, &env.mem));
     env.objc.borrow_mut::<ClassHostObject>(cls).methods.insert(finish, method(0x6000,"v8@0:4"));
-    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread,true));
+    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread));
+    assert!(!env.objc.mark_dealloc_call(obj,thread,true));
+    assert!(!env.objc.note_returned_dealloc(obj, cls, &env.mem));
+    assert!(!env.objc.mark_dealloc_call(obj,thread+1,false));
+    assert!(env.objc.mark_dealloc_call(obj,thread,false));
     assert!(env.objc.note_returned_dealloc(obj, cls, &env.mem));
     assert!(!env.objc.note_returned_dealloc(obj, cls, &env.mem));
-    assert!(!env.objc.pool_checkout(obj,other,&mut env.mem,thread,true));
-    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread + 1,true));
-    assert!(!env.objc.pool_checkout(cls,meta,&mut env.mem,thread,true));
+    assert!(!env.objc.pool_checkout(obj,other,&mut env.mem,thread));
+    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread + 1));
+    assert!(!env.objc.pool_checkout(cls,meta,&mut env.mem,thread));
     env.objc.member_dtors.insert(obj,Vec::new());
-    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread,true));
+    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread));
     env.objc.member_dtors.remove(&obj);
     let ctor = env.objc.register_host_selector(".cxx_construct".into(), &mut env.mem);
     env.objc.borrow_mut::<ClassHostObject>(cls).methods.insert(ctor,method(0x7000,"@8@0:4"));
-    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread,true));
+    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread));
     env.objc.borrow_mut::<ClassHostObject>(cls).methods.remove(&ctor);
     env.objc.borrow_mut::<ClassHostObject>(meta).methods.insert(alloc,method(0x8000,zone));
-    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread,true));
+    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread));
     env.objc.borrow_mut::<ClassHostObject>(meta).methods.insert(alloc,method(0x5000,zone));
-    assert!(env.objc.pool_checkout(obj,cls,&mut env.mem,thread,false));
+    assert!(!env.objc.mark_dealloc_call(obj,thread,false));
     assert_eq!(env.objc.refcount_for_diagnostics(obj), None);
-    assert!(env.objc.pool_checkout(obj,cls,&mut env.mem,thread,true));
+    assert!(env.objc.pool_checkout(obj,cls,&mut env.mem,thread));
     assert_eq!(env.objc.get_refcount(obj).get(),1);
-    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread,true));
+    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread));
     assert!(env.objc.decrement_refcount(obj,thread,0,0));
     env.objc.dealloc_object(obj,&mut env.mem);
-    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread,true));
+    assert!(!env.objc.pool_checkout(obj,cls,&mut env.mem,thread));
 }
 
 #[test]

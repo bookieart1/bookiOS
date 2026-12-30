@@ -40,6 +40,14 @@ impl Image {
     pub fn from_bytes(bytes: &[u8]) -> Result<Image, String> {
         if bytes.starts_with(b"MM\0*") || bytes.starts_with(b"II*\0") {
             let image = tiff::decode(bytes).ok_or_else(|| "unsupported or invalid TIFF".to_owned())?;
+            #[cfg(windows)]
+            if crate::phase1::automated() {
+                static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    let hash = image.pixels().iter().fold(2166136261u32, |h,v| (h ^ *v as u32).wrapping_mul(16777619));
+                    log!("coverage26 TIFF len={} dimensions={:?} premul={hash:08x}",bytes.len(),image.dimensions());
+                }
+            }
             return Ok(image);
         }
 
@@ -75,6 +83,13 @@ impl Image {
             return Err(reason.to_str().unwrap().to_string());
         }
 
+        #[cfg(windows)]
+        if crate::phase1::automated() {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                log!("coverage26 stb png={} width={} height={}",bytes.starts_with(&PNG_MAGIC_NUMBER),x,y);
+            }
+        }
         let width: u32 = x.try_into().unwrap();
         let height: u32 = y.try_into().unwrap();
 

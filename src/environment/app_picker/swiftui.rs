@@ -43,8 +43,18 @@ pub unsafe extern "C" fn idared_picker_performance_event(
     }
     let event = unsafe { CStr::from_ptr(event) }.to_string_lossy();
     #[cfg(target_os = "ios")]
-    if event == "visible picker idle sample" {
-        crate::mem::picker_memory_snapshot();
+    match event.as_ref() {
+        "visible picker idle sample" => crate::mem::picker_memory_snapshot(),
+        "before icons" => crate::mem::picker_bridge_snapshot(scan_id, "icons-start"),
+        "icon source ready" => crate::mem::picker_bridge_snapshot(scan_id, "icon-source-ready"),
+        "model ready" => crate::mem::picker_bridge_snapshot(scan_id, "model-ready"),
+        "controller ready" => crate::mem::picker_bridge_snapshot(scan_id, "controller-ready"),
+        "Swift bridge entry through first visible picker frame" => {
+            crate::mem::picker_bridge_snapshot(scan_id, "first-visible")
+        }
+        "before icon release" => crate::mem::picker_bridge_snapshot(scan_id, "icons-detached"),
+        "after icon release" => crate::mem::picker_bridge_snapshot(scan_id, "icons-released"),
+        _ => (),
     }
     echo!(
         "Picker Performance scan #{} Swift: {} = {:.3} ms",
@@ -161,16 +171,12 @@ pub fn app_picker(
                 }
                 QuickOptionKind::Switch { .. } => "\"choices\":null".to_owned(),
             };
-            let tests = super::comparison_games(option).iter().map(|&(identifier, name, action)| {
-                format!("{{\"identifier\":{},\"name\":{},\"action\":{}}}",
-                    json_string(identifier), json_string(name), json_string(action))
-            }).collect::<Vec<_>>().join(",");
             format!(
-                "{{\"label\":{},\"footer\":{},{},\"defaultValue\":{},\"tests\":[{}]}}",
+                "{{\"label\":{},\"footer\":{},{},\"defaultValue\":{}}}",
                 json_string(option.label),
                 json_string(option.footer),
                 kind,
-                option.default_value(), tests,
+                option.default_value(),
             )
         })
         .collect();
@@ -247,7 +253,11 @@ pub fn app_picker(
     );
     echo!("=== End iDared Picker Rust-to-Swift Preparation ===");
     let paths: Vec<PathBuf> = apps.iter().map(|app| app.path.clone()).collect();
+    #[cfg(target_os = "ios")]
+    crate::mem::picker_bridge_snapshot(performance.scan_id, "entry");
     let result_ptr = unsafe { picker(json.as_ptr(), icon_ptrs.as_ptr(), icon_ptrs.len()) };
+    #[cfg(target_os = "ios")]
+    crate::mem::picker_bridge_snapshot(performance.scan_id, "after-pool");
     if result_ptr.is_null() {
         return Err("Couldn't show the app picker.".to_string());
     }

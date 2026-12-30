@@ -6,12 +6,84 @@
 // Native SwiftUI app picker, shown by src/environment/app_picker/swiftui.rs.
 // The layout matches the picker drawn by src/environment/app_picker.rs.
 
+import AVFoundation
 import Combine
 import CoreImage
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
+
+private weak var liveFPSLabel: UILabel?
+
+// SDL window coordinates in points. Keep this outside the guest render surface.
+@_cdecl("idared_game_display")
+public func idaredGameDisplay(_ raw: UnsafeRawPointer?, _ x: Double, _ y: Double,
+                              _ width: Double, _ height: Double, _ fps: Int32) -> Int32 {
+    guard Thread.isMainThread else { return 0 }
+    if fps == -2 {
+        liveFPSLabel?.removeFromSuperview()
+        // SDL registers for process-wide notifications until dealloc. UIKit
+        // can retain a retiring controller beyond its SDL_Window lifetime.
+        if let raw = raw {
+            let window = Unmanaged<UIWindow>.fromOpaque(raw).takeUnretainedValue()
+            if let controller = window.rootViewController,
+               NSStringFromClass(type(of: controller)) == "SDL_uikitviewcontroller" {
+                for name in [UIResponder.keyboardWillShowNotification,
+                             UIResponder.keyboardWillHideNotification,
+                             UITextField.textDidChangeNotification] {
+                    NotificationCenter.default.removeObserver(controller, name: name, object: nil)
+                }
+                SceneTrace.shared.record("retired SDL keyboard observers")
+            }
+        }
+        return 0
+    }
+    guard let raw = raw else {
+        liveFPSLabel?.removeFromSuperview()
+        return 0
+    }
+    SceneTrace.shared.observeAudioRoute()
+    let defaults = UserDefaults.standard
+    let awake: Int32 = (defaults.object(forKey: "KeepGamesAwake") as? Bool ?? true) ? 1 : 0
+    guard defaults.bool(forKey: "ShowLiveFPS") else {
+        liveFPSLabel?.removeFromSuperview()
+        return awake
+    }
+    let window = Unmanaged<UIWindow>.fromOpaque(raw).takeUnretainedValue()
+    let game = CGRect(x: x, y: y, width: width, height: height)
+    let safe = window.bounds.inset(by: window.safeAreaInsets)
+    let bounds = window.bounds
+    let label = liveFPSLabel ?? UILabel()
+    if label.superview !== window {
+        label.isUserInteractionEnabled = false
+        label.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        label.textColor = UIColor(white: 0.85, alpha: 1)
+        label.textAlignment = .center
+        label.numberOfLines = 2
+        window.addSubview(label)
+        liveFPSLabel = label
+    }
+    label.isHidden = true
+    guard width > 0, height > 0, bounds.contains(game) else { return awake }
+    // Prefer the side opposite Home. Allow for asymmetric bars and the notch.
+    let candidates = [
+        CGRect(x: (safe.minX + game.minX)/2 - 20, y: safe.midY - 19, width: 40, height: 38),
+        CGRect(x: safe.midX - 32, y: (safe.minY + game.minY)/2 - 10, width: 64, height: 20),
+        CGRect(x: (game.maxX + safe.maxX)/2 - 20, y: safe.minY + 12, width: 40, height: 38),
+        CGRect(x: safe.minX + 12, y: (game.maxY + safe.maxY)/2 - 10, width: 64, height: 20)
+    ]
+    guard let frame = candidates.first(where: {
+        safe.contains($0) && !$0.intersects(game.insetBy(dx: -1, dy: -1))
+    }) else { return awake }
+    label.frame = frame
+    let value = fps < 0 ? "–" : String(fps)
+    label.text = value + (frame.width < 60 ? "\nFPS" : " FPS")
+    label.isHidden = false
+    window.bringSubviewToFront(label)
+    return awake
+}
+
 
 // MARK: - Entry point
 
@@ -150,6 +222,22 @@ public func idaredSwiftUIAppPicker(
     _ icons: UnsafePointer<UnsafePointer<UInt8>?>,
     _ iconCount: Int
 ) -> UnsafeMutablePointer<CChar>? {
+    // SDL can keep the outer main-thread call alive across many games.
+    // Drain UIKit temporaries after each picker, including early returns.
+    // Only a separately allocated strdup buffer crosses this boundary.
+    return autoreleasepool {
+        runPickerSession(json, icons, iconCount)
+    }
+}
+
+// Accessed only on the main thread. No ownership of prior picker objects.
+private nonisolated(unsafe) let pickerLifetime = PickerLifetimeSample()
+
+private func runPickerSession(
+    _ json: UnsafePointer<CChar>,
+    _ icons: UnsafePointer<UnsafePointer<UInt8>?>,
+    _ iconCount: Int
+) -> UnsafeMutablePointer<CChar>? {
     let bridgeEntry = performanceNow()
     // A guest app may have exited while SDL's hidden text input view was the
     // first responder. Never let that keyboard leak into the native picker.
@@ -165,27 +253,28 @@ public func idaredSwiftUIAppPicker(
         return nil
     }
     let jsonDecoded = performanceNow()
-    SceneTrace.shared.enterPicker(input.performanceScanID)
-    var imageCreationUs: UInt64 = 0
-    var iconProcessingUs: UInt64 = 0
-    var appIcons: [UIImage] = []
-    for (i, app) in input.apps.enumerated() {
-        guard i < iconCount, let pixels = icons[i] else {
-            return nil
-        }
-        let imageStarted = performanceNow()
-        guard let icon = makeImage(pixels, app.iconWidth, app.iconHeight) else {
-            return nil
-        }
-        imageCreationUs += performanceMicroseconds(imageStarted)
-        let processingStarted = performanceNow()
-        appIcons.append(app.hasIcon ? upscaleSmallIcon(icon) : addQuestionMark(icon))
-        iconProcessingUs += performanceMicroseconds(processingStarted)
+    guard Thread.isMainThread, iconCount == input.apps.count else { return nil }
+    if let previous = pickerLifetime.previous {
+        reportPickerPerformance(input, previous, performanceMicroseconds(bridgeEntry))
     }
-
+    SceneTrace.shared.enterPicker(input.performanceScanID)
+    reportPickerPerformance(input, "before icons", performanceMicroseconds(bridgeEntry))
+    // The Rust catalog owns these pointers until this synchronous call returns.
+    // makeImage copies the pixels, so any image retained by SwiftUI is safe.
+    let appIcons = PickerPageCache<UIImage>(count: iconCount) { index in
+        guard let pixels = icons[index] else { return nil }
+        let app = input.apps[index]
+        return autoreleasepool { () -> UIImage? in
+            guard let icon = makeImage(pixels, app.iconWidth, app.iconHeight) else { return nil }
+            return app.hasIcon ? upscaleSmallIcon(icon) : addQuestionMark(icon)
+        }
+    }
+    defer { appIcons.close() }
+    reportPickerPerformance(input, "icon source ready", performanceMicroseconds(bridgeEntry))
     let modelStarted = performanceNow()
     let model = PickerModel(input: input, icons: appIcons)
     let modelCreated = performanceNow()
+    reportPickerPerformance(input, "model ready", performanceMicroseconds(bridgeEntry, modelCreated))
     let windowStarted = performanceNow()
     let window: UIWindow
     if let scene = activeWindowScene() {
@@ -201,7 +290,11 @@ public func idaredSwiftUIAppPicker(
         model: model,
         performanceStartUptime: bridgeEntry
     )
+    if let controller = window.rootViewController {
+        pickerLifetime.observe(window: window, controller: controller, model: model)
+    }
     let controllerCreated = performanceNow()
+    reportPickerPerformance(input, "controller ready", performanceMicroseconds(bridgeEntry, controllerCreated))
     let makeVisibleStarted = performanceNow()
     window.makeKeyAndVisible()
     let makeVisibleReturned = performanceNow()
@@ -211,8 +304,6 @@ public func idaredSwiftUIAppPicker(
         "bridge entry through JSON decode",
         performanceMicroseconds(bridgeEntry, jsonDecoded)
     )
-    reportPickerPerformance(input, "UIImage creation", imageCreationUs)
-    reportPickerPerformance(input, "icon resize or placeholder processing", iconProcessingUs)
     reportPickerPerformance(
         input,
         "PickerModel settings and directory snapshots",
@@ -249,6 +340,10 @@ public func idaredSwiftUIAppPicker(
 
     window.isHidden = true
     window.rootViewController = nil
+    reportPickerPerformance(input, "before icon release", performanceMicroseconds(bridgeEntry))
+    model.releaseIcons()
+    reportPickerPerformance(input, "icon loads \(appIcons.loads) of \(iconCount)", performanceMicroseconds(bridgeEntry))
+    reportPickerPerformance(input, "after icon release", performanceMicroseconds(bridgeEntry))
     reportPickerPerformance(
         input,
         "selection observed through picker hidden",
@@ -416,7 +511,29 @@ private final class SceneTrace: @unchecked Sendable {
         }
     }
 
+    private var lastAudioRoute = ""
+    private var audioCheckAfter: TimeInterval = 0
+    private var audioChecksLeft = 0
+
+    // Observe only the route type. Do not log device names, activate a
+    // session, or change the hardware output level.
+    func observeAudioRoute() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard audioChecksLeft > 0, now >= audioCheckAfter else { return }
+        audioCheckAfter = now + 3
+        let session = AVAudioSession.sharedInstance()
+        let ports = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+        let summary = "game-output route=\(ports) level=\(session.outputVolume) rate=\(session.sampleRate) category=\(session.category.rawValue)"
+        guard summary != lastAudioRoute else { return }
+        lastAudioRoute = summary
+        audioChecksLeft -= 1
+        record(summary)
+    }
+
     func leavePicker() {
+        lastAudioRoute = ""
+        audioCheckAfter = 0
+        audioChecksLeft = 8
         lock.lock()
         generation &+= 1
         picker = false
@@ -581,7 +698,18 @@ private extension PickerSessionSettings {
 
 final class PickerModel: ObservableObject {
     let input: PickerInput
-    let icons: [UIImage]
+    private let icons: PickerPageCache<UIImage>
+
+    // SwiftUI may hold a detached view past the end of this session.
+    // A late layout must neither retain the library nor index an empty array.
+    func icon(at index: Int) -> UIImage {
+        icons.image(at: index) ?? UIImage()
+    }
+
+    func releaseIcons() {
+        icons.close()
+    }
+
     @Published var wallpaper: UIImage?
 
     @Published var safeInsets = UIEdgeInsets.zero
@@ -644,6 +772,27 @@ final class PickerModel: ObservableObject {
         classificationApp = nil
     }
 
+    // Picker annotations only. Explicit false also suppresses a built-in tag.
+    @Published private var startupOverrides = UserDefaults.standard.dictionary(
+        forKey: "AppPickerStartupTagsV1"
+    ) as? [String: [String: Bool]] ?? [:]
+
+    func hasStartupTag(_ tag: AppFilter, for index: Int) -> Bool {
+        let key = input.apps[index].identifier
+        return startupOverrides[key]?[tag.rawValue] ?? (AppFilter.startupReports[tag]?.contains(key) == true)
+    }
+
+    func toggleStartupTag(_ tag: AppFilter, for index: Int) {
+        let key = input.apps[index].identifier
+        let enabled = !hasStartupTag(tag, for: index)
+        var values = startupOverrides[key] ?? [:]
+        values[tag.rawValue] = enabled
+        startupOverrides[key] = values
+        UserDefaults.standard.set(startupOverrides, forKey: "AppPickerStartupTagsV1")
+        pressedApp = nil
+        classificationApp = nil
+    }
+
     func isNew(_ index: Int) -> Bool {
         newAppKeys.contains(input.apps[index].libraryKey)
     }
@@ -665,6 +814,8 @@ final class PickerModel: ObservableObject {
                 return compatibility(for: index) == "crashes"
             case .new:
                 return isNew(index)
+            case .startupFlip, .instantLaunch, .logoFlash, .steadyLogo:
+                return hasStartupTag(appFilter, for: index)
             }
         }
     }
@@ -675,6 +826,12 @@ final class PickerModel: ObservableObject {
         }
     }
 
+    @Published var showLiveFPS = UserDefaults.standard.bool(forKey: "ShowLiveFPS") {
+        didSet { UserDefaults.standard.set(showLiveFPS, forKey: "ShowLiveFPS") }
+    }
+    @Published var keepGamesAwake = (UserDefaults.standard.object(forKey: "KeepGamesAwake") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(keepGamesAwake, forKey: "KeepGamesAwake") }
+    }
     @Published var hideHeaderLogo = UserDefaults.standard.bool(forKey: hideHeaderLogoKey) {
         didSet {
             UserDefaults.standard.set(hideHeaderLogo, forKey: hideHeaderLogoKey)
@@ -708,7 +865,7 @@ final class PickerModel: ObservableObject {
     /// Set when an app is picked: what's returned to Rust.
     var result: String?
 
-    init(input: PickerInput, icons: [UIImage]) {
+    init(input: PickerInput, icons: PickerPageCache<UIImage>) {
         self.input = input
         self.icons = icons
         compatibilityOverrides = UserDefaults.standard.dictionary(
@@ -984,7 +1141,7 @@ final class PickerModel: ObservableObject {
     func pick(_ app: Int) {
         markSeen(app)
         let settings = PickerSessionSettings.shared
-        let values = settings.launchValues(input.quickOptions, identifier: input.apps[app].identifier)
+        let values = settings.launchValues(input.quickOptions)
         settings.trace("pick", input: input)
         let lines = [String(app)] + values.map(String.init)
         result = lines.joined(separator: "\n")
@@ -1118,6 +1275,26 @@ enum AppFilter: String, CaseIterable, Hashable {
     case crashes
     case new
 
+    case startupFlip, instantLaunch, logoFlash, steadyLogo
+
+    static let startupTags: [AppFilter] = [.startupFlip, .instantLaunch, .logoFlash, .steadyLogo]
+
+    // Reported starts, independent of playability and launch options.
+    // An unreported splash is unknown, never an automatic "no flash".
+    static let startupReports: [AppFilter: Set<String>] = [
+        .startupFlip: ["com.semisecretsoftware.Canabalt", "eu.ukando.decoloroiphone",
+                       "com.aceviral.clowningAroundPaid", "com.chillingo.contrejourhd",
+                       "openname.CutTheButtons"],
+        .instantLaunch: ["com.getsetgames.addicus", "eu.ukando.decoloroiphone",
+                         "com.dtp-entertainment.crazygolf", "com.andyqua.CubeRunner",
+                         "com.andyqua.CubeRunner2"],
+        .logoFlash: ["com.getsetgames.megajump", "com.backflipstudios.ninjump",
+                     "com.baby-ninja.baby-ninja", "com.xmgstudio.cannoncadets",
+                     "com.arcticmill.castleraid", "com.silvertree.cordy",
+                     "com.wooglie.crashdrive", "com.ea.burnoutcrash.bv"],
+        .steadyLogo: ["com.eeenmachine.scoops", "com.sega.chuchu", "openname.CutTheButtons"]
+    ]
+
     static var saved: AppFilter {
         UserDefaults.standard.string(forKey: appPickerFilterKey)
             .flatMap(AppFilter.init(rawValue:)) ?? .all
@@ -1130,6 +1307,10 @@ enum AppFilter: String, CaseIterable, Hashable {
         case .needsWork: return "Not Working"
         case .crashes: return "Crashes"
         case .new: return "New"
+        case .startupFlip: return "Orientation Flip"
+        case .instantLaunch: return "Instant Launch"
+        case .logoFlash: return "Logo Flash"
+        case .steadyLogo: return "No Flash to Black"
         }
     }
 
@@ -1140,6 +1321,10 @@ enum AppFilter: String, CaseIterable, Hashable {
         case .needsWork: return "wrench.and.screwdriver.fill"
         case .crashes: return "exclamationmark.octagon.fill"
         case .new: return "sparkles"
+        case .startupFlip: return "rotate.right"
+        case .instantLaunch: return "bolt.fill"
+        case .logoFlash: return "eye.slash"
+        case .steadyLogo: return "eye"
         }
     }
 }
@@ -1410,6 +1595,12 @@ struct PickerView: View {
                     if model.compatibilityOverrides[model.input.apps[app].identifier] != nil {
                         Button("Use Built-in Status") {
                             model.setCompatibility(nil, for: app)
+                        }
+                    }
+                    ForEach(AppFilter.startupTags, id: \.self) { tag in
+                        Button(model.hasStartupTag(tag, for: app)
+                               ? "Remove from \(tag.title)" : "Add to \(tag.title)") {
+                            model.toggleStartupTag(tag, for: app)
                         }
                     }
                     if model.isNew(app) {
@@ -1698,6 +1889,7 @@ struct ActionBar: View {
     private func filterItem() -> some View {
         Menu {
             ForEach(AppFilter.allCases, id: \.self) { filter in
+                if filter == .startupFlip { Divider() }
                 Button {
                     model.appFilter = filter
                 } label: {
@@ -1813,7 +2005,7 @@ struct IconGrid: View {
                 let app = appIndices[filteredIndex]
                 let iconFrame = layout.iconFrame(slot: slot)
                 ZStack(alignment: .topTrailing) {
-                    Image(uiImage: model.icons[app])
+                    Image(uiImage: model.icon(at: app))
                         .resizable()
                         .opacity(model.pressedApp == app ? 0.5 : 1)
                         .shadow(color: .black.opacity(0.35), radius: 3, y: 2)
@@ -2036,25 +2228,13 @@ struct ButtonRow: View {
     }
 }
 
-/// Game options persist across launches except for Network access.
+/// Game options last for this iDared process. Theme choices are saved separately.
 struct SettingsView: View {
     @ObservedObject var model: PickerModel
     @ObservedObject private var settings = PickerSessionSettings.shared
 
     init(model: PickerModel) {
         self.model = model
-    }
-
-    private var experiments: [PickerQuickOption] {
-        model.input.quickOptions.filter { !$0.tests.isEmpty }
-    }
-
-    private var enabledCount: Int {
-        experiments.filter { settings.value(for: $0) == 1 }.count
-    }
-
-    private var experimentCount: String {
-        "\(enabledCount) of \(experiments.count) on"
     }
 
     var body: some View {
@@ -2074,30 +2254,20 @@ struct SettingsView: View {
                 }
                 Section {
                     Button("Reset all game settings") { settings.reset() }
-                        .disabled(!model.input.quickOptions.contains { settings.value(for: $0) != $0.pickerDefault })
+                        .disabled(!model.input.quickOptions.contains { settings.value(for: $0) != $0.defaultValue })
                 } footer: {
                     Text("Your game settings are saved between launches, except Network access. Reset restores the defaults. It leaves your theme, game tags and saves unchanged.")
                 }
                 ForEach(model.input.quickOptions.indices, id: \.self) { i in
-                    if model.input.quickOptions[i].tests.isEmpty {
-                        section(i)
-                    }
+                    section(i)
                 }
-                if !experiments.isEmpty {
-                    Section {
-                        NavigationLink {
-                            comparisonPage
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Label("Experimental settings", systemImage: "switch.2")
-                                Text(experimentCount)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    } footer: {
-                        Text("Experiments start on. Each applies only to the listed games. iDared remembers your changes when you reopen it.")
-                    }
+                Section {
+                    Toggle("Show Live FPS", isOn: $model.showLiveFPS)
+                    Toggle("Keep Screen Awake During Games", isOn: $model.keepGamesAwake)
+                } header: {
+                    Text("Game display")
+                } footer: {
+                    Text("FPS shows how often the game presents a frame. It appears only when there’s room in the black margin. Keeping the screen awake can use more battery.")
                 }
                 Section {
                     NavigationLink {
@@ -2280,33 +2450,6 @@ struct SettingsView: View {
         .accessibilityLabel(name)
     }
 
-    private var comparisonPage: some View {
-        Form {
-            Section {
-                Text(experimentCount).font(.headline)
-                Button("Turn on all experiments") {
-                    settings.setExperiments(experiments, enabled: true)
-                }
-                .disabled(enabledCount == experiments.count)
-                Button("Turn off all experiments") {
-                    settings.setExperiments(experiments, enabled: false)
-                }
-                .disabled(enabledCount == 0)
-            } footer: {
-                Text("Only listed games use each switch. Your choices are saved automatically. If a game has a problem, turn off the relevant switch and repeat the same action.")
-            }
-            ForEach(model.input.quickOptions.indices, id: \.self) { i in
-                if !model.input.quickOptions[i].tests.isEmpty {
-                    section(i)
-                }
-            }
-        }
-        .navigationTitle("Experimental settings")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear { settings.trace("experiments-open", input: model.input) }
-        .onDisappear { settings.trace("experiments-closed", input: model.input) }
-    }
-
     @ViewBuilder
     private func section(_ i: Int) -> some View {
         let option = model.input.quickOptions[i]
@@ -2334,24 +2477,8 @@ struct SettingsView: View {
                     get: { value.wrappedValue != 0 },
                     set: { value.wrappedValue = $0 ? 1 : 0 }
                 ))
-                if !option.tests.isEmpty {
-                    Text(option.footer)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    DisclosureGroup("Which games should I test?") {
-                        ForEach(option.tests, id: \.identifier) { test in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(test.name).font(.headline)
-                                Text(test.action).font(.subheadline)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .padding(.vertical, 4)
-                        }
-                    }
-                }
             } footer: {
-                if option.tests.isEmpty { footer(option) }
+                footer(option)
             }
         }
     }

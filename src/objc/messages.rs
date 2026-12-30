@@ -44,7 +44,7 @@ fn literal_fits(start: u32, size: u32, address: u32) -> bool {
 // methods. Static global literals never went through NSObject allocation.
 // Initialize their class and leave dispatch, copying and ownership to it.
 fn guest_block_instance(env: &Environment, receiver: id, class: Class) -> bool {
-    if env.objc.get_host_object(receiver).is_some() { return false; }
+    // Called only for receivers without host storage.
     // PLBlocks also owns its stack and heap representations, including
     // the transitions between them. Dispatch only for real linked classes.
     if env.objc.get_host_object(class).is_some_and(|host|
@@ -78,7 +78,7 @@ fn static_literal_fits_entire_header() {
 }
 
 pub fn maybe_initialize_class(env: &mut Environment, receiver: id) {
-    if env.objc.get_host_object(receiver).is_none() {
+    let Some(class_host_object) = env.objc.get_host_object(receiver) else {
         let isa = ObjC::try_read_isa(receiver, &env.mem).unwrap_or(nil);
         let class_name = env
             .objc
@@ -95,8 +95,8 @@ pub fn maybe_initialize_class(env: &mut Environment, receiver: id) {
             &detail,
             [receiver.to_bits(), isa.to_bits(), 0, 0, 0, 0, 0, 0],
         );
-    }
-    let class_host_object = env.objc.get_host_object(receiver).unwrap();
+        panic!("Class initialization requires a registered receiver {receiver:?}");
+    };
     let Some(&super::ClassHostObject {
         superclass,
         is_metaclass,
@@ -402,6 +402,10 @@ fn objc_msgSend_inner(
     tolerate_type_mismatch: bool,
     skip_initialize: bool,
 ) {
+    #[cfg(windows)]
+    if crate::phase1::load_trace::active() {
+        crate::phase1::load_trace::note(env.current_thread, selector.as_str(&env.mem), env.cpu.regs()[14]);
+    }
     let diagnostic_call = env.diagnostic_objc_begin(
         receiver.to_bits(),
         selector.as_ptr().to_bits(),
@@ -413,6 +417,10 @@ fn objc_msgSend_inner(
         receiver
     );
     let message_type_info = env.objc.message_type_info.take();
+    #[cfg(windows)]
+    if env.options.display_trace && receiver != nil && super2.is_none() {
+        trace_dispatch(env, receiver, selector, message_type_info.is_some());
+    }
 
     if receiver == nil {
         // https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/ObjectiveC/Chapters/ocObjectsClasses.html#//apple_ref/doc/uid/TP30001163-CH11-SW7
@@ -433,7 +441,8 @@ fn objc_msgSend_inner(
     }
     // Only a Block marker can enter the Block ownership path. Ordinary
     // instances need neither a BlockLiteral read nor an owned selector.
-    if super2.is_none() && env.objc.is_block_marker(orig_class) {
+    let block_marker = env.objc.is_block_marker(orig_class);
+    if super2.is_none() && block_marker {
         let selector_name = selector.as_str(&env.mem).to_owned();
         if let Some(returns_object) = crate::libc::dispatch::try_objc_block_message(
             env,
@@ -453,9 +462,19 @@ fn objc_msgSend_inner(
     if !skip_initialize {
         // Block literals can reside on a guest stack or in static storage.
         // Their class is registered, but they are not alloc-created objects.
-        let target = if env.objc.is_block_marker(orig_class)
-            || guest_block_instance(env, receiver, orig_class) { orig_class } else { receiver };
-        maybe_initialize_class(env, target);
+        // Ordinary instances already ran +initialize on allocation. Inspect
+        // their storage once rather than repeating the lookup for each check.
+        if block_marker {
+            maybe_initialize_class(env, orig_class);
+        } else if let Some(host) = env.objc.get_host_object(receiver) {
+            if host.as_any().is::<super::ClassHostObject>() {
+                maybe_initialize_class(env, receiver);
+            }
+        } else if guest_block_instance(env, receiver, orig_class) {
+            maybe_initialize_class(env, orig_class);
+        } else {
+            maybe_initialize_class(env, receiver);
+        }
     }
 
     // Traverse the chain of superclasses to find the method implementation.
@@ -524,23 +543,384 @@ Type mismatch when sending message {} to {:?}!
 
 // Keep diagnostic formatting and temporary arrays off the recursive
 // dispatch path while the guest or a host implementation is executing.
+#[cfg(windows)]
+#[inline(never)]
+fn trace_dispatch(env: &mut Environment, receiver: id, selector: SEL, internal: bool) {
+        let sel = selector.as_str(&env.mem);
+        // Skip the Windows UI observer for common collection, value and
+        // text messages. This only gates logging, never method dispatch.
+        if !matches!(sel, "pointerValue" | "unsignedIntValue" | "objectAtIndex:" | "count" | "objectForKey:" | "addObject:" |
+            "countByEnumeratingWithState:objects:count:" | "floatValue" | "intValue" |
+            "integerValue" | "doubleValue" | "boolValue" | "hash" | "isEqual:" |
+            "isEqualToString:" | "length" | "characterAtIndex:" | "class" |
+            "isKindOfClass:" | "respondsToSelector:" | "alloc" | "init" |
+            "stringWithFormat:" | "copy" | "setObject:forKey:" | "position" |
+            "setPosition:" | "depth" | "setDepth:" | "screenPosition" | "setScreenPosition:") {
+        if matches!(sel, "tickRunning:" | "setupFromPos:" | "setCamPosition:" | "calcSpeed2f:::")
+            && crate::phase1::automated()
+        {
+            static CLOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+                let r = env.cpu.regs();
+                log!("step28 {sel} arg={} next={} lr={:#x}",
+                    f32::from_bits(r[2]), f32::from_bits(r[3]), r[14]);
+            }
+        }
+        // Bounded samples of camera input before GL transforms.
+        if matches!(sel, "setWorldPosition:" | "setWorldXPosition:" | "setWorldYPosition:" | "setOffset:" | "setDeltaTime:")
+            && crate::phase1::automated()
+        {
+            static WORLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            static OFFSET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let counter = if sel == "setOffset:" { &OFFSET } else { &WORLD };
+            let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 48 || (n < 100000 && n % 100 == 0) {
+                let regs = env.cpu.regs();
+                let name = env.objc.try_get_class_name(ObjC::read_isa(receiver, &env.mem)).unwrap_or("?");
+                log!("world28 {n} {name} {receiver:?} {sel} x={} y={} lr={:#x}",
+                    f32::from_bits(regs[2]), f32::from_bits(regs[3]), regs[14]);
+            }
+        }
+        if matches!(sel, "setX:" | "setY:" | "x" | "y" | "setValue:forKey:" | "setCurrentFrame:") {
+            let c = ObjC::read_isa(receiver, &env.mem);
+            if c != nil && matches!(env.objc.try_get_class_name(c), Some("MovieClip"|"FlashPoint")) {
+                static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)<64 {
+                    let fld = |key: &str| env.objc.object_lookup_ivar(&env.mem,receiver,&key.to_owned()).map(|(p,_)|p);
+                    let f = |key: &str| fld(key).map(|addr| f32::from_bits(env.mem.read(addr))).unwrap_or(0.0);
+                    let h = fld("tileGrid").map(|addr| f32::from_bits(env.mem.read(addr+1))).unwrap_or(0.0);
+                    let r = env.cpu.regs();
+                    log!("grid26 {receiver:?} {sel} r2={:#x} asFloat={} x={} y={} grid={}x{} lr={:#x} internal={}",r[2],f32::from_bits(r[2]),f("x"),f("y"),f("tileGrid"),h,r[14],internal);
+                }
+            }
+        }
+    #[cfg(windows)]
+    if env.options.display_trace && receiver != nil
+        && matches!(sel, "touchesBegan:withEvent:" | "touchesEnded:withEvent:" |
+            "ccTouchesBegan:withEvent:" | "ccTouchesEnded:withEvent:" |
+            "ccTouchBegan:withEvent:" | "ccTouchEnded:withEvent:" |
+            "setTouchDelegate:" | "setDispatchEvents:" | "setIsTouchEnabled:" |
+            "addTargetedDelegate:priority:swallowsTouches:" | "addStandardDelegate:priority:")
+        && crate::phase1::automated() {
+        static INPUTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if INPUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 128 {
+            let name = env.objc.try_get_class_name(ObjC::read_isa(receiver, &env.mem)).unwrap_or("?");
+            let regs = env.cpu.regs();
+            log!("delivery28 {name} {receiver:?} {sel} arg={:#x} lr={:#x}", regs[2],regs[14]);
+        }
+    }
+    #[cfg(windows)]
+    if crate::phase1::automated() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if matches!(sel, "setCurrentFrame:" | "setTotalFrames:" | "setMinFrame:" | "setMaxFrame:") && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)<96 {
+            if matches!(sel, "setCurrentFrame:" | "setTotalFrames:" | "setMinFrame:" | "setMaxFrame:") {
+                let c = ObjC::read_isa(receiver,&env.mem);
+                if c!=nil && env.objc.try_get_class_name(c)==Some("MovieClip") {
+                    let word = |key: &str| env.objc.object_lookup_ivar(&env.mem,receiver,&key.to_owned())
+                        .map(|(addr,_)|env.mem.read(addr)).unwrap_or(0);
+                    let f = |key: &str| f32::from_bits(word(key));
+                    log!("frames26 {receiver:?} {sel} lr={:#x} requested={} raw={} prev={} total={} min={} max={} fps={} speed={} frames={:#x}",env.cpu.regs()[14],f32::from_bits(env.cpu.regs()[2]),env.cpu.regs()[2],f("currentFrame"),word("totalFrames"),f("minFrame"),f("maxFrame"),f("fps"),f("speed"),word("frames"));
+                }
+            }
+        }
+    }
+        #[cfg(windows)]
+        if receiver != nil && env.options.display_trace && crate::phase1::automated() &&
+            matches!(sel, "_autologinComplete:error:"|"initWithPositionFase:Mundo:ToView:"|"retain"|"release"|"autorelease"|"dealloc"|"addTarget:action:forControlEvents:"|"performSelector:withObject:afterDelay:"|"performSelectorOnMainThread:withObject:waitUntilDone:"|"invoke"|"setArgument:atIndex:"|"retainArguments"|"setSelector:"|"initWithDomain:code:userInfo:"|"postNotification:"|"initWithName:object:userInfo:") {
+            let regs=env.cpu.regs();
+            let name=env.objc.try_get_class_name(ObjC::read_isa(receiver,&env.mem)).unwrap_or("?");
+            if matches!(name, "FaseBotao"|"NSError"|"NSInvocation"|"NGUser"|"NGError") ||
+                !matches!(sel,"retain"|"release"|"autorelease"|"dealloc"|"setSelector:") {
+                static SEEN:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+                if SEEN.fetch_add(1,std::sync::atomic::Ordering::Relaxed)<380 {
+                    let rc=env.objc.refcount_for_diagnostics(receiver);
+                    log!("producer28 {name} {receiver:?} {sel} {rc:?} r2={:#x} r3={:#x} lr={:#x} host={}",regs[2],regs[3],regs[14],internal);
+                }
+            }
+        }
+        #[cfg(windows)]
+        if env.options.display_trace && receiver != nil && crate::phase1::automated()
+            && matches!(sel,"viewWillAppear:"|"viewDidAppear:"|"viewDidLoad"|"viewDidUnload"|"loadView"|"setView:"|"awakeFromNib"|"viewWillDisappear:") {
+            static COUNT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+            if COUNT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)<130 {
+                let name=env.objc.try_get_class_name(ObjC::read_isa(receiver,&env.mem)).unwrap_or("?");
+                let regs=env.cpu.regs();
+                log!("appearance28 {name} {receiver:?} {sel} r2={:#x} lr={:#x} host={}",regs[2],regs[14],internal);
+            }
+        }
+        if receiver != nil && matches!(sel, "remove"|"removeEntity:"|"unregisterEntity:forEvent:"|"dealloc"|"invalidate"|"playGame"|"fadeOut"|"controllerDidReturn:"|"initWithFrame:") {
+            let regs=env.cpu.regs();
+            let name=env.objc.try_get_class_name(ObjC::read_isa(receiver,&env.mem)).unwrap_or("?");
+            if match sel {
+                "remove"=>name.contains("Entity"),
+                "initWithFrame:"=>name=="UIButton",
+                "dealloc"=>name.contains("Entity") || name=="NSTimer" || name=="UIButton" || name=="UIImageView",
+                _=>true,
+            } {
+                static COUNT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+                if COUNT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)<800 {
+                    let rc=env.objc.refcount_for_diagnostics(receiver);
+                    let arg=id::from_bits(regs[2]);
+                    let arg_rc=env.objc.refcount_for_diagnostics(arg);
+                    log!("evt28 {receiver:?} {name} {sel} {rc:?} r2={arg:?} {arg_rc:?} r3={:#x} lr={:#x} internal={}",regs[3],regs[14],internal);
+                }
+            }
+        }
+        if matches!(sel,"setTitleView:"|"pushNavigationItem:animated:"|"setLeftBarButtonItem:"|"setNavigationBarHidden:"|"setTintColor:"|"navigationItem"|"setRightBarButtonItem:"|"hideMenu"|"menuFadeComplete:finished:context:"|"presentModalViewController:animated:"|"dismissModalViewControllerAnimated:"|"setAnimationDidStopSelector:"|"animationDidStop:finished:"|"hideMenuAnimated:"|"setArray:"|"removeFromSuperview"|"cancelLevelPicker") && receiver!=nil {
+            static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if (sel!="removeFromSuperview" || !internal) && COUNT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)<96 {
+                let c=ObjC::read_isa(receiver,&env.mem);
+                let name=if c==nil { "nil" } else {env.objc.try_get_class_name(c).unwrap_or("?")};
+                let regs=env.cpu.regs();
+                log!("p28-modal {name} {receiver:?} {sel} r2={:#x} r3={:#x} lr={:#x} internal={}",regs[2],regs[3],regs[14],internal);
+            }
+        }
+        if matches!(sel,"setStatusBarOrientation:"|"setStatusBarOrientation:animated:"|"setView:"|"setRootViewController:"|"shouldAutorotateToInterfaceOrientation:"|"insertSubview:atIndex:"|"setTransform:"|"addSubview:"|"setBounds:"|"viewDidAppear:"|"viewWillAppear:") {
+            static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if COUNT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)<160 {
+                let c=ObjC::read_isa(receiver,&env.mem);
+                let name=if c==nil { "nil" } else {env.objc.try_get_class_name(c).unwrap_or("?")};
+                let regs=env.cpu.regs();
+                log!("mount26 {name} {receiver:?} {sel} r2={:#x} r3={:#x} lr={:#x} internal={}",regs[2],regs[3],regs[14],internal);
+            }
+        }
+    }
+}
 
 // A per-runtime, two-way cache for Body and MainBody. Only verified methods on initialized
 // classes qualify. Registration and IMP mutation invalidate all entries.
 // The ivar offset still comes from guest memory on every use.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(super) struct RopeEntry {
+    class: Class,
+    selector: SEL,
+    stret: bool,
+    offset: ConstPtr<u32>,
+    expected: u32,
+    word: bool,
+    branch: Option<crate::abi::GuestFunction>,
+    owner: Option<id>,
+}
 
+#[cfg(windows)]
+fn resolve_rope(env: &Environment, receiver: id, class: Class, sel: SEL, stret: bool) -> Option<RopeEntry> {
+    let info = env.objc.get_host_object(class)?.as_any().downcast_ref::<super::ClassHostObject>()?;
+    if info.is_metaclass {
+        if stret { return None; }
+        let owner = env.objc.get_host_object(receiver)?.as_any().downcast_ref::<super::ClassHostObject>()?;
+        if owner.is_metaclass || owner.name != info.name || owner.is_initialized != InitializationStatus::Initialized {
+            return None;
+        }
+        let method = info.methods.get(&sel)?;
+        let IMP::Guest(imp) = method.imp else { return None };
+        if !rope_class_branch(&info.name, sel.as_str(&env.mem), imp.addr_with_thumb_bit(), &method.types) {
+            return None;
+        }
+        return Some(RopeEntry { class, selector: sel, stret, offset: ConstPtr::null(),
+            expected: 0, word: false, branch: Some(imp), owner: Some(receiver) });
+    }
+    if info.is_initialized != InitializationStatus::Initialized { return None; }
+    // Preserve the original guest routine, including every physics step.
+    // A direct branch through objc_msgSend keeps the caller's return address.
+    if !stret {
+        if let Some(method) = info.methods.get(&sel) {
+            if let IMP::Guest(imp) = method.imp {
+                if rope_branch(&info.name, sel.as_str(&env.mem), imp.addr_with_thumb_bit(), &method.types) {
+                    return Some(RopeEntry { class, selector: sel, stret, offset: ConstPtr::null(),
+                        expected: 0, word: false, branch: Some(imp), owner: None });
+                }
+            }
+        }
+    }
+    // MainBody overrides gravity but inherits the storage accessors.
+    // Only consult the immediate parent for a missing local selector.
+    let info = if info.name == "MainBody" && info.instance_size == 112 {
+        if info.methods.contains_key(&sel) { return None; }
+        let parent = env.objc.get_host_object(info.superclass)?.as_any().downcast_ref::<super::ClassHostObject>()?;
+        if parent.is_metaclass || parent.name != "Body" || parent.is_initialized != InitializationStatus::Initialized {
+            return None;
+        }
+        parent
+    } else { info };
+    let body = info.name == "Body" && info.instance_size == 28;
+    let connection = info.name == "BodyConnection" && info.instance_size == 16;
+    if !body && !connection { return None; }
+    let method = info.methods.get(&sel)?;
+    let IMP::Guest(imp) = method.imp else { return None };
+    let name = sel.as_str(&env.mem);
+    if !stret {
+        if let Some((off, ty)) = body_word(body, name, imp.addr_with_thumb_bit(), &method.types) {
+            let ivar = info.ivars.get(name)?;
+            if ivar.type_ != ty { return None; }
+            return Some(RopeEntry { class, selector: sel, stret, offset: ivar.offset, expected: off, word: true, owner: None, branch: None });
+        }
+    }
+    if !body || !body_signature(stret, name, &method.types) { return None; }
+    let (field, off) = body_field(name, imp.addr_with_thumb_bit())?;
+    let ivar = info.ivars.get(field)?;
+    if ivar.type_ != r#"{?="x"f"y"f}"# { return None; }
+    Some(RopeEntry { class, selector: sel, stret, offset: ivar.offset, expected: off, word: false, owner: None, branch: None })
+}
 
+#[cfg(windows)]
+pub(crate) fn body_accessor(env: &mut Environment, stret: bool) -> Option<crate::abi::GuestFunction> {
+    if env.objc.message_type_info.is_some() { return None; }
+    let regs = env.cpu.regs();
+    let first = usize::from(stret);
+    let receiver = id::from_bits(regs[first]);
+    if receiver == nil { return None; }
+    let class = ObjC::read_isa(receiver, &env.mem);
+    let sel = <SEL as GuestRet>::from_regs(&regs[first+1..first+2]);
+    let bits = regs[first+1];
+    // Fold higher bits so the verified position and corpo2 selectors
+    // do not evict each other on every spring update.
+    let slot = ((bits ^ (bits >> 9)) & 63) as usize;
+    let matches = |e: RopeEntry| e.class == class && e.selector == sel && e.stret == stret
+        && e.owner.is_none_or(|o| o == receiver);
+    let entry = match env.objc.rope_cache[slot] {
+        Some(e) if matches(e) => e,
+        first => match env.objc.rope_cache[slot + 64] {
+            Some(e) if matches(e) => e,
+            _ => {
+                let e = resolve_rope(env, receiver, class, sel, stret)?;
+                env.objc.rope_cache[slot + 64] = first;
+                env.objc.rope_cache[slot] = Some(e);
+                e
+            }
+        }
+    };
+    if let Some(imp) = entry.branch { return Some(imp); }
+    let off = env.mem.read(entry.offset);
+    if off != entry.expected { return None; }
+    let address = receiver.to_bits().checked_add(off)?;
+    let ret = crate::abi::GuestFunction::from_addr_with_thumb_bit(regs[crate::cpu::Cpu::LR]);
+    if entry.word {
+        env.cpu.regs_mut()[0] = env.mem.read(ConstPtr::<u32>::from_bits(address));
+    } else if stret {
+        let dst = MutVoidPtr::from_bits(regs[0]);
+        if dst.is_null() { return None; }
+        env.mem.memmove(dst, ConstPtr::from_bits(address), 8);
+    } else {
+        let pair = [regs[2], regs[3]];
+        env.mem.write(crate::mem::MutPtr::<u32>::from_bits(address), pair[0]);
+        env.mem.write(crate::mem::MutPtr::<u32>::from_bits(address+4), pair[1]);
+    }
+    Some(ret)
+}
 
+#[cfg(windows)]
+#[test]
+fn phase28_objc_replacing_method_flushes_rope_cache() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let class = env.objc.get_known_class("NSObject", &mut env.mem);
+    let selector = env.objc.register_host_selector("trialWord".into(), &mut env.mem);
+    let types = env.mem.alloc_and_write_cstr(b"I8@0:4").cast_const();
+    let guest = |addr| IMP::Guest(crate::abi::GuestFunction::from_addr_with_thumb_bit(addr));
+    super::classes::class_replaceMethod(env, class, selector, guest(0x101), types);
+    env.objc.rope_cache[0] = Some(RopeEntry {
+        class, selector, stret: false, offset: ConstPtr::null(), expected: 4, word: true, owner: None, branch: None,
+    });
+    super::classes::class_replaceMethod(env, class, selector, guest(0x201), types);
+    assert!(env.objc.rope_cache.iter().all(Option::is_none));
+    let child = env.objc.get_known_class("UIResponder", &mut env.mem);
+    env.objc.rope_cache[0] = Some(RopeEntry {
+        class: child, selector, stret: false, offset: ConstPtr::null(), expected: 4, word: true, owner: None, branch: None,
+    });
+    assert!(super::classes::class_addMethod(env, child, selector, guest(0x301), types));
+    assert!(env.objc.rope_cache.iter().all(Option::is_none));
+}
 
+#[cfg(windows)]
+fn rope_class_branch(class: &str, sel: &str, imp: u32, types: &str) -> bool {
+    matches!((class, sel, imp, types),
+        ("PhysicsEngine", "iteratePosition:DeltaT:", 0x3b9a9, "v16@0:4@8f12") |
+        ("SpringBufferLink", "iterateSpringBuffer:And:DistEq:kElastic:kAmort:DeltaT:",
+            0x3bdf9, "v32@0:4@8@12f16f20f24f28"))
+}
 
+#[cfg(windows)]
+#[test]
+fn phase28_objc_iteration_guards() {
+    assert!(rope_class_branch("PhysicsEngine","iteratePosition:DeltaT:",0x3b9a9,"v16@0:4@8f12"));
+    assert!(!rope_class_branch("Body","iteratePosition:DeltaT:",0x3b9a9,"v16@0:4@8f12"));
+    assert!(!rope_class_branch("PhysicsEngine","iteratePosition:DeltaT:",0x3b9a8,"v16@0:4@8f12"));
+}
 
+#[cfg(windows)]
+fn rope_branch(class: &str, sel: &str, imp: u32, types: &str) -> bool {
+    matches!((class, sel, imp, types),
+        ("Body", "applyGravity:DeltaT:", 0x3c379, "v20@0:4{?=ff}8f16") |
+        ("MainBody", "applyGravity:DeltaT:", 0x3f60d, "v20@0:4{?=ff}8f16") |
+        ("Body", "applyAirResistenceTempo:", 0x3c2c1, "v12@0:4f8") |
+        ("MainBody", "applyAirResistenceTempo:", 0x3f74d, "v12@0:4f8") |
+        ("SpringBufferLink", "iterateSpringBufferByTime:", 0x3bc29, "v12@0:4f8"))
+}
 
+#[cfg(windows)]
+#[test]
+fn phase28_objc_body_does_not_replace_child_gravity() {
+    let ty = "v20@0:4{?=ff}8f16";
+    assert!(rope_branch("MainBody","applyGravity:DeltaT:",0x3f60d,ty));
+    assert!(!rope_branch("MainBody","applyGravity:DeltaT:",0x3c379,ty));
+    assert!(!rope_branch("Body","applyGravity:DeltaT:",0x3c379,"v12@0:4f8"));
+}
 
+#[cfg(windows)]
+fn body_word(body: bool, name: &str, imp: u32, types: &str) -> Option<(u32, &'static str)> {
+    match (body, name, imp, types) {
+        (true, "mass", 0x3c431, "f8@0:4") => Some((4, "f")),
+        (true, "type", 0x3c4fd, "i8@0:4") => Some((24, "i")),
+        (false, "corpo1", 0x3ba99, "@8@0:4") => Some((4, r#"@"Body""#)),
+        (false, "corpo2", 0x3bac5, "@8@0:4") => Some((8, r#"@"Body""#)),
+        (false, "balanceDistance", 0x3baf1, "f8@0:4") => Some((12, "f")),
+        _ => None,
+    }
+}
 
+#[cfg(windows)]
+#[test]
+fn phase28_objc_word_getter_guards() {
+    assert_eq!(body_word(false,"corpo2",0x3bac5,"@8@0:4"),Some((8,r#"@"Body""#)));
+    assert_eq!(body_word(true,"corpo2",0x3bac5,"@8@0:4"),None);
+    assert_eq!(body_word(true,"mass",0x3c431,"i8@0:4"),None);
+    assert_eq!(body_word(false,"balanceDistance",0x3baf0,"f8@0:4"),None);
+}
 
+#[cfg(windows)]
+fn body_field(name: &str, imp: u32) -> Option<(&'static str, u32)> {
+    match (name, imp) {
+        ("position", 0x3c45d) | ("setPosition:", 0x3c481) => Some(("position", 8)),
+        ("velocity", 0x3c4ad) | ("setVelocity:", 0x3c4d1) => Some(("velocity", 16)),
+        _ => None,
+    }
+}
 
+#[cfg(windows)]
+#[test]
+fn phase28_objc_body_rejects_replaced_or_mismatched_accessors() {
+    assert_eq!(body_field("velocity", 0x3c4ad), Some(("velocity", 16)));
+    assert_eq!(body_field("position", 0x3c4ad), None);
+    assert_eq!(body_field("setPosition:", 0x3c481), Some(("position", 8)));
+    assert_eq!(body_field("velocity", 0x3c4ac), None);
+}
 
+#[cfg(windows)]
+fn body_signature(stret: bool, name: &str, types: &str) -> bool {
+    matches!((stret, name, types),
+        (true, "position" | "velocity", "{?=ff}8@0:4") |
+        (false, "setPosition:" | "setVelocity:", "v16@0:4{?=ff}8"))
+}
 
+#[test]
+#[cfg(windows)]
+fn phase28_objc_body_accessor_abi_is_strict() {
+    assert!(body_signature(true, "velocity", "{?=ff}8@0:4"));
+    assert!(body_signature(false, "setPosition:", "v16@0:4{?=ff}8"));
+    assert!(!body_signature(false, "velocity", "{?=ff}8@0:4"));
+    assert!(!body_signature(true, "velocity", "{?=dd}8@0:4"));
+    assert!(!body_signature(true, "acceleration", "{?=ff}8@0:4"));
+}
 
 /// Standard variant of `objc_msgSend`. See [objc_msgSend_inner].
 #[allow(non_snake_case)]

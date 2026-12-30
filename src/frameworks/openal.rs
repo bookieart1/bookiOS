@@ -478,6 +478,8 @@ fn alGetError(env: &mut Environment) -> i32 {
     // (typically from another thread), so we need to silently be ok with this.
     try_get_context!(env, context, al::AL_NO_ERROR);
     let res = unsafe { context.GetError() };
+    #[cfg(windows)]
+    if crate::phase1::probe("audioFlow") && res != 0 { log!("audioFlow error={res:#x}"); }
     log_dbg!("alGetError() => {:#x}", res);
     res
 }
@@ -661,6 +663,8 @@ fn alDeleteSources(env: &mut Environment, n: ALsizei, sources: ConstPtr<ALuint>)
 }
 
 fn alSourcef(env: &mut Environment, source: ALuint, param: ALenum, value: ALfloat) {
+    #[cfg(any(windows, target_os = "ios"))]
+    if param == crate::audio::openal::AL_GAIN { crate::audio::openal::meter::gain(value); }
     try_get_context!(env, context);
     unsafe { context.Sourcef(source, param, value) };
 }
@@ -769,8 +773,24 @@ fn alGetSourceiv(env: &mut Environment, source: ALuint, param: ALenum, values: M
     unsafe { context.GetSourceiv(source, param, values) };
 }
 
+#[cfg(windows)]
+fn trace_audio_event(event: &str, id: ALuint, count: ALsizei) {
+    if crate::phase1::probe("audioFlow") {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 240 {
+            log!("audioFlow {event} id={id} count={count}");
+        }
+    }
+}
 
 fn alSourcePlay(env: &mut Environment, source: ALuint) {
+    #[cfg(windows)]
+    trace_audio_event("play", source, 1);
+    #[cfg(any(windows, target_os = "ios"))]
+    {
+        use crate::audio::openal::meter::{record, Stage};
+        record(Stage::Direct);
+    }
     try_get_context!(env, context);
     unsafe { context.SourcePlay(source) };
     log_zombie_crisis_lifetime(env, "source-play", source, 0);
@@ -790,6 +810,11 @@ fn alSourceRewind(env: &mut Environment, source: ALuint) {
 }
 
 fn alSourcePlayv(env: &mut Environment, nsources: ALsizei, sources: ConstPtr<ALuint>) {
+    #[cfg(any(windows, target_os = "ios"))]
+    {
+        use crate::audio::openal::meter::{record, Stage};
+        record(Stage::Direct);
+    }
     let nsources_usize: GuestUSize = nsources.try_into().unwrap();
     let sources = env.mem.ptr_at(sources, nsources_usize);
     try_get_context!(env, context);
@@ -820,6 +845,8 @@ fn alSourceQueueBuffers(
     nb: ALsizei,
     buffers: ConstPtr<ALuint>,
 ) {
+    #[cfg(windows)]
+    trace_audio_event("queue", source, nb);
     let nb_usize: GuestUSize = nb.try_into().unwrap();
     {
         let buffers = env.mem.ptr_at(buffers, nb_usize);
@@ -916,6 +943,8 @@ fn alBufferData(
     };
     try_get_context!(env, context);
     unsafe { context.BufferData(buffer, format, data_ptr, size, samplerate) };
+    #[cfg(windows)]
+    trace_audio_event("buffer", buffer, size);
 }
 
 /// This is an Apple extension that treats the data passed as a static buffer

@@ -13,12 +13,14 @@ use crate::mem::{guest_size_of, ConstPtr, MutPtr, Ptr, SafeRead};
 use crate::{export_c_func, impl_GuestRet_for_large_struct, Environment};
 use std::collections::HashMap;
 
-/// This is an opaque struct and doesn't necessary
-/// corresponds the Apple's one
+/// Darwin's dirfd macro reads the first word directly. Keep the descriptor
+/// independent of the cursor and retain ownership until closedir.
 /// TODO: match struct sizes
 #[allow(clippy::upper_case_acronyms)]
+#[repr(C)]
 pub(super) struct DIR {
-    idx: usize,
+    fd: i32,
+    idx: u32,
 }
 unsafe impl SafeRead for DIR {}
 
@@ -62,8 +64,16 @@ pub(super) fn opendir(env: &mut Environment, filename: ConstPtr<u8>) -> MutPtr<D
     log_dbg!("opendir: filename {}", path_string);
     let guest_path = GuestPath::new(&path_string);
     let is_dir = env.fs.is_dir(guest_path);
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static SAMPLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if SAMPLES.fetch_add(1,std::sync::atomic::Ordering::Relaxed) < 180 {
+            log!("fs38 opendir {path_string:?} ok={is_dir} cwd={:?}",env.fs.working_directory());
+        }
+    }
     if is_dir {
-        let dir = env.mem.alloc_and_write(DIR { idx: 0 });
+        let fd = super::posix_io::directory_stream_fd(env, guest_path);
+        let dir = env.mem.alloc_and_write(DIR { fd, idx: 0 });
         log_dbg!("opendir: new DIR ptr: {:?}", dir);
         let iter = env.fs.enumerate_with_types(guest_path).unwrap();
         let vec = iter.map(|(str, type_)| (str.to_string(), type_)).collect();
@@ -88,9 +98,9 @@ pub(super) fn readdir(env: &mut Environment, dirp: MutPtr<DIR>) -> MutPtr<dirent
         "readdir: dirp {:?}, idx {}, entry '{:?}'",
         dirp,
         dir.idx,
-        vec.get(dir.idx)
+        vec.get(dir.idx as usize)
     );
-    if let Some((str, type_)) = vec.get(dir.idx) {
+    if let Some((str, type_)) = vec.get(dir.idx as usize) {
         dir.idx += 1;
         env.mem.write(dirp, dir);
 
@@ -134,7 +144,9 @@ pub(super) fn closedir(env: &mut Environment, dirp: MutPtr<DIR>) -> i32 {
     }
     if env.libc_state.dirent.open_dirs.remove(&dirp).is_some() {
         // this avoid double free if closedir() is called twice
+        let fd = env.mem.read(dirp).fd;
         env.mem.free(dirp.cast());
+        return super::posix_io::close(env, fd);
     }
     0 // Success
 }
@@ -163,13 +175,18 @@ fn scandir(
         tmp_vec.push(next_dir_entry);
         next_dir_entry = readdir(env, dirp);
     }
-    // we want to free dirp, but not entries themselves
-    // so, we're not calling closedir() here
+    // Transfer entries to the caller while releasing the stream and its fd.
     env.libc_state.dirent.read_dirs.remove(&dirp);
-    env.libc_state.dirent.open_dirs.remove(&dirp);
-    env.mem.free(dirp.cast());
+    closedir(env, dirp);
 
     let count: i32 = tmp_vec.len() as i32;
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static SAMPLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if SAMPLES.fetch_add(1,std::sync::atomic::Ordering::Relaxed) < 180 {
+            log!("fs38 scandir count={count}");
+        }
+    }
     let size = guest_size_of::<MutPtr<dirent>>() * count as u32;
     let mut output: MutPtr<MutPtr<dirent>> = env.mem.alloc(size).cast();
     env.mem.write(list, output);
@@ -189,3 +206,22 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(closedir(_)),
     export_c_func!(scandir(_, _, _, _)),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn posix_io_stream_owns_first_word_fd_until_close() {
+        let mut env = Environment::new_fake_for_test();
+        let path = env.mem.alloc_and_write_cstr(b"/");
+        let dir = opendir(&mut env, path.cast_const());
+        assert!(!dir.is_null());
+        let fd: i32 = env.mem.read(dir.cast());
+        assert!(fd >= 3);
+        let _ = readdir(&mut env, dir);
+        assert_eq!(super::super::posix_io::fchdir(&mut env, fd), 0);
+        assert_eq!(closedir(&mut env, dir), 0);
+        assert_eq!(super::super::posix_io::fchdir(&mut env, fd), -1);
+    }
+}

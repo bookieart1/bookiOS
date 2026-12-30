@@ -270,6 +270,90 @@ fn CFURLCreateWithString(
     msg![env; url initWithString:url_string]
 }
 
+// CFURL.h distinguishes a null exclusion list (retain unchanged) from an
+// empty one (decode all). Preserve original spelling for excluded scalars.
+fn decode_escapes(text: &str, excluded: &str, encoding: CFStringEncoding) -> Option<String> {
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        result.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let run = rest;
+        let mut bytes = Vec::new();
+        while rest.starts_with('%') {
+            let hex = rest.get(1..3)?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+            rest = &rest[3..];
+        }
+        if encoding == super::cf_string::kCFStringEncodingISOLatin1 {
+            for (i, &b) in bytes.iter().enumerate() {
+                if excluded.contains(b as char) {
+                    result.push_str(&run[i*3..i*3+3]);
+                } else {
+                    result.push(b as char);
+                }
+            }
+            continue;
+        }
+        if encoding != kCFStringEncodingUTF8 && !(encoding == kCFStringEncodingASCII && bytes.is_ascii()) {
+            return None;
+        }
+        for (i, ch) in std::str::from_utf8(&bytes).ok()?.char_indices() {
+            if excluded.contains(ch) {
+                result.push_str(&run[i*3..(i+ch.len_utf8())*3]);
+            } else {
+                result.push(ch);
+            }
+        }
+    }
+    result.push_str(rest);
+    Some(result)
+}
+
+fn CFURLCreateStringByReplacingPercentEscapesUsingEncoding(
+    env: &mut Environment,
+    allocator: CFAllocatorRef,
+    original: CFStringRef,
+    excluded: CFStringRef,
+    encoding: CFStringEncoding,
+) -> CFStringRef {
+    if original == nil || !(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default()) {
+        return nil;
+    }
+    if excluded == nil { return retain(env, original); }
+    let text = to_rust_string(env, original);
+    let leave = to_rust_string(env, excluded);
+    match decode_escapes(&text, &leave, encoding) {
+        None => nil,
+        Some(value) if value == text => retain(env, original),
+        Some(value) => from_rust_string(env, value),
+    }
+}
+
+fn CFURLCreateStringByReplacingPercentEscapes(
+    env: &mut Environment,
+    allocator: CFAllocatorRef,
+    original: CFStringRef,
+    excluded: CFStringRef,
+) -> CFStringRef {
+    CFURLCreateStringByReplacingPercentEscapesUsingEncoding(
+        env, allocator, original, excluded, kCFStringEncodingUTF8,
+    )
+}
+
+#[test]
+fn percent_escape_decoding_is_single_pass_and_preserves_exclusions() {
+    let decode = |s: &str, leave: &str| decode_escapes(s, leave, kCFStringEncodingUTF8);
+    assert_eq!(decode("a+%20%2f%C3%A9%2520", "/").as_deref(), Some("a+ %2fé%20"));
+    assert_eq!(decode("∞%c3%a9%23", "é").as_deref(), Some("∞%c3%a9#"));
+    for invalid in ["%", "%a", "%+1", "%é", "%G0", "%ff", "%c3%20"] {
+        assert_eq!(decode(invalid, ""), None);
+    }
+    assert_eq!(decode_escapes("%ff", "", kCFStringEncodingASCII), None);
+    assert_eq!(decode_escapes("%ff", "", super::cf_string::kCFStringEncodingISOLatin1).as_deref(), Some("ÿ"));
+}
+
 fn CFURLCreateStringByAddingPercentEscapes(
     env: &mut Environment,
     allocator: CFAllocatorRef,
@@ -327,6 +411,22 @@ pub fn CFURLCopyPathExtension(env: &mut Environment, url: CFURLRef) -> CFStringR
 fn CFURLCopyPath(env: &mut Environment, url: CFURLRef) -> CFStringRef {
     if url.is_null() {
         return url;
+    }
+    // URL components retain escapes and directory separators. The POSIX
+    // accessor below continues to return the decoded filesystem path.
+    let file: bool = msg![env; url isFileURL];
+    if file {
+        let text = CFURLGetString(env, url);
+        let spelling = to_rust_string(env, text);
+        let raw = spelling.strip_prefix("file:").unwrap_or(&spelling);
+        let raw = raw.split(['?', '#']).next().unwrap_or_default();
+        let component = match raw.strip_prefix("//") {
+            Some(authority) if spelling.starts_with("file:") => {
+                &authority[authority.find('/').unwrap_or(authority.len())..]
+            }
+            _ => raw,
+        };
+        return from_rust_string(env, component.to_owned());
     }
     let path: id = msg![env; url path];
     if path.is_null() {
@@ -402,6 +502,8 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFURLCreateWithBytes(_, _, _, _, _)),
     export_c_func!(CFURLCreateWithFileSystemPath(_, _, _, _)),
     export_c_func!(CFURLCreateWithString(_, _, _)),
+    export_c_func!(CFURLCreateStringByReplacingPercentEscapesUsingEncoding(_, _, _, _)),
+    export_c_func!(CFURLCreateStringByReplacingPercentEscapes(_, _, _)),
     export_c_func!(CFURLCreateStringByAddingPercentEscapes(_, _, _, _, _)),
     export_c_func!(CFURLCopyPathExtension(_)),
     export_c_func!(CFURLCopyPath(_)),
@@ -498,6 +600,32 @@ mod tests {
 }
 
 #[test]
+fn phase38_file_url_path_distinguishes_bundle_from_posix_path() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    env.is_app_picker = true;
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    for (path, directory, expected) in [
+        ("/Bundle.app", true, "/Bundle.app/"),
+        ("/A B.app/", true, "/A%20B.app/"),
+        ("/A B.app/x%20", false, "/A%20B.app/x%2520"),
+        ("/", true, "/"),
+    ] {
+        let name = from_rust_string(env, path.to_owned());
+        let url: id = msg_class![env; NSURL fileURLWithPath:name isDirectory:directory];
+        let actual = CFURLCopyPath(env, url);
+        assert_eq!(to_rust_string(env, actual), expected);
+        let posix = CFURLCopyFileSystemPath(env, url, kCFURLPOSIXPathStyle);
+        assert_eq!(to_rust_string(env, posix), path);
+        for obj in [posix, actual, name] { release(env, obj); }
+    }
+    release(env, pool);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+    env.mem.free(stack);
+}
+
+#[test]
 fn phase28_url_absolute_bytes_keep_escapes_and_resolve_against_owned_base() {
     let env = &mut Environment::new_fake_for_test_with_thread();
     env.is_app_picker = true;
@@ -513,6 +641,17 @@ fn phase28_url_absolute_bytes_keep_escapes_and_resolve_against_owned_base() {
         env.mem.free(storage);
         url
     }
+    let encoded = from_rust_string(env, "a%20b".into());
+    let same = CFURLCreateStringByReplacingPercentEscapes(env, kCFAllocatorDefault, encoded, nil);
+    assert_eq!(same, encoded);
+    assert_eq!(env.objc.refcount_for_diagnostics(encoded), Some(2));
+    release(env, same);
+    let empty = get_static_str(env, "");
+    let decoded = CFURLCreateStringByReplacingPercentEscapes(env, kCFAllocatorDefault, encoded, empty);
+    assert_eq!(to_rust_string(env, decoded), "a b");
+    assert_eq!(env.objc.refcount_for_diagnostics(decoded), Some(1));
+    release(env, decoded);
+    release(env, encoded);
     let base = make(env, b"https://example.invalid/a/b?q", nil, true);
     for (data, legacy, spelling) in [
         (&b"../c%20d#z"[..], false, "https://example.invalid/c%20d#z"),

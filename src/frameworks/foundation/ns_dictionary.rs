@@ -586,6 +586,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
     let path = ns_string::to_rust_string(env, path);
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        let leaf = path.rsplit('/').next().unwrap_or("");
+        log!("dictionary-load immutable file {leaf}");
+    }
     deserialize_plist_from_file(
         env,
         GuestPath::new(&path),
@@ -598,6 +603,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
     let path = ns_url::to_rust_path(env, url);
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        let leaf = path.as_str().rsplit('/').next().unwrap_or("");
+        log!("dictionary-load immutable url {leaf}");
+    }
     deserialize_plist_from_file(env, &path, /* array_expected: */ false)
 }
 
@@ -951,6 +961,13 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
     let path = ns_string::to_rust_string(env, path);
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        let leaf = path.rsplit('/').next().unwrap_or("");
+        log!("dictionary-load mutable file {leaf}");
+    }
+    // A mutable file load owns its decoded containers. Callers can edit
+    // nested dictionaries without changing strings, data, or ordinary copies.
     use super::ns_property_list_serialization as plist;
     plist::deserialize_plist_from_file_with_mutability(
         env, GuestPath::new(&path), false, plist::NSPropertyListMutableContainers,
@@ -962,15 +979,16 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
     let path = ns_url::to_rust_path(env, url);
-    let tmp = deserialize_plist_from_file(env, &path, /* array_expected: */ false);
-    if tmp == nil {
-        return nil;
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        let leaf = path.as_str().rsplit('/').next().unwrap_or("");
+        log!("dictionary-load mutable url {leaf}");
     }
-    // We should respect mutability of the top most container!
-    let res = msg_class![env; NSMutableDictionary alloc];
-    let res = msg![env; res initWithDictionary:tmp];
-    release(env, tmp);
-    res
+    // Decode the same container graph as a mutable load from the file path.
+    use super::ns_property_list_serialization as plist;
+    plist::deserialize_plist_from_file_with_mutability(
+        env, &path, false, plist::NSPropertyListMutableContainers,
+    )
 }
 
 @end

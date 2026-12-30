@@ -432,6 +432,19 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (MutVoidPtr)pointerValue {
+    // valueWithPointer: stores the guest bits in a concrete NSNumber.
+    // Avoid two recursive message sends for the built-in representation.
+    // Keep normal dispatch for subclasses and guest implementations.
+    let concrete = crate::objc::ObjC::read_isa(this, &env.mem);
+    if concrete == env.objc.get_known_class("NSNumber", &mut env.mem)
+        && ["class", "unsignedIntValue"].iter().all(|name|
+            env.objc.lookup_selector(name).is_some_and(|sel|
+                matches!(env.objc.get_class_method(concrete,sel).imp, crate::objc::IMP::Host(_))))
+    {
+        if let NSNumberHostObject::UnsignedInt(bits) = env.objc.borrow::<NSNumberHostObject>(this) {
+            return MutVoidPtr::from_bits(*bits);
+        }
+    }
     let class: Class = msg![env; this class];
     assert!(class == env.objc.get_known_class("NSNumber", &mut env.mem));
     // According to the docs, `If the value object was not created to hold
@@ -1060,6 +1073,17 @@ mod tests {
         }
         env.mem.free(bytes.cast());
         release(env,pool);
+    }
+
+    #[test]
+    fn ns_value_pointer_round_trip_retains_all_guest_bits() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        for bits in [0u32, 0x20, 0x8000_0000, u32::MAX] {
+            let ptr = ConstVoidPtr::from_bits(bits);
+            let number: id = msg_class![env; NSValue valueWithPointer:ptr];
+            let result: MutVoidPtr = msg![env; number pointerValue];
+            assert_eq!(result.to_bits(), bits);
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@
 use std::time::Instant;
 
 use crate::audio::openal::al_types::{ALuint, ALvoid};
-use crate::audio::openal::{AL_BUFFERS_PROCESSED, AL_PLAYING, AL_SOURCE_STATE};
+use crate::audio::openal::AL_BUFFERS_PROCESSED;
 
 use crate::abi::CallFromHost;
 use crate::dyld::FunctionExports;
@@ -662,6 +662,10 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
     // every frame over 2048 until it reaches the provided frame number.
     // TODO: Verify if this behavior is right
     let elapsed_time = now.duration_since(audio_unit_host_object.last_render_time.unwrap());
+    #[cfg(windows)]
+    if crate::phase1::bounce_audio() && elapsed_time.as_secs_f64() * sample_rate > 2048.0 {
+        crate::phase1::render_stat(2,1);
+    }
     let number_frames = ((elapsed_time.as_secs_f64() * sample_rate) as u32).min(2048);
 
     let bytes_per_channel = stream_format.bits_per_channel / 8;
@@ -791,13 +795,9 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
             processed_data.len().try_into().unwrap(),
             sample_rate as i32,
         );
-        context.SourceQueueBuffers(al_source, 1, &al_buffer);
-
-        let mut al_source_state = 0;
-        context.GetSourcei(al_source, AL_SOURCE_STATE, &mut al_source_state);
-        if al_source_state != AL_PLAYING {
-            context.SourcePlay(al_source);
-        }
+        let _resumed = context.append_audio_unit_buffer(al_source, al_buffer);
+        #[cfg(windows)]
+        if _resumed && crate::phase1::bounce_audio() { crate::phase1::render_stat(1,1); }
 
         // TODO: Play buffer 2 (In RE4 its the same as buffer 1 though)
 

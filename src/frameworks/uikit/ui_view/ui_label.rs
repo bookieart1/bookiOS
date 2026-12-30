@@ -356,6 +356,18 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())setText:(id)new_text { // NSString*
     let new_text: id = msg![env; new_text copy];
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let mut buf = [0u8;80];
+        if let Some(len) = crate::frameworks::foundation::ns_string::copy_diagnostic_utf8(&env.objc,new_text,&mut buf) {
+            if len > 2 && N.fetch_add(1,Relaxed)<64 {
+                log!("label28 {this:?} {new_text:?} {:x?} lr={:x}",&buf[..len.min(40)],env.cpu.regs()[crate::cpu::Cpu::LR]);
+            }
+        }
+    }
     let old_text = std::mem::replace(
         &mut env.objc.borrow_mut::<UILabelHostObject>(this).text,
         new_text

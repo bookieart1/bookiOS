@@ -35,6 +35,15 @@ struct ObjectEnumeratorHostObject {
 }
 impl HostObject for ObjectEnumeratorHostObject {}
 
+// Use only for concrete arrays whose count and indexed lookup are still
+// supplied by Foundation. Custom storage and replaced methods use messages.
+fn storage_batch(env: &mut Environment, this: id, state: MutPtr<NSFastEnumerationState>,
+                 stackbuf: MutPtr<id>, len: NSUInteger) -> Option<NSUInteger> {
+    if !crate::objc::has_plain_array_storage(env, this) { return None; }
+    Some(fast_enumeration_helper(env, this, |env, idx| {
+        env.objc.borrow::<ArrayHostObject>(this).array.get(idx as usize).copied().unwrap_or(nil)
+    }, state, stackbuf, len))
+}
 
 fn enumerate_objects_using<F>(env: &mut Environment, array: id, mut visit: F)
 where
@@ -668,27 +677,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
     let path = ns_string::to_rust_string(env, path);
-    // Opt-in only. A game that edits a reopened graph can require
-    // mutable children. This must not affect immutable loads or copies.
-    if env.options.test_array_file {
-        use super::ns_property_list_serialization as plist;
-        return plist::deserialize_plist_from_file_with_mutability(
-            env, GuestPath::new(&path), true, plist::NSPropertyListMutableContainers,
-        );
-    }
-    let tmp = deserialize_plist_from_file(
-        env,
-        GuestPath::new(&path),
-        /* array_expected: */ true,
-    );
-    if tmp == nil {
-        return nil;
-    }
-    // We should respect mutability of the top most container!
-    let res = msg_class![env; NSMutableArray alloc];
-    let res = msg![env; res initWithArray:tmp];
-    release(env, tmp);
-    res
+    // Like mutable dictionary loads, reconstruct mutable containers while
+    // preserving immutable leaves and normal shallow copy semantics.
+    use super::ns_property_list_serialization as plist;
+    plist::deserialize_plist_from_file_with_mutability(
+        env, GuestPath::new(&path), true, plist::NSPropertyListMutableContainers,
+    )
 }
 - (id)initWithContentsOfURL:(id)url { // NSURL*
     release(env, this);
@@ -696,15 +690,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
     let path = ns_url::to_rust_path(env, url);
-    let tmp = deserialize_plist_from_file(env, &path, /* array_expected: */ true);
-    if tmp == nil {
-        return nil;
-    }
-    // We should respect mutability of the top most container!
-    let res = msg_class![env; NSMutableArray alloc];
-    let res = msg![env; res initWithArray:tmp];
-    release(env, tmp);
-    res
+    use super::ns_property_list_serialization as plist;
+    plist::deserialize_plist_from_file_with_mutability(
+        env, &path, true, plist::NSPropertyListMutableContainers,
+    )
 }
 
 - (())replaceObjectsInRange:(NSRange)range withObjectsFromArray:(id)other {
@@ -840,6 +829,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (NSUInteger)countByEnumeratingWithState:(MutPtr<NSFastEnumerationState>)state
                                   objects:(MutPtr<id>)stackbuf
                                     count:(NSUInteger)len {
+    if let Some(n) = storage_batch(env, this, state, stackbuf, len) {
+        return n;
+    }
     let count: NSUInteger = msg![env; this count];
     fast_enumeration_helper(env, this, |env, idx| {
         if idx < count {
@@ -857,7 +849,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (id)objectAtIndex:(NSUInteger)index {
     // TODO: throw real exception rather than panic if out-of-bounds?
-    let count: NSUInteger = env.objc.borrow::<ArrayHostObject>(this).array.len().try_into().unwrap();
+    let array = &env.objc.borrow::<ArrayHostObject>(this).array;
+    if let Some(&object) = array.get(index as usize) { return object; }
+    let count: NSUInteger = array.len().try_into().unwrap();
     if index >= count {
         env.diagnostic_array_event(
             "invalid-access",
@@ -1154,6 +1148,9 @@ pub const CLASSES: ClassExports = objc_classes! {
                                   objects:(MutPtr<id>)stackbuf
                                     count:(NSUInteger)len {
     // TODO: check that array wasn't mutated!
+    if let Some(n) = storage_batch(env, this, state, stackbuf, len) {
+        return n;
+    }
     let count: NSUInteger = msg![env; this count];
     fast_enumeration_helper(env, this, |env, idx| {
         if idx < count {
@@ -1169,7 +1166,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (id)objectAtIndex:(NSUInteger)index {
     // TODO: throw real exception rather than panic if out-of-bounds?
-    let count: NSUInteger = env.objc.borrow::<ArrayHostObject>(this).array.len().try_into().unwrap();
+    let array = &env.objc.borrow::<ArrayHostObject>(this).array;
+    if let Some(&object) = array.get(index as usize) { return object; }
+    let count: NSUInteger = array.len().try_into().unwrap();
     if index >= count {
         env.diagnostic_array_event(
             "invalid-access",
@@ -1876,6 +1875,34 @@ mod tests {
         release(env, result);
     }
 
+    #[test]
+    fn phase28_array_storage_batch_keeps_order_and_cursor() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let a: id = msg_class![env; NSObject new];
+        let b: id = msg_class![env; NSObject new];
+        assert!(!crate::objc::has_plain_array_storage(env, a));
+        for mutable in [false,true] {
+            let items = [a,b,a].into_iter().map(|o| retain(env,o)).collect();
+            let array = if mutable { mutable_from_vec(env,items) } else { from_vec(env,items) };
+            let state = env.mem.alloc(32).cast::<NSFastEnumerationState>();
+            env.mem.bytes_at_mut(state.cast(), 32).fill(0);
+            let buf = env.mem.alloc(8).cast::<id>();
+            assert_eq!(storage_batch(env,array,state,buf,0),Some(0));
+            assert_eq!(storage_batch(env,array,state,buf,2),Some(2));
+            assert_eq!((env.mem.read(buf),env.mem.read(buf+1)),(a,b));
+            assert_eq!(storage_batch(env,array,state,buf,2),Some(1));
+            assert_eq!(env.mem.read(buf),a);
+            assert_eq!(storage_batch(env,array,state,buf,2),Some(0));
+            let result = env.mem.read(state);
+            let (idx, ptr, mutation) = (result.state, result.items_ptr, result.mutations_ptr);
+            assert_eq!((idx, ptr, mutation),(3,buf,array.cast()));
+            env.mem.free(state.cast());
+            env.mem.free(buf.cast());
+            release(env,array);
+        }
+        release(env,a);
+        release(env,b);
+    }
 
     #[test]
     fn phase18_mutable_slice_snapshot_and_ownership() {

@@ -19,11 +19,12 @@ use super::util::{try_decode_pvrtc, PalettedTextureFormat};
 use super::GLESContext;
 use crate::window::{GLContext, GLVersion, Window};
 use std::ffi::CStr;
-use std::marker::PhantomData;
+
 
 pub struct GLES1NativeContext {
     gl_ctx: GLContext,
     is_loaded: bool,
+    pending_error: Option<GLenum>,
 }
 impl GLESContext for GLES1NativeContext {
     fn description() -> &'static str {
@@ -34,6 +35,7 @@ impl GLESContext for GLES1NativeContext {
         Ok(Self {
             gl_ctx: window.create_gl_context(GLVersion::GLES11)?,
             is_loaded: false,
+            pending_error: None,
         })
     }
 
@@ -43,7 +45,7 @@ impl GLESContext for GLES1NativeContext {
     ) -> Box<dyn GLES + 'gl_ctx> {
         if self.gl_ctx.is_current() && self.is_loaded {
             return Box::new(GLES1Native {
-                _gl_lifetime: PhantomData,
+                pending_error: &mut self.pending_error,
             });
         }
 
@@ -53,7 +55,7 @@ impl GLESContext for GLES1NativeContext {
         gles11::load_with(|s| window.gl_get_proc_address(s));
         self.is_loaded = true;
         Box::new(GLES1Native {
-            _gl_lifetime: PhantomData,
+            pending_error: &mut self.pending_error,
         })
     }
 
@@ -64,7 +66,7 @@ impl GLESContext for GLES1NativeContext {
     ) -> Box<dyn GLES + 'gl_ctx> {
         if self.gl_ctx.is_current() && self.is_loaded {
             return Box::new(GLES1Native {
-                _gl_lifetime: PhantomData,
+                pending_error: &mut self.pending_error,
             });
         }
 
@@ -72,16 +74,23 @@ impl GLESContext for GLES1NativeContext {
         gles11::load_with(loader_fn);
         self.is_loaded = true;
         Box::new(GLES1Native {
-            _gl_lifetime: PhantomData,
+            pending_error: &mut self.pending_error,
         })
     }
 }
 
 pub struct GLES1Native<'gl_ctx> {
-    _gl_lifetime: PhantomData<&'gl_ctx ()>,
+    pending_error: &'gl_ctx mut Option<GLenum>,
 }
 
 impl GLES for GLES1Native<'_> {
+    fn palette_entry_points_available(&self) -> bool {
+        gles11::CurrentPaletteMatrixOES::is_loaded()
+            && gles11::LoadPaletteFromModelViewMatrixOES::is_loaded()
+            && gles11::MatrixIndexPointerOES::is_loaded()
+            && gles11::WeightPointerOES::is_loaded()
+    }
+
     unsafe fn driver_description(&self) -> String {
         let version = CStr::from_ptr(gles11::GetString(gles11::VERSION) as *const _);
         let vendor = CStr::from_ptr(gles11::GetString(gles11::VENDOR) as *const _);
@@ -97,7 +106,11 @@ impl GLES for GLES1Native<'_> {
     }
 
     // Generic state manipulation
+    fn reject_program_query(&mut self) {
+        self.pending_error.get_or_insert(gles11::INVALID_OPERATION);
+    }
     unsafe fn GetError(&mut self) -> GLenum {
+        if let Some(err) = self.pending_error.take() { return err; }
         gles11::GetError()
     }
     unsafe fn Enable(&mut self, cap: GLenum) {

@@ -631,6 +631,40 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.mem.memmove(bytes + old_len, append_bytes.cast(), append_length);
 }
 
+- (())replaceBytesInRange:(NSRange)range withBytes:(ConstVoidPtr)source length:(NSUInteger)count {
+    let host = env.objc.borrow_mut::<NSDataHostObject>(this);
+    let end = range.location.checked_add(range.length).unwrap();
+    assert!(end <= host.length);
+    let new_len = (host.length - range.length).checked_add(count).unwrap();
+    // The source can be inside mutableBytes, even inside the tail being shifted.
+    let replacement = if count == 0 {
+        Vec::new()
+    } else {
+        env.mem.bytes_at(source.cast(), count).to_vec()
+    };
+    if new_len > host.capacity {
+        if host.free_when_done && !host.bytes.is_null() {
+            host.bytes = env.mem.realloc(host.bytes, new_len);
+        } else {
+            let owned = env.mem.alloc(new_len);
+            if host.length != 0 {
+                env.mem.memmove(owned, host.bytes.cast_const(), host.length);
+            }
+            host.bytes = owned;
+            host.free_when_done = true;
+        }
+        host.capacity = new_len;
+    }
+    if new_len != 0 {
+        let bytes = env.mem.bytes_at_mut(host.bytes.cast(), new_len.max(host.length));
+        let start = range.location as usize;
+        let next = start + replacement.len();
+        bytes.copy_within(end as usize..host.length as usize, next);
+        bytes[start..next].copy_from_slice(&replacement);
+    }
+    host.length = new_len;
+}
+
 - (MutVoidPtr)mutableBytes {
     let host_obj = env.objc.borrow_mut::<NSDataHostObject>(this);
     // Empty NSMutableData is valid. Cocoa permits asking it for mutableBytes;
@@ -672,6 +706,35 @@ pub fn to_rust_slice(env: &mut Environment, data: id) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_bytes_grows_borrowed_storage_and_handles_overlap_and_deletion() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let original = env.mem.alloc(4);
+        env.mem.bytes_at_mut(original.cast(), 4).copy_from_slice(b"abcd");
+        let data: id = msg_class![env; NSMutableData alloc];
+        let data: id = msg![env; data initWithBytesNoCopy:original length:4u32 freeWhenDone:false];
+        let insert = NSRange { location: 1, length: 0 };
+        let source = original.cast_const();
+        () = msg![env; data replaceBytesInRange:insert withBytes:source length:3u32];
+        assert_eq!(to_rust_slice(env, data), b"aabcbcd");
+        assert_eq!(env.mem.bytes_at(original.cast(), 4), b"abcd");
+        let source: ConstVoidPtr = msg![env; data bytes];
+        let tail = source + 5;
+        let shrink = NSRange { location: 0, length: 4 };
+        () = msg![env; data replaceBytesInRange:shrink withBytes:tail length:2u32];
+        assert_eq!(to_rust_slice(env, data), b"cdbcd");
+        let remove = NSRange { location: 1, length: 3 };
+        let empty: ConstVoidPtr = Ptr::null();
+        () = msg![env; data replaceBytesInRange:remove withBytes:empty length:0u32];
+        assert_eq!(to_rust_slice(env, data), b"cd");
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(original);
+        env.mem.free(stack);
+    }
 
     #[test]
     fn empty_mutable_data_allows_mutable_bytes_query() {

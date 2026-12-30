@@ -556,7 +556,7 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         }
     }
     std::mem::drop(gles);
-    window.swap_window();
+    window.swap_game_frame(false);
     if trace {
         // The compositor remains current, never sample an application's context.
         let mut gles = window.make_internal_gl_ctx_current();
@@ -682,6 +682,45 @@ unsafe fn composite_layer_recursive(
     }
 
     let masked = host_obj.masks_to_bounds;
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
+
+        if host_obj.delegate!=nil && env.objc.get_host_object(host_obj.delegate).is_some() {
+            let name=env.objc.get_class_name(crate::objc::ObjC::read_isa(host_obj.delegate,&env.mem));
+            if let Some((data,w,h)) = &env.objc.borrow::<CALayerHostObject>(layer).presented_pixels {
+                static SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let n=SCANS.fetch_add(1,Relaxed);
+                if n < 1800 && n % 100 == 0 && *w > 0 {
+                    let mut area=[*w,*h,0,0];
+                    for (i,px) in data.chunks_exact(4).enumerate() {
+                        if px[3]>0 {
+                            let x=i as u32 % w;let y=i as u32 / w;
+                            area=[area[0].min(x),area[1].min(y),area[2].max(x),area[3].max(y)];
+                        }
+                    }
+                    log!("pixels37 {n} {area:?} bounds={:?} position={:?} affine={:?} contents={:?} gravity={:?}",host_obj.bounds,host_obj.position,host_obj.affine_transform,host_obj.contents,host_obj.contents_gravity);
+                }
+            }
+            if matches!(name,"UIView"|"EAGLView"|"UIWindow") || host_obj.presented_pixels.is_some() {
+                let rect = intersect_mask(&cumulative_transform,host_obj.bounds,pixel_scale,[-4096,-4096,4096,4096]);
+                thread_local! {static ROOTS: std::cell::RefCell<std::collections::HashSet<(u32,[i32;4],bool,usize)>>=Default::default();}
+                let gl = host_obj.presented_pixels.is_some();
+                if ROOTS.with(|s|s.borrow().len() < 80) && ROOTS.with(|s|s.borrow_mut().insert((layer.to_bits(),rect,gl,host_obj.sublayers.len()))) {
+                    log!("tree37 {name} layer={layer:?} rect={rect:?} gl={gl} alpha={opacity} opaque={} clip={parent_clip:?} cg={} children={:?}",host_obj.opaque,host_obj.cg_context.is_some(),host_obj.sublayers);
+                }
+            }
+            if matches!(name,"UITableView"|"UIButton"|"UIScrollView"|"UIImageView"|"UILabel") {
+                let r=intersect_mask(&cumulative_transform,host_obj.bounds,pixel_scale,[-4096,-4096,4096,4096]);
+                thread_local! {static SHAPES: std::cell::RefCell<std::collections::HashSet<(u32,[i32;4])>>=Default::default();}
+                if N.load(Relaxed)<225 && SHAPES.with(|s|s.borrow_mut().insert((host_obj.delegate.to_bits(),r))) {
+                    N.fetch_add(1,Relaxed);
+                    log!("shape28 {} {:?} {r:?} masked={masked} parent={parent_clip:?}",name,host_obj.delegate);
+                }
+            }
+        }
+    }
     let clip = if masked {
         let [x, y, right, bottom] = intersect_mask(
             &cumulative_transform, host_obj.bounds, pixel_scale, parent_clip);
@@ -820,6 +859,10 @@ unsafe fn composite_layer_recursive(
                 }
             }
 
+            if diagnostic_layer_checks {
+                let (rgb, opaque) = crate::frameworks::opengles::layer_sample(pixels);
+                log!("EAGL composite upload layer={layer:?} size={width}x{height} rgb={rgb:08x} opaque={opaque} image_override={}", host_obj.contents != nil);
+            }
             upload_rgba8_pixels(gles.as_mut(), pixels, (width, height));
         }
     }

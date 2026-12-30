@@ -133,6 +133,17 @@ pub struct State {
     ui_responder: ui_responder::State,
 }
 
+#[test]
+fn home_stops_dispatch_during_and_after_termination() {
+    // A headless fixture has no event queue. Trying to poll it would panic.
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    env.quit_deadline = Some(Instant::now() + Duration::from_secs(5));
+    assert_eq!(handle_events(env), None);
+    env.quit_deadline = None;
+    env.return_to_app_picker = true;
+    assert_eq!(handle_events(env), None);
+}
+
 /// For use by `NSRunLoop`: handles any events that have queued up.
 ///
 /// Returns the next time this function must be called, if any, e.g. the next
@@ -141,9 +152,17 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
     use crate::window::Event;
     use crate::window::TextInputEvent;
 
+    // A termination delegate can spin a nested run loop while saving.
+    // Do not dispatch a second Home, queued touches or sensor callbacks
+    // into views that the delegate may already have released.
+    if env.quit_deadline.is_some() || env.return_to_app_picker {
+        return None;
+    }
     // NSRunLoop will never call this function in headless mode.
     loop {
         let event = env.window_mut().pop_event();
+        #[cfg(windows)]
+        let event = crate::phase1::poll(event,env.window_mut().size_unrotated_unscaled());
         let Some(event) = event else { break };
 
         match event {
@@ -153,6 +172,8 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
             }
             Event::TouchesDown(..) | Event::TouchesMove(..) | Event::TouchesUp(..) => {
                 ui_touch::handle_event(env, event);
+                #[cfg(windows)]
+                crate::phase1::returned();
             }
             Event::AppWillResignActive => {
                 // A transient host interruption (including the screenshot
@@ -215,10 +236,14 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
                             if env.return_to_app_picker {
                                 std::panic::resume_unwind(e);
                             }
+                            crate::window::set_picker_return_reason(
+                                crate::window::PickerReturnReason::TerminationError,
+                            );
                             log!("App crashed while quitting, returning to app picker anyway.");
                         }
                     }
                     env.return_to_app_picker = true;
+                    return None;
                 }
             }
             Event::TextInput(text_event) => {

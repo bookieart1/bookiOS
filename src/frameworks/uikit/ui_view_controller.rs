@@ -100,7 +100,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     let obj = env.objc.alloc_object(this, host_object, &mut env.mem);
     // This allocator bypasses NSObject's implementation. Run the same
     // optional guest member hooks after registering the host storage.
-    if env.options.objc_cxx_members {
+    #[cfg(windows)]
+    let omit_controller = env.options.test_omit_controller;
+    #[cfg(not(windows))]
+    let omit_controller = false;
+    if env.options.objc_cxx_members && !omit_controller {
         crate::objc::construct_object_members(env, obj, this)
     } else {
         obj
@@ -211,7 +215,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, navigation_item);
     release(env, tab_item);
 
-    if env.options.objc_cxx_members {
+    #[cfg(windows)]
+    let omit_controller = env.options.test_omit_controller;
+    #[cfg(not(windows))]
+    let omit_controller = false;
+    if env.options.objc_cxx_members && !omit_controller {
         crate::objc::destroy_object_members(env, this);
     }
     env.objc.dealloc_object(this, &mut env.mem);
@@ -313,6 +321,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 // owns that release. An override can call super without a second release,
 // even if the controller has already installed another view.
 - (())viewDidUnload {
+    #[cfg(windows)]
+    if crate::phase1::automated() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)<12 {
+            let c = crate::objc::ObjC::read_isa(this,&env.mem);
+            log!("coverage26 unload {:?} lr={:#x}",env.objc.try_get_class_name(c),env.cpu.regs()[14]);
+        }
+    }
     log_dbg!("[(UIViewController*){:?} viewDidUnload]", this);
 }
 - (())viewWillAppear:(bool)animated {
@@ -440,8 +456,13 @@ pub const CLASSES: ClassExports = objc_classes! {
         let index: NSUInteger = msg![env; subviews indexOfObject:root];
         retain(env, root);
         () = msg![env; window addSubview:modal_view];
-        () = msg![env; root removeFromSuperview];
-        env.objc.borrow_mut::<UIViewControllerHostObject>(this).covered_view = Some((root, index));
+        let keep_group = super::ui_view::shares_root_with_drawable(env, root, view);
+        if keep_group {
+            release(env, root);
+        } else {
+            () = msg![env; root removeFromSuperview];
+            env.objc.borrow_mut::<UIViewControllerHostObject>(this).covered_view = Some((root, index));
+        }
     } else {
         let screen: id = msg_class![env; UIScreen mainScreen];
         let frame: CGRect = msg![env; screen applicationFrame];
@@ -451,6 +472,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     ui_navigation_controller::refresh_presented_nav(env, modal);
     () = msg![env; modal viewDidAppear:animated];
     () = msg![env; this viewDidDisappear:animated];
+    #[cfg(windows)]
+    if crate::phase1::automated() {
+        crate::frameworks::uikit::ui_view::log_bounded_view_hierarchy(env, "p28-present");
+    }
 }
 
 - (())dismissModalViewControllerAnimated:(bool)animated {
@@ -515,6 +540,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         env.objc.borrow_mut::<UIViewControllerHostObject>(controller).dismissing = false;
     }
     release(env, this);
+    #[cfg(windows)]
+    if crate::phase1::automated() {
+        crate::frameworks::uikit::ui_view::log_bounded_view_hierarchy(env, "p28-dismiss");
+    }
 }
 // Diagnostic controller presentation. Delegate playback to the existing
 // player, including its preload, autoplay and playback limitations.

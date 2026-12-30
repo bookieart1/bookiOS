@@ -249,6 +249,13 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
         return fd;
     }
     // TODO: symlinks don't exist in the FS yet, so we can't "not follow" them.
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static SAMPLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if SAMPLES.fetch_add(1,std::sync::atomic::Ordering::Relaxed) < 180 {
+            log!("fs38 open {path_string:?}");
+        }
+    }
     if flags & O_NOFOLLOW != 0 {
         log!("Ignoring O_NOFOLLOW when opening {:?}", path_string);
     }
@@ -892,7 +899,20 @@ fn chdir(env: &mut Environment, path_ptr: ConstPtr<u8>) -> i32 {
 }
 // Resolve at open time so chdir cannot reinterpret relative names. Stay
 // inside the guest FS. TODO: track directory identity across renames.
-fn fchdir(env: &mut Environment, fd: FileDescriptor) -> i32 {
+pub(super) fn directory_stream_fd(env: &mut Environment, path: &GuestPath) -> FileDescriptor {
+    let parts = crate::fs::resolve_path(path, Some(env.fs.working_directory()));
+    let file = PosixFileHostObject {
+        directory_path: Some(format!("/{}", parts.join("/"))),
+        file: GuestFile::Directory,
+        needs_flush: false,
+        reached_eof: false,
+        flags: FD_CLOEXEC,
+        status_flags: O_RDONLY,
+    };
+    find_or_create_fd(env, file)
+}
+
+pub(super) fn fchdir(env: &mut Environment, fd: FileDescriptor) -> i32 {
     let error = if fd < 0 || reject_unknown_fd(env, fd) {
         EBADF
     } else if fd < NORMAL_FILENO_BASE {

@@ -187,6 +187,16 @@ fn phase20_swapped_drawable_requires_two_inverted_pixel_extents() {
 }
 
 impl CALayerHostObject {
+    // Animation and layout need drawable dimensions, not a second copy of
+    // the pixel data. Keep ownership on the original throughout rendering.
+    pub(super) fn layout_snapshot(&mut self) -> Self {
+        let pixels = self.presented_pixels.take();
+        let mut snapshot = self.clone();
+        snapshot.presented_pixels = pixels.as_ref().map(|(_, w, h)| (Vec::new(), *w, *h));
+        self.presented_pixels = pixels;
+        snapshot
+    }
+
     /// Internal helper method: generate a transformation matrix to transform
     /// from the superlayer's co-ordinate space (the space that the layer's
     /// position is specified in) to the layer's internal co-ordinate space
@@ -225,7 +235,7 @@ fn snapshot_layer(env: &mut Environment, layer: id, ctx: CGContextRef, root: boo
     let model = env.objc.borrow::<CALayerHostObject>(layer);
     if model.hidden || model.opacity <= 0.0 { return; }
     () = msg![env; layer displayIfNeeded];
-    let model = env.objc.borrow::<CALayerHostObject>(layer).clone();
+    let model = env.objc.borrow_mut::<CALayerHostObject>(layer).layout_snapshot();
     CGContextSaveGState(env, ctx);
     if !root {
         CGContextConcatCTM(env, ctx, model.superlayer_to_layer_transform());
@@ -751,6 +761,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 }
 - (())setBackgroundColor:(CGColorRef)new_color_ref {
+    // Accept solid UIKit colors and pass their backing color to animations too.
+    let new_color_ref = if new_color_ref == nil {
+        nil
+    } else {
+        crate::frameworks::uikit::ui_color::solid_layer_color(env, new_color_ref)
+            .unwrap_or(new_color_ref)
+    };
     let old_color_ref = msg![env; this backgroundColor];
     let new_color = if new_color_ref == nil {
         None
@@ -1326,6 +1343,25 @@ fn is_implicit_animation_enabled(env: &mut Environment, layer: id) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composition_layout_keeps_pixels_only_on_original_layer() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let layer: id = msg_class![env; CALayer new];
+        let original = env.objc.borrow_mut::<CALayerHostObject>(layer);
+        assert!(original.layout_snapshot().presented_pixels.is_none());
+        let bytes = vec![51; 5 * 3 * 4];
+        let ptr = bytes.as_ptr();
+        original.presented_pixels = Some((bytes, 5, 3));
+        for _ in 0..3 {
+            let (copy, w, h) = original.layout_snapshot().presented_pixels.unwrap();
+            assert_eq!((copy.capacity(), w, h), (0, 5, 3));
+            let (pixels, _, _) = original.presented_pixels.as_ref().unwrap();
+            assert_eq!(pixels.as_ptr(), ptr);
+            assert_eq!(pixels.as_slice(), &[51; 60]);
+        }
+        release(env, layer);
+    }
 
     #[test]
     fn phase28_plain_layer_does_not_allocate_an_empty_bitmap() {

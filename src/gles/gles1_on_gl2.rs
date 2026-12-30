@@ -31,6 +31,29 @@ use crate::window::{GLContext, GLVersion, Window};
 use std::collections::HashSet;
 use std::ffi::CStr;
 
+// At 16 bits, geometry just inside the far plane can round to the clear
+// value and fail LESS. Keep the original depth test and report actual storage.
+#[cfg(windows)]
+fn desktop_storage_format(format: GLenum) -> GLenum {
+    match format {
+        gl21::DEPTH_COMPONENT16 => gl21::DEPTH_COMPONENT24,
+        other => other,
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn phase29_desktop_depth_precision() {
+    let depth = (1.0_f64 + 54.999947 / 55.0) / 2.0;
+    assert_eq!((depth * 65535.0).round(), 65535.0);
+    assert!((depth * 16777215.0).round() < 16777215.0);
+    assert_eq!(desktop_storage_format(gl21::DEPTH_COMPONENT16), gl21::DEPTH_COMPONENT24);
+    const STENCIL_INDEX8_OES: GLenum = 0x8D48;
+    for format in [gl21::DEPTH_COMPONENT24, gl21::RGBA8, STENCIL_INDEX8_OES, 0] {
+        assert_eq!(desktop_storage_format(format), format);
+    }
+}
+
 /// List of capabilities shared by OpenGL ES 1.1 and OpenGL 2.1.
 ///
 /// Note: There can be arbitrarily many lights or clip planes, depending on
@@ -138,24 +161,6 @@ pub const ARRAYS: &[ArrayInfo] = &[
 
 fn is_matrix_palette_array(array: GLenum) -> bool {
     array == gl21::MATRIX_INDEX_ARRAY_ARB || array == gl21::WEIGHT_ARRAY_ARB
-}
-
-// This adapter rejects enabling matrix palettes, so they are always off.
-// Disabling an already disabled guest capability must not issue an invalid
-// enum on desktop drivers without ARB_matrix_palette. If enable is implemented,
-// this rule and the presentation state backup must change together.
-fn always_disabled_palette(cap: GLenum) -> bool {
-    cap == gl21::MATRIX_PALETTE_ARB
-}
-
-#[test]
-fn phase11_palette_reset_is_limited_to_the_disabled_capability() {
-    assert!(always_disabled_palette(0x8840));
-    assert!(!CAPABILITIES.contains(&0x8840));
-    assert!(!GET_PARAMS.contains(0x8840));
-    for cap in [0x8841, gl21::MATRIX_INDEX_ARRAY_ARB, gl21::WEIGHT_ARRAY_ARB, gl21::BLEND] {
-        assert!(!always_disabled_palette(cap));
-    }
 }
 
 // Both APIs expose these limits as two ordinary floating-point values.
@@ -346,6 +351,7 @@ const GET_PARAMS: ParamTable = ParamTable(&[
 /// find out whether they can use shaders. OpenGL ES 1.1 rejects them with
 /// `GL_INVALID_ENUM` and leaves the result untouched.
 const ES2_ONLY_GET_PARAMS: &[GLenum] = &[
+    gl21::CURRENT_PROGRAM,
     0x8DF8, // GL_SHADER_BINARY_FORMATS
     0x8DF9, // GL_NUM_SHADER_BINARY_FORMATS
     0x8DFA, // GL_SHADER_COMPILER
@@ -357,6 +363,13 @@ const ES2_ONLY_GET_PARAMS: &[GLenum] = &[
     gl21::MAX_VERTEX_TEXTURE_IMAGE_UNITS,
     gl21::MAX_COMBINED_TEXTURE_IMAGE_UNITS,
 ];
+
+#[test]
+fn phase28_es1_rejects_program_query_without_rejecting_matrix_state() {
+    assert!(ES2_ONLY_GET_PARAMS.contains(&0x8B8D));
+    assert!(!ES2_ONLY_GET_PARAMS.contains(&gl21::MODELVIEW_MATRIX));
+    assert!(!ES2_ONLY_GET_PARAMS.contains(&gl21::TEXTURE_BINDING_2D));
+}
 
 const UNSUPPORTED_GET_PARAMS: ParamTable = ParamTable(&[
     (gl21::COMPRESSED_TEXTURE_FORMATS, ParamType::Int, 0), // Dynamically sized
@@ -452,8 +465,17 @@ const UNSUPPORTED_TEX_PARAMS: ParamTable =
 
 mod points;
 mod byte_vertices;
+mod palette;
 pub struct GLES1OnGL2State {
+    #[cfg(windows)]
+    glass_program: [Option<GLuint>;2],
+    #[cfg(windows)]
+    mask_program: [Option<GLuint>;11],
+    #[cfg(windows)]
+    raw_env1: [f32;2],
+    palette: palette::Palette,
     byte_vertex: bool,
+    byte_texcoords: HashSet<GLenum>,
     inactive_byte: HashSet<GLuint>,
     point_sizes: points::Sizes,
     inactive_sizes: std::collections::HashMap<GLuint, points::Sizes>,
@@ -509,7 +531,15 @@ impl GLESContext for GLES1OnGL2Context {
         Ok(Self {
             gl_ctx: window.create_gl_context(GLVersion::GL21Compat)?,
             state: GLES1OnGL2State {
+                #[cfg(windows)]
+                glass_program: [None;2],
+                #[cfg(windows)]
+                mask_program: [None;11],
+                #[cfg(windows)]
+                raw_env1: [0.;2],
+                palette: Default::default(),
                 byte_vertex: false,
+                byte_texcoords: HashSet::new(),
                 inactive_byte: Default::default(),
                 point_sizes: Default::default(),
                 inactive_sizes: Default::default(),
@@ -568,6 +598,193 @@ pub struct GLES1OnGL2<'a> {
     state: &'a mut GLES1OnGL2State,
 }
 
+#[cfg(windows)]
+impl GLES1OnGL2<'_> {
+    unsafe fn begin_channel_mask(&mut self)->bool {
+        if gl21::IsEnabled(gl21::BLEND)==0 {return false;}
+        let mut active=0;
+        gl21::GetIntegerv(gl21::ACTIVE_TEXTURE,&mut active);
+        if active!=gl21::TEXTURE0 as i32 {gl21::ActiveTexture(gl21::TEXTURE0);}
+        let mut c=[0f32;4];
+        gl21::GetTexEnvfv(gl21::TEXTURE_ENV,gl21::TEXTURE_ENV_COLOR,c.as_mut_ptr());
+        let mut source=0;
+        gl21::GetTexEnviv(gl21::TEXTURE_ENV,gl21::SOURCE0_RGB,&mut source);
+        let mut op=0;
+        gl21::GetTexEnviv(gl21::TEXTURE_ENV,gl21::COMBINE_RGB,&mut op);
+        let enabled=gl21::IsEnabled(gl21::TEXTURE_2D)!=0;
+        if active!=gl21::TEXTURE0 as i32 {gl21::ActiveTexture(active as _);}
+        if !enabled {return false;}
+        let offset_mask=c==[0.125,0.375,0.625,0.625] && source==gl21::TEXTURE as i32 && op==gl21::MODULATE as i32;
+        if offset_mask {
+            let mut units=0;
+            gl21::GetIntegerv(gl21::MAX_TEXTURE_UNITS,&mut units);
+            if units<3 {return false;}
+            let mut vectors=[[0f32;4];2];
+            for (i,v) in vectors.iter_mut().enumerate() {
+                gl21::ActiveTexture(gl21::TEXTURE1+i as u32);
+                if gl21::IsEnabled(gl21::TEXTURE_2D)==0 {gl21::ActiveTexture(active as _);return false;}
+                gl21::GetTexEnvfv(gl21::TEXTURE_ENV,gl21::TEXTURE_ENV_COLOR,v.as_mut_ptr());
+            }
+            gl21::ActiveTexture(active as _);
+            if self.state.mask_program[5].is_none() {log!("ART_OFFSET globals={vectors:?}");}
+        }
+        let coverage=c==[0.125,0.375,0.625,0.25] && source==gl21::TEXTURE as i32 && op==gl21::REPLACE as i32;
+        let projected=c==[0.125,0.375,0.625,0.375] && source==gl21::TEXTURE as i32;
+        let cloud=c==[0.125,0.375,0.625,0.5] && source==gl21::TEXTURE as i32;
+        let packed=c[..3]==[0.125,0.375,0.625] && (c[3]==0.0625 || c[3]==0.9375) && source==gl21::TEXTURE as i32;
+        let red_only=packed && c[3]==0.9375;
+        let weighted=c==[0.125,0.375,0.625,0.1875] && source==gl21::TEXTURE as i32;
+        let glyph=c[..3]==[0.125,0.375,0.625] && (c[3]==0.3125 || c[3]==0.4375) && source==gl21::TEXTURE as i32 && op==gl21::REPLACE as i32;
+        let indicator=glyph && c[3]==0.4375;
+        let split=if glyph {false} else if weighted || packed || projected || cloud || c==[0.125,0.375,0.625,0.875] && source==gl21::TEXTURE as i32 {true}
+            else if offset_mask || coverage || c==[0.125,0.375,0.625,0.75] && source==gl21::PRIMARY_COLOR as i32 {false}
+            else {return false};
+        let mut current=0;
+        if split {
+            gl21::ActiveTexture(gl21::TEXTURE1);
+            let secondary=gl21::IsEnabled(gl21::TEXTURE_2D)!=0;
+            gl21::ActiveTexture(active as _);
+            if !secondary || op!=if weighted || packed || cloud || projected {gl21::REPLACE as i32} else {gl21::MODULATE as i32} {return false;}
+        }
+        gl21::GetIntegerv(gl21::CURRENT_PROGRAM,&mut current);
+        if current!=0 {return false;}
+        let offset=self.state.raw_env1;
+        let slot=&mut self.state.mask_program[if glyph {9+indicator as usize} else if weighted {8} else if packed {6+red_only as usize} else if offset_mask {5} else if projected {4} else if coverage {3} else if cloud {2} else {split as usize}];
+        if let Some(id)=*slot {
+            if id==0 {return false;}
+            gl21::UseProgram(id);
+            if glyph {gl21::Uniform2f(gl21::GetUniformLocation(id,b"delta\0".as_ptr().cast()),offset[0],offset[1]);}
+            return true;
+        }
+        *slot=Some(0);
+        let mut rgba=[0f32;4];
+        gl21::GetFloatv(gl21::CURRENT_COLOR,rgba.as_mut_ptr());
+        let mut textures=[0i32;2];
+        for (unit,binding) in textures.iter_mut().enumerate() {
+            gl21::ActiveTexture(gl21::TEXTURE0+unit as u32);
+            gl21::GetIntegerv(gl21::TEXTURE_BINDING_2D,binding);
+        }
+        gl21::ActiveTexture(active as _);
+        log!("ART_COLOR split={split} rgba={rgba:?} textures={textures:?} array={} lighting={}",gl21::IsEnabled(gl21::COLOR_ARRAY),gl21::IsEnabled(gl21::LIGHTING));
+        let src=if indicator {
+            "#version 120\nuniform sampler2D rgbTex;uniform vec2 delta;void main(){vec2 uv=gl_TexCoord[0].xy;float a=texture2D(rgbTex,uv).a*gl_Color.a;float b=texture2D(rgbTex,uv+delta).a*gl_Color.a;gl_FragColor=vec4(gl_Color.rgb*a,(1.0-a)*(1.0-b));}"
+        } else if glyph {
+            "#version 120\nuniform sampler2D rgbTex;uniform vec2 delta;void main(){vec2 uv=gl_TexCoord[0].xy;float a=texture2D(rgbTex,uv).a;float b=texture2D(rgbTex,uv+delta).a;gl_FragColor=vec4(mix(gl_Color.rgb,vec3(1.0),a),max(a,b));}"
+        } else if weighted {
+            "#version 120\nuniform sampler2D rgbTex; void main(){float w=dot(gl_Color,gl_TextureEnvColor[1]);gl_FragColor=vec4(w*vec3(1.0,0.9,0.8),0.75*(1.0-w))*texture2D(rgbTex,gl_TexCoord[0].xy).r;}"
+        } else if red_only {
+            "#version 120\nuniform sampler2D rgbTex; void main(){gl_FragColor=gl_Color*texture2D(rgbTex,gl_TexCoord[0].xy).r;}"
+        } else if packed {
+            "#version 120\nuniform sampler2D rgbTex; void main(){gl_FragColor=gl_Color*texture2D(rgbTex,gl_TexCoord[0].xy);}"
+        } else if offset_mask {
+            "#version 120\nuniform sampler2D rgbTex; void main(){vec2 uv=gl_TexCoord[0].xy;uv.x-=dot(gl_TextureEnvColor[1].rgb,gl_Color.rgb);gl_FragColor=vec4(gl_TextureEnvColor[2].rgb,texture2D(rgbTex,uv).r*gl_Color.a);}"
+        } else if projected {
+            "#version 120\nuniform sampler2D rgbTex; void main(){float a=texture2D(rgbTex,gl_TexCoord[0].xy).r;float b=texture2D(rgbTex,gl_TexCoord[1].xy).r;gl_FragColor=vec4(gl_Color.rgb*mix(a,b,gl_Color.a),1.0);}"
+        } else if coverage {
+            "#version 120\nuniform sampler2D rgbTex; void main(){gl_FragColor=texture2D(rgbTex,gl_TexCoord[0].xy).rrrr;}"
+        } else if cloud {
+            "#version 120\nuniform sampler2D rgbTex,maskTex; void main(){float a=texture2D(rgbTex,gl_TexCoord[0].xy).a;float b=texture2D(rgbTex,gl_TexCoord[1].xy).a;gl_FragColor=vec4((a+b-a*b)*texture2D(maskTex,gl_TexCoord[1].xy).a);}"
+        } else if split {
+            "#version 120\nuniform sampler2D rgbTex,maskTex; void main(){vec2 uv=gl_TexCoord[0].xy;gl_FragColor=gl_Color*vec4(texture2D(rgbTex,uv).rgb,texture2D(maskTex,uv).r);}"
+        } else {
+            "#version 120\nuniform sampler2D rgbTex; void main(){gl_FragColor=vec4(gl_Color.rgb,texture2D(rgbTex,gl_TexCoord[0].xy).r);}"
+        };
+        let shader=gl21::CreateShader(gl21::FRAGMENT_SHADER);
+        if shader==0 {return false;}
+        gl21::ShaderSource(shader,1,&src.as_ptr().cast(),&(src.len() as i32));
+        gl21::CompileShader(shader);
+        let mut ok=0;
+        gl21::GetShaderiv(shader,gl21::COMPILE_STATUS,&mut ok);
+        if ok==0 {gl21::DeleteShader(shader);return false;}
+        let p=gl21::CreateProgram();
+        if p==0 {gl21::DeleteShader(shader);return false;}
+        gl21::AttachShader(p,shader);
+        gl21::DeleteShader(shader);
+        if packed {
+            let vs="#version 120\nvoid main(){vec2 v=gl_MultiTexCoord1.xy;vec4 c=vec4(floor(v.x),fract(v.x),floor(v.y),fract(v.y))*vec4(0.000488281,2.0,0.000488281,2.0);gl_Position=ftransform();gl_TexCoord[0]=gl_MultiTexCoord0;gl_FrontColor=c;gl_BackColor=c;}";
+            let v=gl21::CreateShader(gl21::VERTEX_SHADER);
+            if v==0 {gl21::DeleteProgram(p);return false;}
+            gl21::ShaderSource(v,1,&vs.as_ptr().cast(),&(vs.len() as i32));
+            gl21::CompileShader(v);
+            gl21::GetShaderiv(v,gl21::COMPILE_STATUS,&mut ok);
+            if ok!=0 {gl21::AttachShader(p,v);}
+            gl21::DeleteShader(v);
+            if ok==0 {gl21::DeleteProgram(p);return false;}
+        }
+        gl21::LinkProgram(p);
+        gl21::GetProgramiv(p,gl21::LINK_STATUS,&mut ok);
+        log!("ART_MASK split={split} linked={ok}");
+        if ok==0 {gl21::DeleteProgram(p);return false;}
+        gl21::UseProgram(p);
+        gl21::Uniform1i(gl21::GetUniformLocation(p,b"rgbTex\0".as_ptr().cast()),0);
+        if glyph {log!("ART_GLYPH indicator={indicator} offset={offset:?}");gl21::Uniform2f(gl21::GetUniformLocation(p,b"delta\0".as_ptr().cast()),offset[0],offset[1]);}
+        if split {gl21::Uniform1i(gl21::GetUniformLocation(p,b"maskTex\0".as_ptr().cast()),1);}
+        *slot=Some(p);
+        true
+    }
+
+    unsafe fn begin_rim_glass(&mut self)->bool {
+        if gl21::IsEnabled(gl21::BLEND)==0 || gl21::IsEnabled(gl21::NORMAL_ARRAY)==0 {return false;}
+        let mut color=[0f32;4];
+        gl21::GetTexEnvfv(gl21::TEXTURE_ENV,gl21::TEXTURE_ENV_COLOR,color.as_mut_ptr());
+        let eight=color==[0.1875,0.3125,0.6875,0.5625];
+        if !eight && color != [0.1875,0.3125,0.6875,0.8125] {return false;}
+        let mut source=0;
+        gl21::GetTexEnviv(gl21::TEXTURE_ENV,gl21::SOURCE0_RGB,&mut source);
+        if source!=gl21::CONSTANT as i32 {return false;}
+        let mut current=0;
+        gl21::GetIntegerv(gl21::CURRENT_PROGRAM,&mut current);
+        if current!=0 {return false;}
+        let program=*self.state.glass_program[eight as usize].get_or_insert_with(|| {
+            let p=gl21::CreateProgram();
+            if p==0 {return 0;}
+            let bias=if eight {"0.0"} else {"1.0/6.0"};
+            let response=if eight {"0.75*(1.0-t)+pow(t,8.0)"} else {"1.125*(1.0-t)+pow(t,16.0)"};
+            for (kind,src) in [
+                (gl21::VERTEX_SHADER, "#version 120\nvarying vec3 normalDir; void main(){gl_Position=ftransform();normalDir=mat3(gl_ModelViewProjectionMatrix)*(gl_Normal+vec3(BIAS,0.0,0.0));gl_FrontColor=gl_Color;}"),
+                (gl21::FRAGMENT_SHADER, "#version 120\nvarying vec3 normalDir; void main(){float facing=normalize(normalDir).z;float t=facing*facing;gl_FragColor=gl_Color*(RESPONSE);}")
+            ] {
+                let src=src.replace("BIAS",bias).replace("RESPONSE",response);
+                let shader=gl21::CreateShader(kind);
+                if shader==0 {gl21::DeleteProgram(p);return 0;}
+                gl21::ShaderSource(shader,1,&src.as_ptr().cast(),&(src.len() as i32));
+                gl21::CompileShader(shader);
+                let mut ok=0;
+                gl21::GetShaderiv(shader,gl21::COMPILE_STATUS,&mut ok);
+                if ok!=0 {gl21::AttachShader(p,shader);}
+                gl21::DeleteShader(shader);
+                if ok==0 {gl21::DeleteProgram(p);return 0;}
+            }
+            gl21::LinkProgram(p);
+            let mut ok=0;
+            gl21::GetProgramiv(p,gl21::LINK_STATUS,&mut ok);
+            log!("ART_RIM eight={eight} linked={ok}");
+            if ok==0 {gl21::DeleteProgram(p);return 0;}
+            p
+        });
+        if program==0 {return false;}
+        gl21::UseProgram(program);
+        true
+    }
+}
+
+// Offset is relative to the buffer captured when the pointer was set.
+// GL stride zero means tightly packed. End is exclusive.
+fn fixed_array_span(offset: usize, first: usize, count: usize, size: usize, stride: usize) -> Option<usize> {
+    let width = size.checked_mul(4)?;
+    let last = first.checked_add(count.checked_sub(1)?)?;
+    let advance = last.checked_mul(if stride == 0 { width } else { stride })?;
+    offset.checked_add(advance)?.checked_add(width)
+}
+
+#[test]
+fn phase28_fixed_array_span_covers_offset_stride_and_last_component() {
+    assert_eq!(fixed_array_span(8, 2, 3, 2, 16), Some(80));
+    assert_eq!(fixed_array_span(0, 1, 3, 3, 0), Some(48));
+    assert_eq!(fixed_array_span(usize::MAX, 0, 1, 4, 0), None);
+    assert_eq!(fixed_array_span(0, 0, 0, 4, 0), None);
+}
+
 impl GLES1OnGL2<'_> {
     /// If `pname` only exists in OpenGL ES 2.0, raise `GL_INVALID_ENUM` and
     /// return `true`, so the caller leaves the result untouched.
@@ -594,6 +811,12 @@ impl GLES1OnGL2<'_> {
         count: GLsizei,
     ) -> [Option<ArrayStateBackup>; ARRAYS.len()] {
         let mut backups: [Option<ArrayStateBackup>; ARRAYS.len()] = Default::default();
+        if count == 0 || !self.state.pointer_is_fixed_point.iter().any(|&x| x) {
+            return backups;
+        }
+        assert!(first >= 0 && count > 0);
+        let mut previous_binding = 0;
+        gl21::GetIntegerv(gl21::ARRAY_BUFFER_BINDING, &mut previous_binding);
         for (i, array_info) in ARRAYS.iter().enumerate() {
             // Decide whether we need to do anything for this array
 
@@ -633,6 +856,9 @@ impl GLES1OnGL2<'_> {
             let mut is_active = gl21::FALSE;
             gl21::GetBooleanv(array_info.name, &mut is_active);
             if is_active != gl21::TRUE {
+                if let Some(old) = old_client_active_texture {
+                    gl21::ClientActiveTexture(old);
+                }
                 continue;
             }
 
@@ -665,17 +891,6 @@ impl GLES1OnGL2<'_> {
                 buffer_binding: buffer_binding.try_into().unwrap(),
             });
 
-            let pointer = if buffer_binding != 0 {
-                let mapped_buffer = gl21::MapBuffer(gl21::ARRAY_BUFFER, gl21::READ_ONLY);
-                assert!(!mapped_buffer.is_null());
-                // in this case the old_pointer is actually an offest!
-                mapped_buffer.add(old_pointer as usize)
-            } else {
-                old_pointer
-            };
-
-            // Create translated array and substitute pointer
-
             let size = size.unwrap_or_else(|| {
                 assert!(array_info.name == gl21::NORMAL_ARRAY);
                 3
@@ -685,6 +900,29 @@ impl GLES1OnGL2<'_> {
                 size * 4 // sizeof(gl::FLOAT)
             } else {
                 stride
+            };
+
+            let pointer = if buffer_binding != 0 {
+                // Several arrays may refer to different buffers. ARRAY_BUFFER
+                // at draw time need not be any of them.
+                gl21::BindBuffer(gl21::ARRAY_BUFFER, buffer_binding as GLuint);
+                let mut byte_len = 0;
+                gl21::GetBufferParameteriv(gl21::ARRAY_BUFFER, gl21::BUFFER_SIZE, &mut byte_len);
+                let end = fixed_array_span(old_pointer as usize, first as usize, count as usize,
+                    size as usize, stride as usize).expect("invalid fixed array range");
+                assert!(byte_len >= 0 && end <= byte_len as usize, "fixed array outside captured buffer");
+                #[cfg(windows)]
+                if crate::phase1::automated() {
+                    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                        log!("fixed28 slot={} draw={} captured={} bytes={} end={}", i, previous_binding, buffer_binding, byte_len, end);
+                    }
+                }
+                let mapped = gl21::MapBuffer(gl21::ARRAY_BUFFER, gl21::READ_ONLY);
+                assert!(!mapped.is_null());
+                mapped.add(old_pointer as usize)
+            } else {
+                old_pointer
             };
 
             let buffer = &mut self.state.fixed_point_translation_buffers[i];
@@ -707,9 +945,10 @@ impl GLES1OnGL2<'_> {
             }
 
             if buffer_binding != 0 {
-                gl21::UnmapBuffer(gl21::ARRAY_BUFFER);
-                gl21::BindBuffer(gl21::ARRAY_BUFFER, 0);
+                assert_eq!(gl21::UnmapBuffer(gl21::ARRAY_BUFFER), gl21::TRUE);
             }
+            // Host addresses below must never be taken for buffer offsets.
+            gl21::BindBuffer(gl21::ARRAY_BUFFER, 0);
 
             let buffer_ptr: *const GLfloat = buffer.as_ptr();
             let buffer_ptr: *const GLvoid = buffer_ptr.cast();
@@ -730,12 +969,16 @@ impl GLES1OnGL2<'_> {
                 gl21::ClientActiveTexture(old_client_active_texture);
             }
         }
+        gl21::BindBuffer(gl21::ARRAY_BUFFER, previous_binding as GLuint);
         backups
     }
     unsafe fn restore_fixed_point_arrays(
         &mut self,
         from_backup: [Option<ArrayStateBackup>; ARRAYS.len()],
     ) {
+        if from_backup.iter().all(Option::is_none) { return; }
+        let mut previous_binding = 0;
+        gl21::GetIntegerv(gl21::ARRAY_BUFFER_BINDING, &mut previous_binding);
         for (i, backup) in from_backup.into_iter().enumerate() {
             let array_info = &ARRAYS[i];
             let Some(ArrayStateBackup {
@@ -748,9 +991,7 @@ impl GLES1OnGL2<'_> {
                 continue;
             };
 
-            if buffer_binding != 0 {
-                gl21::BindBuffer(gl21::ARRAY_BUFFER, buffer_binding);
-            }
+            gl21::BindBuffer(gl21::ARRAY_BUFFER, buffer_binding);
 
             match array_info.name {
                 gl21::COLOR_ARRAY => {
@@ -785,6 +1026,7 @@ impl GLES1OnGL2<'_> {
                 _ => unreachable!(),
             }
         }
+        gl21::BindBuffer(gl21::ARRAY_BUFFER, previous_binding as GLuint);
     }
 }
 
@@ -801,12 +1043,64 @@ fn phase28_pixel_format_is_not_an_alpha_test() {
     assert!(!invalid_enable_token(gl21::BLEND));
 }
 
+// GL_ALPHA names a pixel format. It cannot be used in either factor
+// position. Do not submit it as SRC_ALPHA or change the active factors.
+fn reject_pixel_format_blend(error: &mut Option<GLenum>, src: GLenum, dst: GLenum) -> bool {
+    if src == gl21::ALPHA || dst == gl21::ALPHA {
+        error.get_or_insert(gl21::INVALID_ENUM);
+        true
+    } else {
+        false
+    }
+}
+
+#[test]
+fn phase28_invalid_alpha_blend_leaves_existing_error_and_valid_pairs_untouched() {
+    let mut error = None;
+    for (src, dst) in [
+        (gl21::ONE, gl21::ZERO),
+        (gl21::SRC_ALPHA, gl21::ONE_MINUS_SRC_ALPHA),
+        (gl21::DST_ALPHA, gl21::ONE_MINUS_DST_ALPHA),
+        (gl21::SRC_ALPHA_SATURATE, gl21::ONE),
+    ] {
+        assert!(!reject_pixel_format_blend(&mut error, src, dst));
+        assert_eq!(error, None);
+    }
+    assert!(reject_pixel_format_blend(&mut error, 0x1906, 0x0303));
+    assert_eq!(error.take(), Some(gl21::INVALID_ENUM));
+    assert!(reject_pixel_format_blend(&mut error, gl21::ONE, gl21::ALPHA));
+    assert_eq!(error.take(), Some(gl21::INVALID_ENUM));
+    error = Some(gl21::INVALID_OPERATION);
+    assert!(reject_pixel_format_blend(&mut error, gl21::ALPHA, gl21::ONE));
+    assert_eq!(error, Some(gl21::INVALID_OPERATION));
+}
+
+#[cfg(windows)]
+unsafe fn trace_material_units(count:i32) {
+    thread_local! {
+        static SEEN: std::cell::RefCell<std::collections::HashSet<[i32;3]>> = Default::default();
+    }
+    let mut active=0;
+    gl21::GetIntegerv(gl21::ACTIVE_TEXTURE,&mut active);
+    let mut units=[0i32;3];
+    for (i,t) in units.iter_mut().enumerate() {
+        gl21::ActiveTexture(gl21::TEXTURE0+i as u32);
+        if gl21::IsEnabled(gl21::TEXTURE_2D)!=0 {gl21::GetIntegerv(gl21::TEXTURE_BINDING_2D,t);}
+    }
+    gl21::ActiveTexture(active as _);
+    SEEN.with(|v| {
+        let mut s=v.borrow_mut();
+        if s.len()<1024 && s.insert(units) {log!("ART_UNITS {units:?} n={count}");}
+    });
+}
+
 impl GLES for GLES1OnGL2<'_> {
-    #[cfg(windows)]
     fn palette_entry_points_available(&self) -> bool {
-        gl21::CurrentPaletteMatrixARB::is_loaded()
-            && gl21::MatrixIndexPointerARB::is_loaded()
-            && gl21::WeightPointerARB::is_loaded()
+        // draw_skin transforms vertices on the CPU. Its VBO input reader
+        // needs buffer queries and readback, even without ARB_matrix_palette.
+        gl21::BindBuffer::is_loaded()
+            && gl21::GetBufferParameteriv::is_loaded()
+            && gl21::GetBufferSubData::is_loaded()
     }
 
     unsafe fn driver_description(&self) -> String {
@@ -822,6 +1116,9 @@ impl GLES for GLES1OnGL2<'_> {
         )
     }
     // Generic state manipulation
+    fn reject_program_query(&mut self) {
+        self.state.pending_error.get_or_insert(gl21::INVALID_OPERATION);
+    }
     unsafe fn GetError(&mut self) -> GLenum {
         if let Some(error) = self.state.pending_error.take() {
             return error;
@@ -829,6 +1126,7 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::GetError()
     }
     unsafe fn Enable(&mut self, cap: GLenum) {
+        if cap == 0x8840 { self.state.palette.enabled = true; return; }
         if invalid_enable_token(cap) {
             self.state.pending_error.get_or_insert(gl21::INVALID_ENUM);
             return;
@@ -850,8 +1148,8 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::Enable(cap);
     }
     unsafe fn IsEnabled(&mut self, cap: GLenum) -> GLboolean {
-        if always_disabled_palette(cap) {
-            return gl21::FALSE;
+        if let Some(v) = self.state.palette.param(cap) {
+            return (v != 0) as _;
         }
         if cap == points::ARRAY { return self.state.point_sizes.enabled as _; }
         assert!(
@@ -864,7 +1162,8 @@ impl GLES for GLES1OnGL2<'_> {
             self.state.pending_error.get_or_insert(gl21::INVALID_ENUM);
             return;
         }
-        if always_disabled_palette(cap) {
+        if cap == 0x8840 {
+            self.state.palette.enabled = false;
             return;
         }
         if CAPABILITIES.contains(&cap) {
@@ -884,6 +1183,7 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::ClientActiveTexture(texture);
     }
     unsafe fn EnableClientState(&mut self, array: GLenum) {
+        if self.state.palette.client(array, true) { return; }
         if array == points::ARRAY { self.state.point_sizes.enabled = true; return; }
         if CAPABILITIES.contains(&array) {
             log_dbg!(
@@ -899,6 +1199,7 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::EnableClientState(array);
     }
     unsafe fn DisableClientState(&mut self, array: GLenum) {
+        if self.state.palette.client(array, false) { return; }
         if array == points::ARRAY { self.state.point_sizes.enabled = false; return; }
         if CAPABILITIES.contains(&array) {
             log_dbg!(
@@ -914,6 +1215,7 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::DisableClientState(array);
     }
     unsafe fn GetBooleanv(&mut self, pname: GLenum, params: *mut GLboolean) {
+        if let Some(v) = self.state.palette.param(pname) { *params = (v != 0) as _; return; }
         if let Some(v) = self.state.point_sizes.param(pname) { *params=(v!=0) as _; return; }
         if self.reject_es2_only_get_param("glGetBooleanv", pname) {
             return;
@@ -940,6 +1242,7 @@ impl GLES for GLES1OnGL2<'_> {
     }
     // TODO: GetFixedv
     unsafe fn GetFloatv(&mut self, pname: GLenum, params: *mut GLfloat) {
+        if let Some(v) = self.state.palette.param(pname) { *params = v as _; return; }
         if let Some(v) = self.state.point_sizes.param(pname) { *params=v as _; return; }
         if self.reject_es2_only_get_param("glGetFloatv", pname) {
             return;
@@ -967,9 +1270,18 @@ impl GLES for GLES1OnGL2<'_> {
             0x8b9a => { *params = gl21::UNSIGNED_BYTE as GLint; return; }
             _ => {}
         }
+        if let Some(v) = self.state.palette.param(pname) { *params = v; return; }
         if pname == gl21::VERTEX_ARRAY_TYPE && self.state.byte_vertex {
             *params = gl21::BYTE as _;
             return;
+        }
+        if pname == gl21::TEXTURE_COORD_ARRAY_TYPE && !self.state.byte_texcoords.is_empty() {
+            let mut unit = 0;
+            gl21::GetIntegerv(gl21::CLIENT_ACTIVE_TEXTURE, &mut unit);
+            if self.state.byte_texcoords.contains(&(unit as GLenum)) {
+                *params = gl21::BYTE as _;
+                return;
+            }
         }
         if let Some(v) = self.state.point_sizes.param(pname) { *params=v; return; }
         if self.reject_es2_only_get_param("glGetIntegerv", pname) {
@@ -1002,6 +1314,7 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::GetTexEnvfv(target, pname, params);
     }
     unsafe fn GetPointerv(&mut self, pname: GLenum, params: *mut *const GLvoid) {
+        if let Some(v) = self.state.palette.pointer(pname) { *params = v as _; return; }
         if pname == points::POINTER { *params=self.state.point_sizes.pointer as _; return; }
         assert!(ARRAYS
             .iter()
@@ -1059,6 +1372,9 @@ impl GLES for GLES1OnGL2<'_> {
         self.AlphaFunc(func, fixed_to_float(ref_))
     }
     unsafe fn BlendFunc(&mut self, sfactor: GLenum, dfactor: GLenum) {
+        if reject_pixel_format_blend(&mut self.state.pending_error, sfactor, dfactor) {
+            return;
+        }
         let common_factors = [
             gl21::ZERO,
             gl21::ONE,
@@ -1524,20 +1840,30 @@ impl GLES for GLES1OnGL2<'_> {
             gl21::CLIENT_ACTIVE_TEXTURE,
             &mut active_texture as *mut _ as *mut _,
         );
+        if stride < 0 {
+            self.state.pending_error.get_or_insert(gl21::INVALID_VALUE);
+            return;
+        }
+        if ![gles11::FIXED, gl21::SHORT, gl21::BYTE, gl21::FLOAT].contains(&type_) {
+            self.state.pending_error.get_or_insert(gl21::INVALID_ENUM);
+            return;
+        }
+        self.state.byte_texcoords.remove(&active_texture);
         if type_ == gles11::FIXED {
-            // Translation deferred until draw call.
-            // There is one texture co-ordinates pointer per texture unit.
             self.state.fixed_point_texture_units.insert(active_texture);
             self.state.pointer_is_fixed_point[2] = true;
             gl21::TexCoordPointer(size, gl21::FLOAT, stride, pointer)
         } else {
-            // TODO: byte
-            assert!(type_ == gl21::SHORT || type_ == gl21::FLOAT);
             self.state.fixed_point_texture_units.remove(&active_texture);
             if self.state.fixed_point_texture_units.is_empty() {
                 self.state.pointer_is_fixed_point[2] = false;
             }
-            gl21::TexCoordPointer(size, type_, stride, pointer)
+            if type_ == gl21::BYTE {
+                self.state.byte_texcoords.insert(active_texture);
+                gl21::TexCoordPointer(size, gl21::FLOAT, stride, pointer)
+            } else {
+                gl21::TexCoordPointer(size, type_, stride, pointer)
+            }
         }
     }
     unsafe fn VertexPointer(
@@ -1569,51 +1895,162 @@ impl GLES for GLES1OnGL2<'_> {
         }
     }
 
-    // OES_matrix_palette maps directly to the corresponding desktop
-    // ARB_matrix_palette and ARB_vertex_blend entry points. The palette-load
-    // helper is the sole OES function without an ARB equivalent, so preserve
-    // the current matrix mode while copying the model-view matrix into the
-    // currently selected palette matrix.
-    unsafe fn CurrentPaletteMatrixOES(&mut self, matrix_palette_index: GLuint) {
-        #[cfg(windows)]
-        assert!(gl21::CurrentPaletteMatrixARB::is_loaded(), "Windows GL entry unavailable: glCurrentPaletteMatrixARB");
-        gl21::CurrentPaletteMatrixARB(matrix_palette_index as GLint)
+    unsafe fn CurrentPaletteMatrixOES(&mut self, slot: GLuint) {
+        if (slot as usize) < self.state.palette.matrices.len() {
+            self.state.palette.current = slot as usize;
+        } else {
+            self.state.pending_error.get_or_insert(gl21::INVALID_VALUE);
+        }
     }
     unsafe fn LoadPaletteFromModelViewMatrixOES(&mut self) {
-        let mut previous_mode: GLint = 0;
-        let mut model_view = [0.0f32; 16];
-        gl21::GetIntegerv(gl21::MATRIX_MODE, &mut previous_mode);
-        gl21::GetFloatv(gl21::MODELVIEW_MATRIX, model_view.as_mut_ptr());
-        gl21::MatrixMode(gl21::MATRIX_PALETTE_ARB);
-        gl21::LoadMatrixf(model_view.as_ptr());
-        gl21::MatrixMode(previous_mode as GLenum);
+        let p = &mut self.state.palette;
+        gl21::GetFloatv(gl21::MODELVIEW_MATRIX, p.matrices[p.current].as_mut_ptr());
     }
-    unsafe fn MatrixIndexPointerOES(
-        &mut self,
-        size: GLint,
-        type_: GLenum,
-        stride: GLsizei,
-        pointer: *const GLvoid,
-    ) {
-        #[cfg(windows)]
-        assert!(gl21::MatrixIndexPointerARB::is_loaded(), "Windows GL entry unavailable: glMatrixIndexPointerARB");
-        gl21::MatrixIndexPointerARB(size, type_, stride, pointer)
+    unsafe fn MatrixIndexPointerOES(&mut self, size: GLint, kind: GLenum, stride: GLsizei, ptr: *const GLvoid) {
+        self.define_input(true, size, kind, stride, ptr);
     }
-    unsafe fn WeightPointerOES(
-        &mut self,
-        size: GLint,
-        type_: GLenum,
-        stride: GLsizei,
-        pointer: *const GLvoid,
-    ) {
-        #[cfg(windows)]
-        assert!(gl21::WeightPointerARB::is_loaded(), "Windows GL entry unavailable: glWeightPointerARB");
-        gl21::WeightPointerARB(size, type_, stride, pointer)
+    unsafe fn WeightPointerOES(&mut self, size: GLint, kind: GLenum, stride: GLsizei, ptr: *const GLvoid) {
+        self.define_input(false, size, kind, stride, ptr);
+    }
+    #[cfg(windows)]
+    unsafe fn pilot_mesh(&mut self, mem:&crate::mem::Mem, mode:GLenum, n:i32, ty:GLenum, ptr:usize) {
+        if !(1..=16384).contains(&n) || ty!=gl21::UNSIGNED_SHORT { return; }
+        let get=|p| {let mut v=0; gl21::GetIntegerv(p,&mut v); v};
+        let ib=get(gl21::ELEMENT_ARRAY_BUFFER_BINDING);
+        let vb=get(gl21::VERTEX_ARRAY_BUFFER_BINDING);
+        let vs=get(gl21::VERTEX_ARRAY_STRIDE);
+        let uv=get(gl21::TEXTURE_COORD_ARRAY_STRIDE);
+        let col=gl21::IsEnabled(gl21::COLOR_ARRAY);
+        let uv_on=gl21::IsEnabled(gl21::TEXTURE_COORD_ARRAY);
+        let Some(raw)=points::bytes(Some(mem),gl21::ELEMENT_ARRAY_BUFFER,ib as _,ptr,0,n as usize*2) else {return};
+        let ids=raw.chunks_exact(2).map(|v|u16::from_ne_bytes([v[0],v[1]])).collect::<Vec<_>>();
+        let distinct=ids.iter().collect::<std::collections::HashSet<_>>().len();
+        let pairs=ids.chunks_exact(6).filter(|q|{
+            let mut a=[q[0],q[1],q[2]];
+            let mut b=[q[3],q[4],q[5]];
+            a.sort_unstable(); b.sort_unstable();
+            a[0]!=a[1] && a[1]!=a[2] && b[0]!=b[1] && b[1]!=b[2] &&
+                a.iter().filter(|v|b.contains(v)).count()==2
+        }).count();
+        if vb > 0 && vs == 20 && uv == vs && get(gl21::VERTEX_ARRAY_SIZE) == 2
+            && get(gl21::VERTEX_ARRAY_TYPE) == gl21::FLOAT as i32
+            && get(gl21::TEXTURE_COORD_ARRAY_BUFFER_BINDING) == vb {
+            let mut start = std::ptr::null_mut();
+            gl21::GetPointerv(gl21::VERTEX_ARRAY_POINTER, &mut start);
+            let end = *ids.iter().max().unwrap() as usize + 1;
+            if end <= 4096 {
+                if let Some(data) = points::bytes(None, gl21::ARRAY_BUFFER, vb as _, start as usize, 0, end * 20) {
+                    let samples = data.chunks_exact(20).take(8).map(|v| {
+                        let read = |i: usize| f32::from_ne_bytes(v[i..i+4].try_into().unwrap());
+                        (read(0), read(4), read(8), read(12), v[19])
+                    }).collect::<Vec<_>>();
+                    log!("quad28 n={n} vertices={end} samples={samples:?}");
+                    if crate::phase1::probe("frameAudit") {
+                        let active = get(gl21::ACTIVE_TEXTURE);
+                        let client = get(gl21::CLIENT_ACTIVE_TEXTURE);
+                        for i in 0..2 {
+                            gl21::ActiveTexture(gl21::TEXTURE0 + i);
+                            gl21::ClientActiveTexture(gl21::TEXTURE0 + i);
+                            let mut p = std::ptr::null_mut();
+                            gl21::GetPointerv(gl21::TEXTURE_COORD_ARRAY_POINTER, &mut p);
+                            let mut matrix = [0f32; 16];
+                            gl21::GetFloatv(gl21::TEXTURE_MATRIX, matrix.as_mut_ptr());
+                            let mut color = [0f32; 4];
+                            gl21::GetTexEnvfv(gl21::TEXTURE_ENV, gl21::TEXTURE_ENV_COLOR, color.as_mut_ptr());
+                            let mut params = [0; 11];
+                            for (slot, name) in params.iter_mut().zip([gl21::TEXTURE_ENV_MODE, gl21::COMBINE_RGB, gl21::COMBINE_ALPHA, gl21::SOURCE0_ALPHA, gl21::SOURCE1_ALPHA, gl21::OPERAND0_ALPHA, gl21::OPERAND1_ALPHA, gl21::SOURCE0_RGB, gl21::SOURCE1_RGB, gl21::OPERAND0_RGB, gl21::OPERAND1_RGB]) {
+                                gl21::GetTexEnviv(gl21::TEXTURE_ENV, name, slot);
+                            }
+                            let rgba = data.chunks_exact(20).step_by(4).take(16).map(|v| &v[16..20]).collect::<Vec<_>>();
+                            log!("atlas29 n={n} unit={i} enabled={} tex={} uv={p:?} uvOn={} env={params:x?} constant={color:?} rgba={rgba:?}",gl21::IsEnabled(gl21::TEXTURE_2D),get(gl21::TEXTURE_BINDING_2D),gl21::IsEnabled(gl21::TEXTURE_COORD_ARRAY));
+                        }
+                        gl21::ActiveTexture(active as _);
+                        gl21::ClientActiveTexture(client as _);
+                    }
+                }
+            }
+        }
+        if vb>0 && get(gl21::VERTEX_ARRAY_TYPE)==gl21::FLOAT as i32 && get(gl21::VERTEX_ARRAY_SIZE)==3 && (12..=64).contains(&vs) {
+            let mut ptr_v=std::ptr::null_mut();
+            gl21::GetPointerv(gl21::VERTEX_ARRAY_POINTER,&mut ptr_v);
+            let lo=*ids.iter().min().unwrap() as usize;
+            let hi=*ids.iter().max().unwrap() as usize;
+            let stride=vs as usize;
+            if hi-lo<8192 {
+                if let Some(data)=points::bytes(None,gl21::ARRAY_BUFFER,vb as _,ptr_v as usize,lo*stride,(hi-lo)*stride+12) {
+                    let mut min=[f32::INFINITY;3];
+                    let mut max=[f32::NEG_INFINITY;3];
+                    let mut examples=Vec::new();
+                    for &id in &ids {
+                        let start=(id as usize-lo)*stride;
+                        let v:[f32;3]=std::array::from_fn(|j|{
+                            let k=start+4*j;
+                            f32::from_ne_bytes(data[k..k+4].try_into().unwrap())
+                        });
+                        for j in 0..3 { min[j]=min[j].min(v[j]); max[j]=max[j].max(v[j]); }
+                        if examples.len()<4 { examples.push(v); }
+                    }
+                    let mut mv=[0f32;16];
+                    gl21::GetFloatv(gl21::MODELVIEW_MATRIX,mv.as_mut_ptr());
+                    log!("ART_EXTENT n={n} min={min:?} max={max:?} examples={examples:?} mv={mv:?}");
+                }
+                if uv_on!=0 && get(gl21::TEXTURE_COORD_ARRAY_BUFFER_BINDING)==vb && get(gl21::TEXTURE_COORD_ARRAY_TYPE)==gl21::FLOAT as i32 && uv==vs {
+                    let mut uv_ptr=std::ptr::null_mut();
+                    gl21::GetPointerv(gl21::TEXTURE_COORD_ARRAY_POINTER,&mut uv_ptr);
+                    if let Some(data)=points::bytes(None,gl21::ARRAY_BUFFER,vb as _,uv_ptr as usize,lo*stride,(hi-lo)*stride+8) {
+                        let coords=ids.iter().take(12).map(|id|{
+                            let i=(*id as usize-lo)*stride;
+                            [f32::from_ne_bytes(data[i..i+4].try_into().unwrap()),f32::from_ne_bytes(data[i+4..i+8].try_into().unwrap())]
+                        }).collect::<Vec<_>>();
+                        log!("ART_UVS n={n} first={coords:?}");
+                    }
+                }
+            }
+        }
+        log!("ART_MESH n={n} mode={mode} vb={vb} ib={ib} stride={vs} uv={uv}/{uv_on} color={col} distinct={distinct} pairs={pairs} first={:?}",&ids[..ids.len().min(12)]);
+    }
+    // Only the observed Cordy layout. Read the currently bound VBO without
+    // mapping or modifying it. Reject offsets and spans outside the store.
+    #[cfg(windows)]
+    unsafe fn pilot_positions(&mut self, ids: &[u16]) -> Option<Vec<[f32;3]>> {
+        let get = |p| { let mut v = 0; gl21::GetIntegerv(p, &mut v); v };
+        let buf = get(gl21::VERTEX_ARRAY_BUFFER_BINDING);
+        if buf <= 0 || buf != get(gl21::ARRAY_BUFFER_BINDING)
+            || get(gl21::VERTEX_ARRAY_SIZE) != 3 || get(gl21::VERTEX_ARRAY_STRIDE) != 20
+            || get(gl21::VERTEX_ARRAY_TYPE) != gl21::FLOAT as i32 || ids.len() > 2048 {
+            return None;
+        }
+        let mut pointer: *mut GLvoid = std::ptr::null_mut();
+        gl21::GetPointerv(gl21::VERTEX_ARRAY_POINTER, &mut pointer);
+        let lo = *ids.iter().min()? as usize;
+        let hi = *ids.iter().max()? as usize;
+        if hi-lo > 4095 { return None; }
+        let raw = points::bytes(None, gl21::ARRAY_BUFFER, buf as _, pointer as usize,
+            lo * 20, (hi-lo)*20 + 12)?;
+        Some(ids.iter().map(|&id| {
+            let i = (id as usize - lo)*20;
+            std::array::from_fn(|k| {
+                let start = i+4*k;
+                f32::from_le_bytes(raw[start..start+4].try_into().unwrap())
+            })
+        }).collect())
+    }
+
+    unsafe fn palette_draw(&mut self, mem: &crate::mem::Mem, mode: GLenum,
+        first: GLint, count: GLsizei, indices: Option<(GLenum, usize)>) -> bool {
+        if !self.state.palette.enabled { return false; }
+        if self.draw_skin(mem, mode, first, count, indices).is_none() {
+            self.state.pending_error.get_or_insert(gl21::INVALID_OPERATION);
+        }
+        true
     }
 
     unsafe fn byte_vertex_draw(&mut self, mem: &crate::mem::Mem, mode: GLenum,
         first: GLint, count: GLsizei, indices: Option<(GLenum, usize)>) -> bool {
-        if !self.state.byte_vertex || gl21::IsEnabled(gl21::VERTEX_ARRAY) == gl21::FALSE {
+        if self.state.byte_texcoords.is_empty() && !self.state.byte_vertex {
+            return false;
+        }
+        if gl21::IsEnabled(gl21::VERTEX_ARRAY) == gl21::FALSE {
             return false;
         }
         if self.draw_byte_vertices(mem, mode, first, count, indices).is_none() {
@@ -1631,6 +2068,8 @@ impl GLES for GLES1OnGL2<'_> {
 
     // Drawing
     unsafe fn DrawArrays(&mut self, mode: GLenum, first: GLint, count: GLsizei) {
+        #[cfg(windows)]
+        if crate::phase1::art28() { trace_material_units(count); }
         if mode == gl21::POINTS && self.state.point_sizes.enabled { return self.draw_points(None, first, count, None); }
         assert!([
             gl21::POINTS,
@@ -1736,7 +2175,14 @@ impl GLES for GLES1OnGL2<'_> {
             None
         };
 
+        #[cfg(windows)]
+        if crate::phase1::art28() { trace_material_units(count); }
+        #[cfg(windows)]
+        let adapted = (crate::phase1::art28() && self.begin_rim_glass())
+            || (crate::phase1::art28() && self.begin_channel_mask());
         gl21::DrawElements(mode, count, type_, indices);
+        #[cfg(windows)]
+        if adapted {gl21::UseProgram(0);}
 
         if let Some(fixed_point_arrays_state_backup) = fixed_point_arrays_state_backup {
             self.restore_fixed_point_arrays(fixed_point_arrays_state_backup);
@@ -1821,6 +2267,23 @@ impl GLES for GLES1OnGL2<'_> {
                 target
             );
             return;
+        }
+        #[cfg(windows)]
+        if crate::phase1::art28() {
+            thread_local! {
+                static BINDS: std::cell::RefCell<std::collections::HashMap<(i32,u32),u32>> = Default::default();
+            }
+            let mut unit=0;
+            gl21::GetIntegerv(gl21::ACTIVE_TEXTURE,&mut unit);
+            let u=unit-gl21::TEXTURE0 as i32;
+            BINDS.with(|b| {
+                let mut b=b.borrow_mut();
+                if b.len()<2048 {
+                    let n=b.entry((u,texture)).or_default();
+                    *n=n.saturating_add(1);
+                    if n.is_power_of_two() {log!("ART_BIND u={u} tex={texture} times={n}");}
+                }
+            });
         }
         gl21::BindTexture(target, texture)
     }
@@ -2161,6 +2624,13 @@ impl GLES for GLES1OnGL2<'_> {
         }
     }
     unsafe fn TexEnvfv(&mut self, target: GLenum, pname: GLenum, params: *const GLfloat) {
+        #[cfg(windows)]
+        if target==gl21::TEXTURE_ENV && pname==gl21::TEXTURE_ENV_COLOR && crate::phase1::art28() {
+            // Signed UV offsets would otherwise be clamped by fixed function GL.
+            let mut active=0;
+            gl21::GetIntegerv(gl21::ACTIVE_TEXTURE,&mut active);
+            if active==gl21::TEXTURE1 as i32 {self.state.raw_env1=[*params,*params.add(1)];}
+        }
         if target == gles11::TEXTURE_FILTER_CONTROL_EXT {
             assert!(pname == gl21::TEXTURE_LOD_BIAS_EXT);
             unsafe {
@@ -2258,6 +2728,8 @@ impl GLES for GLES1OnGL2<'_> {
 
     // Matrix stack operations
     unsafe fn MatrixMode(&mut self, mode: GLenum) {
+        self.state.palette.editing = mode == 0x8840;
+        if self.state.palette.editing { return; }
         if mode == gl21::MODELVIEW_MATRIX {
             log_dbg!("Tolerating glMatrixMode({:#x}) of unsupported mode", mode);
         } else {
@@ -2266,26 +2738,28 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::MatrixMode(mode);
     }
     unsafe fn LoadIdentity(&mut self) {
-        gl21::LoadIdentity();
+        self.state.palette.modify(|| gl21::LoadIdentity());
     }
     unsafe fn LoadMatrixf(&mut self, m: *const GLfloat) {
-        gl21::LoadMatrixf(m);
+        self.state.palette.modify(|| gl21::LoadMatrixf(m));
     }
     unsafe fn LoadMatrixx(&mut self, m: *const GLfixed) {
         let matrix = matrix_fixed_to_float(m);
-        gl21::LoadMatrixf(matrix.as_ptr());
+        self.state.palette.modify(|| gl21::LoadMatrixf(matrix.as_ptr()));
     }
     unsafe fn MultMatrixf(&mut self, m: *const GLfloat) {
-        gl21::MultMatrixf(m);
+        self.state.palette.modify(|| gl21::MultMatrixf(m));
     }
     unsafe fn MultMatrixx(&mut self, m: *const GLfixed) {
         let matrix = matrix_fixed_to_float(m);
-        gl21::MultMatrixf(matrix.as_ptr());
+        self.state.palette.modify(|| gl21::MultMatrixf(matrix.as_ptr()));
     }
     unsafe fn PushMatrix(&mut self) {
+        if self.state.palette.editing { self.state.pending_error.get_or_insert(gl21::INVALID_OPERATION); return; }
         gl21::PushMatrix();
     }
     unsafe fn PopMatrix(&mut self) {
+        if self.state.palette.editing { self.state.pending_error.get_or_insert(gl21::INVALID_OPERATION); return; }
         gl21::PopMatrix();
     }
     unsafe fn Orthof(
@@ -2297,14 +2771,14 @@ impl GLES for GLES1OnGL2<'_> {
         near: GLfloat,
         far: GLfloat,
     ) {
-        gl21::Ortho(
+        self.state.palette.modify(|| gl21::Ortho(
             left.into(),
             right.into(),
             bottom.into(),
             top.into(),
             near.into(),
             far.into(),
-        );
+        ));
     }
     unsafe fn Orthox(
         &mut self,
@@ -2315,14 +2789,14 @@ impl GLES for GLES1OnGL2<'_> {
         near: GLfixed,
         far: GLfixed,
     ) {
-        gl21::Ortho(
+        self.state.palette.modify(|| gl21::Ortho(
             fixed_to_float(left).into(),
             fixed_to_float(right).into(),
             fixed_to_float(bottom).into(),
             fixed_to_float(top).into(),
             fixed_to_float(near).into(),
             fixed_to_float(far).into(),
-        );
+        ));
     }
     unsafe fn Frustumf(
         &mut self,
@@ -2333,14 +2807,14 @@ impl GLES for GLES1OnGL2<'_> {
         near: GLfloat,
         far: GLfloat,
     ) {
-        gl21::Frustum(
+        self.state.palette.modify(|| gl21::Frustum(
             left.into(),
             right.into(),
             bottom.into(),
             top.into(),
             near.into(),
             far.into(),
-        );
+        ));
     }
     unsafe fn Frustumx(
         &mut self,
@@ -2351,37 +2825,37 @@ impl GLES for GLES1OnGL2<'_> {
         near: GLfixed,
         far: GLfixed,
     ) {
-        gl21::Frustum(
+        self.state.palette.modify(|| gl21::Frustum(
             fixed_to_float(left).into(),
             fixed_to_float(right).into(),
             fixed_to_float(bottom).into(),
             fixed_to_float(top).into(),
             fixed_to_float(near).into(),
             fixed_to_float(far).into(),
-        );
+        ));
     }
     unsafe fn Rotatef(&mut self, angle: GLfloat, x: GLfloat, y: GLfloat, z: GLfloat) {
-        gl21::Rotatef(angle, x, y, z);
+        self.state.palette.modify(|| gl21::Rotatef(angle, x, y, z));
     }
     unsafe fn Rotatex(&mut self, angle: GLfixed, x: GLfixed, y: GLfixed, z: GLfixed) {
-        gl21::Rotatef(
+        self.state.palette.modify(|| gl21::Rotatef(
             fixed_to_float(angle),
             fixed_to_float(x),
             fixed_to_float(y),
             fixed_to_float(z),
-        );
+        ));
     }
     unsafe fn Scalef(&mut self, x: GLfloat, y: GLfloat, z: GLfloat) {
-        gl21::Scalef(x, y, z);
+        self.state.palette.modify(|| gl21::Scalef(x, y, z));
     }
     unsafe fn Scalex(&mut self, x: GLfixed, y: GLfixed, z: GLfixed) {
-        gl21::Scalef(fixed_to_float(x), fixed_to_float(y), fixed_to_float(z));
+        self.state.palette.modify(|| gl21::Scalef(fixed_to_float(x), fixed_to_float(y), fixed_to_float(z)));
     }
     unsafe fn Translatef(&mut self, x: GLfloat, y: GLfloat, z: GLfloat) {
-        gl21::Translatef(x, y, z);
+        self.state.palette.modify(|| gl21::Translatef(x, y, z));
     }
     unsafe fn Translatex(&mut self, x: GLfixed, y: GLfixed, z: GLfixed) {
-        gl21::Translatef(fixed_to_float(x), fixed_to_float(y), fixed_to_float(z));
+        self.state.palette.modify(|| gl21::Translatef(fixed_to_float(x), fixed_to_float(y), fixed_to_float(z)));
     }
 
     // OES_vertex_array_object -> APPLE_vertex_array_object
@@ -2403,6 +2877,7 @@ impl GLES for GLES1OnGL2<'_> {
             if name != 0 {
                 self.state.inactive_byte.remove(&name);
                 self.state.inactive_sizes.remove(&name);
+                self.state.palette.inactive.remove(&name);
             }
         }
     }
@@ -2443,6 +2918,8 @@ impl GLES for GLES1OnGL2<'_> {
         width: GLsizei,
         height: GLsizei,
     ) {
+        #[cfg(windows)]
+        let internalformat = desktop_storage_format(internalformat);
         gl21::RenderbufferStorageEXT(target, internalformat, width, height)
     }
     unsafe fn FramebufferRenderbufferOES(

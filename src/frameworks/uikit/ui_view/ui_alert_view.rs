@@ -557,18 +557,31 @@ pub const CLASSES: ClassExports = objc_classes! {
     // loop/autorelease pool, so take that ownership before crossing into host
     // UI. The delayed delegate callback releases it after dismissal.
     retain(env, this); // UIKit presentation ownership.
-
     let cancel_button = usize::try_from(cancel_index)
         .ok()
         .filter(|&i| i < buttons.len());
     let mut text_fields = Vec::new();
     collect_text_fields(env, this, &mut text_fields);
-    // Progress alerts have no user action. Let the guest dismiss them.
+    // A progress alert has no user action. The guest must keep running
+    // to finish its work and dismiss it. Never synthesize a choice.
     if !is_action_sheet && buttons.is_empty() && text_fields.is_empty() {
         return;
     }
     retain(env, this); // Keep the object alive across the synchronous host bridge.
-    let index = if text_fields.is_empty() {
+    #[cfg(windows)]
+    let replay_ok = text_fields.is_empty() && crate::phase1::acknowledge_news(&title, &message, &buttons);
+    #[cfg(not(windows))]
+    let replay_ok = false;
+    #[cfg(windows)]
+    let exit_to_menu = text_fields.is_empty() && !is_action_sheet
+        && cancel_button == Some(0) && crate::phase1::replay_menu(&title, &message, &buttons);
+    #[cfg(not(windows))]
+    let exit_to_menu = false;
+    let index = if exit_to_menu {
+        Some(1)
+    } else if replay_ok {
+        Some(0)
+    } else if text_fields.is_empty() {
         env.on_parent_stack_in_coroutine(|window, _| {
             window.show_alert(&title, &message, &buttons, cancel_button)
         })

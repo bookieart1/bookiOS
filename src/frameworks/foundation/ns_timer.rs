@@ -48,6 +48,10 @@ pub(crate) fn new_timer(
     repeats: bool,
 ) -> id {
     let ns_interval = ns_interval.max(0.0001);
+    #[cfg(windows)]
+    if crate::phase1::probe("audioFlow") {
+        log!("audioFlow timer target={target:?} selector={selector:?} interval={ns_interval} repeats={repeats}");
+    }
     let rust_interval = Duration::from_secs_f64(ns_interval);
     let due_by = Instant::now().checked_add(rust_interval).unwrap();
 

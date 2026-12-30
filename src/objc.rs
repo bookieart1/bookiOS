@@ -57,6 +57,8 @@ use classes::{
     FakeClass, UnimplementedClass,
 };
 pub(crate) use messages::objc_msgSend;
+#[cfg(windows)]
+pub(crate) use messages::body_accessor;
 use messages::{
     objc_msgSendSuper2, objc_msgSendSuper2_stret, objc_msgSend_stret, MsgSendSignature,
     MsgSendSuperSignature,
@@ -228,6 +230,8 @@ pub struct ObjC {
     /// Per-guest counts for stable fake-class method lookups. Repeating the
     /// same missing service method does not add diagnostic information, but
     /// each distinct class/selector pair must remain independently visible.
+    #[cfg(windows)]
+    rope_cache: [Option<messages::RopeEntry>; 128],
     fake_lookup_counts: HashMap<(Class, SEL), u64>,
 
     /// GuestFunctions for class+selector combos
@@ -259,6 +263,8 @@ impl ObjC {
             method_handles: HashMap::new(),
             method_type_cstrings: HashMap::new(),
             metaclass_classes: HashMap::new(),
+            #[cfg(windows)]
+            rope_cache: [None; 128],
             fake_lookup_counts: HashMap::new(),
             cached_guest_functions: HashMap::new(),
             class_name_cstrings: HashMap::new(),
@@ -770,6 +776,25 @@ mod dev_239_tests {
     }
 
     #[test]
+    fn ns_array_storage_declines_replaced_primitive_accessors() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        for cls in ["_touchHLE_NSArray", "_touchHLE_NSMutableArray"] {
+            let class = env.objc.get_known_class(cls, &mut env.mem);
+            let obj: id = msg![env; class alloc];
+            assert!(has_plain_array_storage(env, obj));
+            for name in ["count", "objectAtIndex:"] {
+                let sel = env.objc.lookup_selector(name).unwrap();
+                let method = &mut env.objc.borrow_mut::<ClassHostObject>(class).methods.get_mut(&sel).unwrap().imp;
+                let saved = std::mem::replace(method, IMP::guest_null());
+                assert!(!has_plain_array_storage(env, obj));
+                env.objc.borrow_mut::<ClassHostObject>(class).methods.get_mut(&sel).unwrap().imp = saved;
+                assert!(has_plain_array_storage(env, obj));
+            }
+            release(env, obj);
+        }
+    }
+
+    #[test]
     fn dev_239_class_is_meta_class_distinguishes_class_objects_and_nil() {
         let mut env = Environment::new_fake_for_test();
         let class = env.objc.get_known_class("NSObject", &mut env.mem);
@@ -834,3 +859,14 @@ mod dev_239_tests {
 
 // Private Foundation arrays can serve enumeration from their backing storage
 // only when both primitive accessors are still local host implementations.
+pub(crate) fn has_plain_array_storage(env: &Environment, object: id) -> bool {
+    let class = ObjC::read_isa(object, &env.mem);
+    let Some(info) = env.objc.get_host_object(class).and_then(|o| o.as_any().downcast_ref::<ClassHostObject>()) else { return false };
+    if info.is_metaclass || !matches!(info.name.as_str(), "_touchHLE_NSArray" | "_touchHLE_NSMutableArray") {
+        return false;
+    }
+    ["count", "objectAtIndex:"].into_iter().all(|name| {
+        env.objc.lookup_selector(name).and_then(|sel| info.methods.get(&sel))
+            .is_some_and(|m| matches!(m.imp, IMP::Host(_)))
+    })
+}

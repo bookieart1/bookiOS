@@ -836,24 +836,38 @@ fn inspect_app_package(
 
 /// Diagnostic ordering only. Keep alternate copies in the normal group.
 const DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS: &[(&str, u64)] = &[
-    ("COMGLUTHOUSAND", 9_554_988),
-    ("COMSYNOPTICALAEROX", 25_854_352),
-    ("COMJONATHANLANISBOOST", 14_795_721),
-    ("COMUPPERCUTGAMESEPOCH", 270_397_902),
-    ("COMWALABERJELLYCAR", 29_654_461),
-    ("COMRAVENOUSGAMESLEAGUEOFEVIL", 13_407_326),
-    ("COMGAMEVILNOM5", 17_148_990),
-    ("CHBITFORGEORBITAL", 7_008_605),
-    ("COMFREEVERSENINJA", 8_297_431),
+    ("COMNEXTFLOOR1MINUTERPG", 5_446_113),
+    ("DECODINSOFTOHCHAMBERS", 85_616_726),
+    ("COMAGHARTASTUDIOPROJECT1112E01", 79_708_737),
+    ("UBI063WW", 116_977_295),
+    ("COMPLAYTONIQAQUABALLER", 2_104_767),
+    ("COMKROMEBOOMERANGBLAST", 38_341_077),
+    ("COMTOPFREEGAMESBIKERACEPAID", 25_388_161),
+    ("ORGBONUSLEVELBLOCKOBANPR", 8_280_574),
+    ("COMMIRAGELABAPPBOOMLAND", 27_027_776),
+    ("COMMAXNICKBOXBATTLEFULL", 23_815_530),
+    ("COMFOURSAKENMEDIABUGHEROES", 56_673_301),
+    ("COMDIGITALPRUNESBUNGEEBALL2PRO", 17_417_984),
+    ("COMXMGSTUDIOCANNONCADETS", 118_444_938),
+    ("COMINMOTIONSOFTWARECATACOMBS", 15_820_425),
+    ("COMTAYASUICATAGUGL", 9_254_685),
+    ("COMCHILLINGOVISHINDO", 16_181_870),
+    ("COMCONTINUITYGAMECONTINUITY2", 19_005_065),
+    ("COMCHILLINGOCONTREJOURHD", 28_519_231),
+    ("COMDTPENTERTAINMENTCRAZYGOLF", 18_010_786),
+    ("7388G87FPSCOMFERNLIGHTNINGCUBE", 28_399_970),
+    ("CWGUNNER", 12_651_229),
+    ("COMMINICLIPGRAVITYGUY", 18_379_560),
+    ("COMDISNEYJELLYCAR3", 24_285_094),
+    ("COMGETSETGAMESMEGAJUMP", 17_902_209),
+    ("COMBACKFLIPSTUDIOSNINJUMP", 11_826_173),
     ("COMBLITWISEPTDELUXEHD", 34_612_387),
-    ("COMBACKABITRAMPS", 11_996_783),
-    ("COMTAPULOUSRRF", 15_193_918),
-    ("COMFFEROBOTO", 59_916_427),
+    ("COMCAZUALGAMEZREDBALLPRO", 3_062_496),
+    ("COMEEENMACHINESCOOPS", 8_633_472),
     ("COMESCALATIONSTUDIOSPLATINUM", 17_264_169),
-    ("COMPANDASTEAMWARS", 19_502_539),
-    ("COMSANDLOTGAMESSUPERSLYDER", 10_017_775),
-    ("COMARMORGAMESSUSHICATPHONE", 41_826_817),
-    ("COMTEOTLSTUDIOSUNMECHANICAL", 182_841_153),
+    ("COMNGMOCOTOPPLE", 19_453_695),
+    ("COMNGMOCOTOPPLE2", 18_473_479),
+    ("COMKONAMIEUOPEWIREWAY", 53_567_378),
 ];
 
 fn sort_picker_apps(apps: &mut [AppInfo], timing: &mut LibraryTiming) {
@@ -2737,12 +2751,11 @@ const QUICK_OPTIONS: &[QuickOption] = &[
     },
     QuickOption {
         label: "Level 3 diagnostic campaign",
-        footer: "Passive provenance is observation-only. The Swordigo choice is an isolated UIDocument availability experiment.",
+        footer: "App default follows your options file. Passive adds logs to every game. Off disables Level 3 logging. FPS works independently.",
         kind: QuickOptionKind::Choice(&[
             ("App default", None),
             ("Off", Some("--diagnostic-campaign=off")),
             ("Passive", Some("--diagnostic-campaign=level3-provenance")),
-            ("Swordigo UIDocument", Some("--diagnostic-campaign=swordigo-uidocument")),
         ]),
         desktop_only: false,
     },
@@ -2773,17 +2786,12 @@ pub(super) fn quick_option_args(values: &[usize]) -> impl Iterator<Item = String
         .filter_map(|(option, &value)| option.arg(value).map(ToOwned::to_owned))
 }
 
-#[cfg(any(target_os = "ios", test))]
-fn comparison_games(_option: &QuickOption) -> &'static [(&'static str, &'static str, &'static str)] {
-    &[]
-}
-
 #[test]
 fn phase29_picker_compatibility_is_automatic() {
     let mut labels = std::collections::HashSet::new();
     let values: Vec<_> = quick_options().map(|option| {
         assert!(labels.insert(option.label));
-        assert!(comparison_games(option).is_empty());
+        assert!(!option.label.contains("Experimental"));
         assert_ne!(option.arg(1), Some("--test-mutable-split"));
         option.default_value()
     }).collect();
@@ -3041,26 +3049,40 @@ mod tests {
     #[test]
     fn development_validation_manifest_is_first_in_exact_alphabetical_order() {
         let campaign = [
-            ("com.glu.thousand", "1000:Find'Em"),
-            ("com.synoptical.aerox", "Aerox"),
-            ("com.jonathanlanis.boost", "Boost 2"),
-            ("com.uppercut-games.epoch", "EPOCH"),
-            ("com.walaber.jellycar", "JellyCar"),
-            ("com.ravenousgames.leagueofevil", "League of Evil"),
-            ("com.gamevil.nom5", "NOM5"),
-            ("ch.bitforge.orbital", "Orbital"),
-            ("com.freeverse.ninja", "Parachute Ninja"),
+            ("com.NextFloor.1MinuteRPG", "1 Minute RPG"),
+            ("de.codinsoft.ohChambers", "100 Chambers"),
+            ("com.aghartastudio.project1112e01", "1112 ep.01"),
+            ("UBI-063-WW", "AC Rearmed"),
+            ("com.playtoniq.aquaballer", "aqua baller"),
+            ("com.krome.BoomerangBlast", "B'Blast"),
+            ("com.topfreegames.bikeracepaid", "BikeRacePro"),
+            ("org.bonuslevel.blockobanpr", "Blockoban"),
+            ("com.mirage-lab.appBoomLand", "Boom Land"),
+            ("com.maxnick.boxbattlefull", "BoxBattle Pro"),
+            ("com.foursakenmedia.bugheroes", "Bug Heroes"),
+            ("com.digitalprunes.BungeeBall2Pro", "Bungee Ball"),
+            ("com.xmgstudio.cannoncadets", "CannonCadet"),
+            ("com.inmotionsoftware.Catacombs", "Catacombs"),
+            ("com.tayasui.catagugl", "CataGugl"),
+            ("com.chillingo.vishindo", "CollisionEffect"),
+            ("com.continuitygame.continuity2", "Continuity 2"),
+            ("com.chillingo.contrejourhd", "Contre Jour"),
+            ("com.dtp-entertainment.crazygolf", "CrazyGolf"),
+            ("7388G87FPS.com.fernLightning.cube", "Cube"),
+            ("CW-Gunner", "CW-Gunner"),
+            ("com.miniclip.gravityguy", "Gravity Guy"),
+            ("com.disney.JellyCar3", "JellyCar 3"),
+            ("com.getsetgames.megajump", "Mega Jump"),
+            ("com.backflipstudios.ninjump", "NinJump"),
             ("com.blitwise.ptdeluxehd", "Pocket Tanks"),
-            ("com.backabit.ramps", "Ramps"),
-            ("com.tapulous.rrf", "Riddim Ribbon"),
-            ("com.FFE.Roboto", "Roboto"),
+            ("com.cazualgamez.RedBallPro", "RedBallPro"),
+            ("com.eeenmachine.scoops", "Scoops"),
             ("com.EscalationStudios.Platinum", "Splode"),
-            ("com.panda.steamwars", "Steam Wars"),
-            ("com.sandlotgames.superslyder", "Super Slyder"),
-            ("com.armorgames.sushicat.phone", "Sushi Cat"),
-            ("com.teotlstudios.unmechanical", "Unmechanical"),
+            ("com.ngmoco.Topple", "Topple"),
+            ("com.ngmoco.Topple2", "Topple 2"),
+            ("com.konami-euope.wireway", "Wire Way"),
         ];
-        assert_eq!(campaign.len(), 18);
+        assert_eq!(campaign.len(), 32);
         assert_eq!(
             DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS.len(),
             campaign.len()

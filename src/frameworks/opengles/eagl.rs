@@ -158,6 +158,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.framework_state.opengles.current_ctx_for_thread(env.current_thread).unwrap_or(nil)
 }
 + (bool)setCurrentContext:(id)context { // EAGLContext*
+    #[cfg(windows)]
+    if crate::phase1::probe("frameAudit") {
+        static SAMPLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+            log!("bind29 thread={} context={context:?} lr={:x}", env.current_thread, env.cpu.regs()[crate::cpu::Cpu::LR]);
+        }
+    }
     retain(env, context);
 
     let current_ctx = env.framework_state.opengles.current_ctx_for_thread(env.current_thread);
@@ -402,6 +409,11 @@ pub const CLASSES: ClassExports = objc_classes! {
             .count_frame(format_args!("EAGLContext {this:?}"));
     }
 
+    env.framework_state.uikit.ui_view.ui_window.first_game_present = true;
+    #[cfg(windows)]
+    {
+        env.framework_state.uikit.ui_view.ui_window.late_rotation = None;
+    }
     let milestone_snapshot = {
         let host = env.objc.borrow_mut::<EAGLContextHostObject>(this);
         host.diagnostic_present_snapshots = host.diagnostic_present_snapshots.saturating_add(1);
@@ -416,6 +428,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         .map(|sample| ("post-input", sample as u16))
         .or_else(|| milestone_snapshot.map(|frame| ("milestone", frame)));
 
+    #[cfg(windows)]
+    if let Some(frame @ (16 | 128)) = milestone_snapshot {
+        if crate::phase1::automated() {
+            crate::frameworks::core_animation::ca_eagl_layer::audit_layers(env,frame);
+        }
+    }
     let fullscreen_layer = find_fullscreen_eagl_layer(env);
 
     // Unclear from documentation if this method requires the context to be
@@ -579,6 +597,10 @@ pub const CLASSES: ClassExports = objc_classes! {
                 read_renderbuffer(gles.as_mut(), pixels_vec)
             }
         };
+        if let Some((reason, sequence)) = diagnostic_snapshot {
+            let (rgb, opaque) = super::layer_sample(&pixels_vec);
+            log!("EAGL composite source reason={reason} sequence={sequence} layer={drawable:?} size={width}x{height} rgb={rgb:08x} opaque={opaque}");
+        }
         present_pixels(env, drawable, pixels_vec, width, height);
     }
 
@@ -752,8 +774,9 @@ unsafe fn read_renderbuffer(gles: &mut dyn GLES, mut pixel_buffer: Vec<u8>) -> (
         .unwrap()
         .checked_mul(4)
         .unwrap();
-    pixel_buffer.clear();
-    pixel_buffer.reserve_exact(size);
+    // Keep the allocation initialized even if the driver declines the read.
+    // Reused storage needs no clearing when dimensions are unchanged.
+    pixel_buffer.resize(size, 0);
     let before = Instant::now();
     gles.ReadPixels(
         0,
@@ -771,7 +794,12 @@ unsafe fn read_renderbuffer(gles: &mut dyn GLES, mut pixel_buffer: Vec<u8>) -> (
         height,
         Instant::now().saturating_duration_since(before)
     );
-    pixel_buffer.set_len(size);
+    #[cfg(windows)]
+    crate::phase1::sample_layer(&pixel_buffer, width_u32, height_u32);
+    #[cfg(windows)]
+    if (width_u32,height_u32) == (480,320) {
+        crate::phase1::cordy_ram(&pixel_buffer);
+    }
 
     // Clean up the framebuffer object since we no longer need it.
     gles.DeleteFramebuffersOES(1, &src_framebuffer);
@@ -954,6 +982,10 @@ unsafe fn present_renderbuffer(env: &mut Environment, _context: id) {
         let nonzero = sample.iter().filter(|&&byte| byte != 0).count() as u32;
         frame_signature = Some((signature, nonzero));
     }
+    #[cfg(windows)]
+    crate::phase1::edge(gles,(0,0,render_width as _,render_height as _),true);
+    #[cfg(windows)]
+    crate::phase1::cordy_probe(gles,"source",0,(0,0,render_width as _,render_height as _));
     gles.CopyTexSubImage2D(
         gles11::TEXTURE_2D,
         0,
@@ -1139,7 +1171,7 @@ unsafe fn present_renderbuffer(env: &mut Environment, _context: id) {
 
     // SDL2's documentation warns 0 should be bound to the draw framebuffer
     // when swapping the window, so this is the perfect moment.
-    env.window.as_mut().unwrap().swap_window();
+    env.window.as_mut().unwrap().swap_game_frame(true);
 
     let mut gles_boxed = gles_ctx.make_current(env.window.as_mut().unwrap());
     let gles = gles_boxed.as_mut();

@@ -25,6 +25,6 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     path: "/System/Library/Frameworks/CFNetwork.framework/CFNetwork",
     aliases: &[],
     class_exports: &[cf_host::CLASSES],
-    constant_exports: &[cf_http_message::CONSTANTS, ERROR_CONSTANTS],
+    constant_exports: &[cf_http_message::CONSTANTS, cf_host::PROXY_CONSTANTS, ERROR_CONSTANTS],
     function_exports: &[cf_host::FUNCTIONS, cf_http_message::FUNCTIONS],
 };

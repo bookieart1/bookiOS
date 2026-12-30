@@ -40,7 +40,6 @@ impl HostObject for NSURLHostObject {}
 /// Borrowed for the lifetime of the URL. Retain the unresolved spelling
 /// separately when the existing NSURL implementation resolves a base.
 pub(crate) fn url_string(env: &mut Environment, url: id) -> id {
-    use std::fmt::Write;
     if url == nil {
         return nil;
     }
@@ -57,7 +56,17 @@ pub(crate) fn url_string(env: &mut Environment, url: id) -> id {
     };
     // Only path-based constructors need serialization. Never reinterpret
     // literal percent signs in a file name as pre-existing escapes.
-    let path = to_rust_string(env, path);
+    let result = serialized_file_path(&to_rust_string(env, path), directory);
+    let value = from_rust_string(env, result);
+    let NSURLHostObject::FileURL { spelling, .. } = env.objc.borrow_mut(url) else {
+        unreachable!()
+    };
+    *spelling = value;
+    value
+}
+
+fn serialized_file_path(path: &str, directory: bool) -> String {
+    use std::fmt::Write;
     let mut result = if path.starts_with('/') { "file://".to_owned() } else { String::new() };
     for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,=:@".contains(&byte) {
@@ -69,12 +78,7 @@ pub(crate) fn url_string(env: &mut Environment, url: id) -> id {
     if directory && !result.ends_with('/') {
         result.push('/');
     }
-    let value = from_rust_string(env, result);
-    let NSURLHostObject::FileURL { spelling, .. } = env.objc.borrow_mut(url) else {
-        unreachable!()
-    };
-    *spelling = value;
-    value
+    result
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -208,27 +212,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // TODO: Keep the relative part and the base separate, for -baseURL,
     // -relativeString and -description. This stores the resolved URL.
-    let base = match *env.objc.borrow(base_url) {
-        NSURLHostObject::FileURL { ns_string, ref working_directory, .. } => {
-            let working_directory = working_directory.as_str().to_string();
-            let path = to_rust_string(env, ns_string);
-            if path.starts_with('/') {
-                format!("file://{}", path)
-            } else {
-                let path = path.trim_start_matches("./");
-                format!("file://{}/{}", working_directory, path)
-            }
-        },
-        NSURLHostObject::OtherURL { ns_string, .. } => {
-            to_rust_string(env, ns_string).to_string()
-        },
-    };
+    let base_string: id = msg![env; base_url absoluteString];
+    let base = to_rust_string(env, base_string).into_owned();
     let reference = to_rust_string(env, url);
     let resolved = resolve_url_reference(&base, &reference);
     let spelling: id = msg![env; url copy];
-    let host_object = match resolved.strip_prefix("file://") {
-        Some(path) if !path.contains(['?', '#']) => {
-            let ns_string = from_rust_string(env, path.to_string());
+    let host_object = match file_url_to_path(&resolved) {
+        Some(path) => {
+            let ns_string = from_rust_string(env, path);
             NSURLHostObject::FileURL {
                 ns_string,
                 spelling,
@@ -279,6 +270,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, host)
 }
 
+- (id)port {
+    let NSURLHostObject::OtherURL { ns_string, .. } = *env.objc.borrow(this) else {
+        return nil;
+    };
+    let Some(port) = url_port(&to_rust_string(env, ns_string)) else { return nil; };
+    msg_class![env; NSNumber numberWithUnsignedInt:port]
+}
+
 - (id)scheme {
     let url = match *env.objc.borrow(this) {
         NSURLHostObject::FileURL { .. } => return get_static_str(env, "file"),
@@ -317,8 +316,20 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)absoluteString {
     match *env.objc.borrow(this) {
-        // FIXME: don't assume URL is already absolute
-        NSURLHostObject::FileURL { ns_string, .. } => ns_string,
+        NSURLHostObject::FileURL { ns_string, spelling, directory, .. } => {
+            // A relative spelling belongs to CFURLGetString. Serialize the
+            // resolved path for absoluteString without changing that spelling.
+            if !to_rust_string(env, ns_string).starts_with('/') {
+                let resolved: id = msg![env; this absoluteURL];
+                return url_string(env, resolved);
+            }
+            if spelling == nil || to_rust_string(env, spelling).starts_with("file:") {
+                return url_string(env, this);
+            }
+            let text = serialized_file_path(&to_rust_string(env, ns_string), directory);
+            let result = from_rust_string(env, text);
+            autorelease(env, result)
+        },
         NSURLHostObject::OtherURL { ns_string, .. } => {
             // Non-file URLs include custom schemes, relative references and
             // occasionally an empty string. They are still valid NSURL
@@ -339,7 +350,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     let file_info = file_info.map(|(base, directory)| {
         (base, directory, to_rust_string(env, value).starts_with('/'))
     });
-    let value = if file_info.is_some() { url_string(env, this) } else { value };
+    let value = match file_info.as_ref() {
+        Some((_, _, true)) => msg![env; this absoluteString],
+        Some(_) => url_string(env, this),
+        None => value,
+    };
     let Some(text) = standardized_url(&to_rust_string(env, value)) else {
         return nil;
     };
@@ -546,6 +561,15 @@ fn url_host(url: &str) -> Option<String> {
         host_and_port
     };
     percent_decode_utf8(encoded_host)
+}
+
+fn url_port(url: &str) -> Option<u32> {
+    // Validate the host using the same authority rules as -host. A scheme's
+    // implicit default port is not part of the URL.
+    url_host(url)?;
+    let authority = split_url(url).1?.rsplit('@').next()?;
+    let (_, port) = authority.rsplit_once(':')?;
+    port.parse().ok()
 }
 
 fn url_scheme(url: &str) -> Option<String> {
@@ -760,7 +784,7 @@ fn resolve_url_reference(base: &str, reference: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_url_reference, url_host, url_path, url_query, url_scheme};
+    use super::{resolve_url_reference, url_host, url_path, url_port, url_query, url_scheme};
     use crate::frameworks::foundation::ns_string::{from_rust_string, to_rust_string};
     use crate::objc::{id, msg, msg_class};
     use crate::Environment;
@@ -820,6 +844,8 @@ mod tests {
             env.objc.borrow(normalized) else { panic!() };
         assert!(*directory);
         assert_eq!(working_directory.as_str(), "/saved");
+        let text: id = msg![env; normalized absoluteString];
+        assert_eq!(to_rust_string(env, text), "file:///saved/x%20y/");
         let resolved: id = msg![env; normalized absoluteURL];
         let same: id = msg![env; resolved absoluteURL];
         assert_eq!(same, resolved);
@@ -861,6 +887,32 @@ mod tests {
         let absolute: id = msg![env; appended absoluteString];
 
         assert_eq!(to_rust_string(env, absolute), "https://example.com/base/child");
+    }
+
+    #[test]
+    fn phase28_file_address_preserves_local_path_and_original_reference() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let name = super::get_static_str(env, "/tmp/100% files");
+        let base: id = msg_class![env; NSURL fileURLWithPath:name isDirectory:true];
+        let suffix = super::get_static_str(env, "local%20data.csv");
+        let child: id = msg_class![env; NSURL URLWithString:suffix relativeToURL:base];
+        let path: id = msg![env; child path];
+        let absolute: id = msg![env; child absoluteString];
+        let spelling = super::url_string(env, child);
+        assert_eq!(to_rust_string(env, path), "/tmp/100% files/local data.csv");
+        assert_eq!(to_rust_string(env, absolute), "file:///tmp/100%25%20files/local%20data.csv");
+        assert_eq!(to_rust_string(env, spelling), "local%20data.csv");
+        let normalized: id = msg![env; child standardizedURL];
+        let normalized_path: id = msg![env; normalized path];
+        assert_eq!(to_rust_string(env, normalized_path), to_rust_string(env, path));
+        let round_trip: id = msg_class![env; NSURL URLWithString:absolute];
+        let decoded: id = msg![env; round_trip path];
+        assert_eq!(to_rust_string(env, decoded), to_rust_string(env, path));
+        () = msg![env; pool drain];
+        env.mem.free(stack);
     }
 
     #[test]
@@ -915,6 +967,16 @@ mod tests {
                 "{reference}"
             );
         }
+    }
+
+    #[test]
+    fn test_url_port() {
+        assert_eq!(url_port("http://user:123@localhost:8080/a:42"), Some(8080));
+        assert_eq!(url_port("https://[2001:db8::1]:443/"), Some(443));
+        assert_eq!(url_port("https://[2001:db8::1]/"), None);
+        assert_eq!(url_port("https://user:123@example.org/?p=:80"), None);
+        assert_eq!(url_port("http://example.org:bad/"), None);
+        assert_eq!(url_port("/relative:42"), None);
     }
 
     #[test]

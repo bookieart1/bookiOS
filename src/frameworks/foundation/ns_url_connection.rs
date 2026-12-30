@@ -353,6 +353,15 @@ pub(crate) fn make_url_error_for_url(env: &mut Environment, url: id, code: NSURL
     msg_class![env; NSError errorWithDomain:domain code:code userInfo:user_info]
 }
 
+// Windows manual experiment. The Unity delegate assumes every response is
+// HTTP. Test its data-only path after a successful read of this bundled file.
+// Never change response class identity, HTTP status or failed request handling.
+#[cfg(any(windows, test))]
+fn cordy_listing_trial(enabled: bool, delegate: Option<&str>, path: &str, length: usize) -> bool {
+    enabled && delegate == Some("ConnectionDelegate") && length == 714
+        && path == "/var/mobile/Applications/00000000-0000-0000-0000-000000000000/cordy.app/Data/Raw/listing.csv"
+}
+
 fn make_file_response(env: &mut Environment, url: id, expected_content_length: NSInteger) -> id {
     let absolute_string: id = msg![env; url absoluteString];
     let absolute_string = ns_string::to_rust_string(env, absolute_string);
@@ -523,17 +532,34 @@ fn run_local_file_connection(env: &mut Environment, connection: id) {
     let length: NSUInteger = msg![env; data length];
     let expected_length = NSInteger::try_from(length).unwrap_or(-1);
     let response = make_file_response(env, url, expected_length);
+    #[cfg(windows)]
+    let data_only = if crate::phase1::cordy_local() {
+        let delegate = env.objc.borrow::<NSURLConnectionHostObject>(connection).delegate;
+        let path: id = msg![env; url path];
+        let path = (path != nil).then(|| ns_string::to_rust_string(env, path).into_owned());
+        delegate != nil && cordy_listing_trial(
+            true, env.objc.try_get_class_name(crate::objc::ObjC::read_isa(delegate, &env.mem)),
+            path.as_deref().unwrap_or_default(), length as usize,
+        )
+    } else { false };
+    #[cfg(not(windows))]
+    let data_only = false;
 
     if let Some((delegate, selector)) =
         delegate_if_responds(env, connection, "connection:didReceiveResponse:")
     {
-        () = msg_send(env, (delegate, selector, connection, response));
+        if data_only {
+            log!("Cordy trial: local listing read, data-only delivery");
+        } else {
+            () = msg_send(env, (delegate, selector, connection, response));
+        }
     }
     if connection_is_running(env, connection) {
         if let Some((delegate, selector)) =
             delegate_if_responds(env, connection, "connection:didReceiveData:")
         {
             () = msg_send(env, (delegate, selector, connection, data));
+            if data_only { log!("Cordy trial: data callback returned"); }
         }
     }
 
@@ -550,6 +576,7 @@ fn run_local_file_connection(env: &mut Environment, connection: id) {
             .register_host_selector("connectionDidFinishLoading:".to_string(), &mut env.mem);
         if msg![env; delegate respondsToSelector:selector] {
             () = msg_send(env, (delegate, selector, connection));
+            if data_only { log!("Cordy trial: finish callback returned"); }
         }
     }
     release_finished_delegate(env, connection);
@@ -576,6 +603,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phase28_cordy_listing_trial_is_scoped() {
+        let path = "/var/mobile/Applications/00000000-0000-0000-0000-000000000000/cordy.app/Data/Raw/listing.csv";
+        let owner = Some("ConnectionDelegate");
+        assert!(cordy_listing_trial(true, owner, path, 714));
+        assert!(!cordy_listing_trial(false, owner, path, 714));
+        assert!(!cordy_listing_trial(true, None, path, 714));
+        assert!(!cordy_listing_trial(true, Some("Other"), path, 714));
+        assert!(!cordy_listing_trial(true, owner, path, 0));
+        assert!(!cordy_listing_trial(true, owner, "/tmp/listing.csv", 714));
+        assert!(!cordy_listing_trial(true, owner, "https://example.invalid/listing.csv", 714));
+    }
+
+    #[test]
     fn phase28_http_type_check_preserves_local_identity_and_offline_failure() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let stack = env.mem.alloc(0x10000);
@@ -592,6 +632,11 @@ mod tests {
         let local: bool = msg![env; response isKindOfClass:base];
         let remote: bool = msg![env; response isKindOfClass:http];
         assert!(local && !remote);
+        let address: id = msg![env; response URL];
+        let absolute: id = msg![env; address absoluteString];
+        let decoded: id = msg![env; address path];
+        assert_eq!(ns_string::to_rust_string(env, absolute), "file:///tmp/item.txt");
+        assert_eq!(ns_string::to_rust_string(env, decoded), "/tmp/item.txt");
         let url = ns_string::get_static_str(env, "https://example.invalid/");
         let url: id = msg_class![env; NSURL URLWithString:url];
         let req: id = msg_class![env; NSURLRequest requestWithURL:url];

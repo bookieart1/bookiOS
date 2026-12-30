@@ -599,6 +599,23 @@ fn substitute_classes(
     Some((class_host_object, metaclass_host_object))
 }
 
+// When OpenFeint is substituted, its global settings object is never
+// initialized. The offline service can still ask for the local app version.
+fn offline_version(version: &str) -> String {
+    let mut parts = version.split('.').map(|part| {
+        let digits = part.trim_start().bytes().take_while(u8::is_ascii_digit).count();
+        part.trim_start()[..digits].parse::<i32>().unwrap_or(0)
+    });
+    format!("{:04}.{:02}.{:02}", parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+}
+
+const LOCAL_VERSION: fn(&mut Environment, id, SEL) -> id = |env, _, _| {
+    let version = offline_version(env.bundle.bundle_version_optional().unwrap_or(""));
+    let value = crate::frameworks::foundation::ns_string::from_rust_string(env, version);
+    super::autorelease(env, value)
+};
+
 fn should_substitute_class(name: &str, allow_guest_openfeint: bool) -> bool {
     name.starts_with("AdMob")
         || name.starts_with("GAD") // Google Mobile Ads
@@ -818,6 +835,8 @@ impl ObjC {
         mem: &mut Mem,
         allow_guest_openfeint: bool,
     ) {
+        #[cfg(windows)]
+        self.rope_cache.fill(None);
         let Some(list) = bin.get_section("__objc_classlist") else {
             return;
         };
@@ -856,6 +875,24 @@ impl ObjC {
             };
 
             self.classes.insert(name.to_string(), class);
+        }
+
+        // Only replace a declared object-returning class method. Leave
+        // original SDK initialization and unrelated offline services alone.
+        if let (Some(&sdk), Some(&service), Some(selector)) = (
+            self.classes.get("OpenFeint"),
+            self.classes.get("OFOfflineService"),
+            self.lookup_selector("getFormattedAppVersion"),
+        ) {
+            if self.is_fake_class(sdk) && !self.is_fake_class(service) {
+                let meta = Self::read_isa(service, mem);
+                let methods = &mut self.borrow_mut::<ClassHostObject>(meta).methods;
+                if let Some(method) = methods.get_mut(&selector) {
+                    if method.types == "@8@0:4" {
+                        method.imp = IMP::Host(&LOCAL_VERSION);
+                    }
+                }
+            }
         }
 
         let mut queue = VecDeque::<Class>::new();
@@ -1056,6 +1093,8 @@ impl ObjC {
     /// For use by [crate::dyld]: register all the categories from the
     /// application binary.
     pub fn register_bin_categories(&mut self, bin: &MachO, mem: &mut Mem) {
+        #[cfg(windows)]
+        self.rope_cache.fill(None);
         let Some(list) = bin.get_section("__objc_catlist") else {
             return;
         };
@@ -1299,6 +1338,14 @@ fn shift_ivar_offset_words(ivars: &HashMap<String, IVar>, diff: GuestUSize, mem:
 #[cfg(test)]
 mod dev_244_tests {
     use super::*;
+
+    #[test]
+    fn openfeint_offline_version_uses_local_bundle_components() {
+        assert_eq!(offline_version("1.6.1"), "0001.06.01");
+        assert_eq!(offline_version("13"), "0013.00.00");
+        assert_eq!(offline_version("2.101b.5.9"), "0002.101.05");
+        assert_eq!(offline_version(""), "0000.00.00");
+    }
 
     #[test]
     fn openfeint_substitution_can_be_bypassed_without_affecting_other_sdk_fakes() {
@@ -1658,6 +1705,8 @@ pub(super) fn class_addMethod(
         imp,
     });
     guest_method_signatures.insert(name, types_copy);
+    #[cfg(windows)]
+    env.objc.rope_cache.fill(None);
     true
 }
 
@@ -1764,6 +1813,8 @@ pub(super) fn method_setImplementation(
     method: MutPtr<method_t>,
     new_imp: GuestIMP,
 ) -> GuestIMP {
+        #[cfg(windows)]
+        env.objc.rope_cache.fill(None);
     if method.is_null() {
         return GuestIMP::from_addr_with_thumb_bit(0);
     }

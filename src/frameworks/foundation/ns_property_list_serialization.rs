@@ -43,6 +43,16 @@ pub const CLASSES: ClassExports = objc_classes! {
                 errorDescription:(MutPtr<id>)error_string { // NSString **
     clear_error_description(env, error_string);
 
+    // Reject the entire invalid graph before building any output. In
+    // particular, array/dictionary writeToFile: must leave old data intact.
+    if let Err(reason) = validate_property_list_graph(env, plist, &mut HashSet::new()) {
+        env.diagnostic_property_list_rejection(plist);
+        if !error_string.is_null() {
+            let message = ns_string::from_rust_string(env, reason);
+            env.mem.write(error_string, message);
+        }
+        return nil;
+    }
     let value = serialize_plist(env, plist);
     log_dbg!("dataFromPropertyList value {:?}", value);
     let mut buf = Vec::new();
@@ -82,6 +92,15 @@ pub const CLASSES: ClassExports = objc_classes! {
                     format:(MutPtr<NSPropertyListFormat>)format
           errorDescription:(MutPtr<id>)error_string { // NSString **
     clear_error_description(env, error_string);
+    if data == nil {
+        // Missing input is outside the documented data contract. Do not
+        // invent a valid save or write an unknown format to the caller.
+        if !error_string.is_null() {
+            let error = ns_string::from_rust_string(env, "No property-list data supplied".to_owned());
+            env.mem.write(error_string, error);
+        }
+        return nil;
+    }
     let slice = ns_data::to_rust_slice(env, data);
 
     if let Ok(root) = Value::from_reader_xml(Cursor::new(slice)) {
@@ -467,6 +486,35 @@ mod tests {
     use crate::mem::guest_size_of;
 
     #[test]
+    fn plist_invalid_leaf_returns_error_without_mutating_array() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let array: id = msg_class![env; NSMutableArray new];
+        let leaf: id = msg_class![env; NSObject new];
+        () = msg![env; array addObject:leaf];
+        let error: MutPtr<id> = env.mem.alloc(guest_size_of::<id>()).cast();
+        for out in [error, MutPtr::null()] {
+            let data: id = msg_class![env; NSPropertyListSerialization
+                dataFromPropertyList:array format:NSPropertyListBinaryFormat_v1_0
+                errorDescription:out];
+            assert_eq!(data, nil);
+            let item: id = msg![env; array objectAtIndex:0u32];
+            assert_eq!(item, leaf);
+        }
+        let message = env.mem.read(error);
+        () = msg![env; pool drain];
+        assert!(ns_string::to_rust_string(env, message).contains("NSObject"));
+        release(env, message);
+        release(env, array);
+        release(env, leaf);
+        env.mem.free(error.cast());
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
     fn plist_dates_round_trip_across_apple_epoch() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let stack = env.mem.alloc(0x10000);
@@ -515,6 +563,30 @@ mod tests {
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(err.cast());
         env.mem.free(format.cast());
+        env.mem.free(stack);
+    }
+
+    #[test]
+    fn phase28_missing_property_list_preserves_format_by_default() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let err = env.mem.alloc_and_write(nil);
+        let format = env.mem.alloc_and_write(0xaaaau32);
+        for slot in [err, MutPtr::null()] {
+            let result: id = msg_class![env; NSPropertyListSerialization propertyListFromData:nil
+                mutabilityOption:NSPropertyListMutableContainers format:format errorDescription:slot];
+            assert_eq!(result, nil);
+            assert_eq!(env.mem.read(format), 0xaaaa);
+        }
+        let error = env.mem.read(err);
+        assert_ne!(error, nil);
+        release(env, error);
+        () = msg![env; pool drain];
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(format.cast());
+        env.mem.free(err.cast());
         env.mem.free(stack);
     }
 
@@ -627,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn phase28_saved_array_nested_mutation_is_opt_in_and_local_to_load() {
+    fn phase28_mutable_file_loads_support_nested_writes_by_default() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let host_root = std::env::temp_dir().join(format!(
             "phase28-array-{}-{:?}-{}", std::process::id(), std::thread::current().id(),
@@ -646,21 +718,52 @@ mod tests {
         let bytes = b"<plist version=\"1.0\"><array><dict><key>value</key><string>old</string></dict></array></plist>";
         env.fs.write(GuestPath::new(name), bytes).unwrap();
         let dictionary: id = msg_class![env; NSMutableDictionary class];
-        for enabled in [false, true, false] {
-            env.options.test_array_file = enabled;
+        for _ in 0..2 {
             let list: id = msg_class![env; NSMutableArray arrayWithContentsOfFile:path];
             let child: id = msg![env; list objectAtIndex:0u32];
             let mutable: bool = msg![env; child isKindOfClass:dictionary];
-            assert_eq!(mutable, enabled);
+            assert!(mutable);
             let value: id = msg![env; child objectForKey:key];
             assert_eq!(ns_string::to_rust_string(env, value), "old");
-            if enabled {
-                () = msg![env; child setObject:marked forKey:key];
-                let read: id = msg![env; child objectForKey:key];
-                assert_eq!(read, marked);
-            }
+            () = msg![env; child setObject:marked forKey:key];
+            let read: id = msg![env; child objectForKey:key];
+            assert_eq!(read, marked);
+            let url: id = msg_class![env; NSURL fileURLWithPath:path];
+            let second: id = msg_class![env; NSMutableArray alloc];
+            let second: id = msg![env; second initWithContentsOfURL:url];
+            let nested: id = msg![env; second objectAtIndex:0u32];
+            () = msg![env; nested setObject:marked forKey:key];
+            let read: id = msg![env; nested objectForKey:key];
+            assert_eq!(read, marked);
+            release(env, second);
             let frozen: id = msg_class![env; NSArray arrayWithContentsOfFile:path];
             let child: id = msg![env; frozen objectAtIndex:0u32];
+            let mutable: bool = msg![env; child isKindOfClass:dictionary];
+            assert!(!mutable);
+        }
+        let bytes = b"<plist version=\"1.0\"><dict><key>value</key><dict><key>value</key><string>old</string></dict></dict></plist>";
+        env.fs.write(GuestPath::new(name), bytes).unwrap();
+        let dictionary: id = msg_class![env; NSMutableDictionary class];
+        for _ in 0..2 {
+            let list: id = msg_class![env; NSMutableDictionary dictionaryWithContentsOfFile:path];
+            let child: id = msg![env; list objectForKey:key];
+            let mutable: bool = msg![env; child isKindOfClass:dictionary];
+            assert!(mutable);
+            let value: id = msg![env; child objectForKey:key];
+            assert_eq!(ns_string::to_rust_string(env, value), "old");
+            () = msg![env; child setObject:marked forKey:key];
+            let read: id = msg![env; child objectForKey:key];
+            assert_eq!(read, marked);
+            let url: id = msg_class![env; NSURL fileURLWithPath:path];
+            let root: id = msg_class![env; NSMutableDictionary alloc];
+            let root: id = msg![env; root initWithContentsOfURL:url];
+            let nested: id = msg![env; root objectForKey:key];
+            () = msg![env; nested setObject:marked forKey:key];
+            let read: id = msg![env; nested objectForKey:key];
+            assert_eq!(read, marked);
+            release(env, root);
+            let frozen: id = msg_class![env; NSDictionary dictionaryWithContentsOfFile:path];
+            let child: id = msg![env; frozen objectForKey:key];
             let mutable: bool = msg![env; child isKindOfClass:dictionary];
             assert!(!mutable);
         }
@@ -701,6 +804,17 @@ mod tests {
         env.fs.create_dir_all(directory).unwrap();
         let path = GuestPath::new("/Library/Preferences/rfq-test.plist");
         env.fs.write(path, &bytes).unwrap();
+
+        let file = ns_string::get_static_str(env, "/Library/Preferences/rfq-test.plist");
+        let url: id = msg_class![env; NSURL fileURLWithPath:file];
+        let from_url: id = msg_class![env; NSMutableDictionary alloc];
+        let from_url: id = msg![env; from_url initWithContentsOfURL:url];
+        assert_ne!(from_url, nil);
+        let nested: id = msg![env; from_url objectForKey:child_key];
+        () = msg![env; nested setValue:changed_value forKey:value_key];
+        let observed: id = msg![env; nested objectForKey:value_key];
+        assert_eq!(observed, changed_value);
+        release(env, from_url);
 
         let loaded = deserialize_plist_from_file_with_mutability(
             env,
