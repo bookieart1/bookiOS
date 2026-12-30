@@ -533,6 +533,7 @@ fn run_app(
             std::env::consts::OS, options.initial_orientation, options.scale_hack,
             options.limited_npot, options.force_composition);
         echo!("display-trace compatibility {}", options.compatibility_summary());
+        echo!("display-trace launch-storage {}", fs.launch_storage());
     }
     // Isolated replay discriminator for relative paths. No host chdir,
     // rewritten paths or fallback when a file is absent.

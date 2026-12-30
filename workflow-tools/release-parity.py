@@ -151,6 +151,8 @@ def audit(ref):
     checks['Compare submitted and uploaded pixels on both hosts']='EAGL composite source' in eagl and 'EAGL composite upload' in comp and 'super::layer_sample(&pixels_vec)' in eagl and 'opengles::layer_sample(pixels)' in comp
     checks['Layer snapshots retain dimensions without copying frame data']='.layout_snapshot()' in source('frameworks/core_animation/animation') and 'self.presented_pixels.take()' in source('frameworks/core_animation/ca_layer')
     entry=source('lib')
+    storage=source('fs').partition('fn launch_storage(')[2].partition('/// Get the absolute path')[0]
+    checks['Launch storage counts before guest startup']=0<entry.find('display-trace launch-storage {}')<entry.find('let environment_started') and all(t in storage for t in ('preferences=', 'documents=', 'library_other=', 'caches=', 'self.lookup_node(self.home_directory())')) and 'std::fs' not in storage and 'fn launch_storage_counts_only_mounted_save_areas' in source('fs')
     checks['Full hosted revision linked']='option_env!("GITHUB_SHA")' in entry and 'iDared source revision {}' in entry
     checks['Report effective settings after launch arguments']=entry.find('options.compatibility_summary()')>entry.rfind('for option_arg in &option_args')>entry.find('let user_options_path')>0 and 'self.test_mounted_layout, self.test_move_callbacks, self.trial_texture_limit' in options
     if subprocess.run(['git','-C',repo,'cat-file','-e',ref+':src/phase1.rs'],stderr=subprocess.DEVNULL).returncode==0:

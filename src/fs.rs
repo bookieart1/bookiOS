@@ -806,6 +806,30 @@ impl Fs {
         &self.home_directory
     }
 
+    /// Launch metadata only. Count the mounted entries without touching disk,
+    /// reading private values, or confusing bundled resources with saves.
+    pub(crate) fn launch_storage(&self) -> String {
+        let Some(FsNode::Directory { children, .. }) = self.lookup_node(self.home_directory()) else {
+            return "unavailable".into();
+        };
+        fn entries(node: Option<&FsNode>) -> String {
+            match node {
+                Some(FsNode::Directory { children, .. }) => children.len().to_string(),
+                _ => "unknown".into(),
+            }
+        }
+        let docs = entries(children.get("Documents"));
+        let Some(FsNode::Directory { children: library, .. }) = children.get("Library") else {
+            return format!("documents={docs} preferences=unknown caches=unknown library_other=unknown");
+        };
+        let prefs = entries(library.get("Preferences"));
+        let caches = entries(library.get("Caches"));
+        let other = library.len()
+            - usize::from(library.contains_key("Preferences"))
+            - usize::from(library.contains_key("Caches"));
+        format!("documents={docs} preferences={prefs} caches={caches} library_other={other}")
+    }
+
     /// Get the absolute path of the current working directory. The resulting
     /// path may be invalid if the directory was moved or deleted.
     pub fn working_directory(&self) -> &GuestPath {
@@ -1393,6 +1417,27 @@ impl Fs {
         );
         Ok(())
     }
+}
+
+#[test]
+fn launch_storage_counts_only_mounted_save_areas() {
+    let mut fs = Fs::new_fake_fs();
+    fs.working_directory = GuestPathBuf::from("/".to_owned());
+    fs.home_directory = GuestPathBuf::from("/app".to_owned());
+    assert_eq!(fs.launch_storage(), "unavailable");
+    let mount = |library| FsNode::dir().with_child("app", FsNode::dir()
+        .with_child("private.app", FsNode::dir())
+        .with_child("tmp", FsNode::dir())
+        .with_child("Documents", FsNode::dir())
+        .with_child("Library", library));
+    fs.root = mount(FsNode::dir());
+    assert_eq!(fs.launch_storage(), "documents=0 preferences=unknown caches=unknown library_other=0");
+    fs.root = mount(FsNode::dir()
+        .with_child("Preferences", FsNode::dir()
+            .with_child("private.plist", FsNode::resource_file("never read".into())))
+        .with_child("Caches", FsNode::dir())
+        .with_child("Other", FsNode::dir()));
+    assert_eq!(fs.launch_storage(), "documents=0 preferences=1 caches=0 library_other=1");
 }
 
 #[test]
