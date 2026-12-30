@@ -40,7 +40,7 @@ def validate(data,defaults,commit,run,version,resources,face_files):
   if version=='2.62':
    check(b'guest_quanta=' in exe,'missing scheduler measurement')
    check(b'drained_pending=' in exe,'missing refill counters')
-   for marker in [b'EAGL composite source',b'EAGL composite upload',b'icons-released',b'model-ready',b'controller-ready',b'first-visible',b'display-trace compatibility',b'display-trace resolved',b'display-trace launch-storage',b'display-trace graphics palette=',b'desktop_trials=',b'gl_ignore=',b'clear_stack=',b'renderer_request=',b'locale_override=',b'began-rejected-exclusive',b'icon-source-ready',b'termination-error',b'termination-timeout',b'game-output route=',b'game-audio starts=',b'game-audio-end starts=',b'game-pacing-end process_ms=']:
+   for marker in [b'EAGL composite source',b'EAGL composite upload',b'icons-released',b'model-ready',b'controller-ready',b'first-visible',b'display-trace compatibility',b'display-trace resolved',b'display-trace launch-storage',b'display-trace color-target',b'display-trace graphics palette=',b'desktop_trials=',b'gl_ignore=',b'clear_stack=',b'renderer_request=',b'locale_override=',b'began-rejected-exclusive',b'icon-source-ready',b'termination-error',b'termination-timeout',b'game-output route=',b'game-audio starts=',b'game-audio-end starts=',b'game-pacing-end process_ms=']:
     check(marker in exe,'review feature presence '+marker.decode())
   return dict(version=version,source=commit,run=run,ipa=sha256(data).hexdigest(),binary=sha256(exe).hexdigest(),defaults=sha256(defaults).hexdigest())
 if __name__=='__main__':

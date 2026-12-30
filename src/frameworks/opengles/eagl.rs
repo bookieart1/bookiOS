@@ -455,6 +455,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         let framebuffer_status = unsafe {
             gles.CheckFramebufferStatusOES(gles11::FRAMEBUFFER_OES)
         };
+        if env.options.display_trace && framebuffer_status == gles11::FRAMEBUFFER_COMPLETE_OES {
+            let attachment = unsafe { color_target(gles.as_mut(), framebuffer) };
+            echo!("display-trace color-target reason={reason} sample={snapshot} framebuffer={framebuffer} attachment={attachment:?} presented={renderbuffer}");
+        }
         let texture_2d = unsafe { get_int(gles.as_mut(), gles11::TEXTURE_BINDING_2D) };
         let matrix_mode = unsafe { get_int(gles.as_mut(), gles11::MATRIX_MODE) };
         let scissor_enabled = unsafe { gles.IsEnabled(gles11::SCISSOR_TEST) } != gles11::FALSE;
@@ -687,6 +691,28 @@ unsafe fn get_bool(gles: &mut dyn GLES, pname: GLenum) -> bool {
     gles.GetBooleanv(pname, &mut value);
     value != gles11::FALSE
 }
+// Sample only complete named framebuffers. A texture with the same numeric
+// name as a renderbuffer does not identify the same image.
+unsafe fn color_target(gles: &mut dyn GLES, framebuffer: GLint) -> Option<(GLenum, GLuint)> {
+    if framebuffer == 0 {
+        return None;
+    }
+    let mut kind = 0;
+    gles.GetFramebufferAttachmentParameterivOES(
+        gles11::FRAMEBUFFER_OES, gles11::COLOR_ATTACHMENT0_OES,
+        gles11::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE_OES, &mut kind,
+    );
+    if kind == 0 {
+        return None;
+    }
+    let mut name = 0;
+    gles.GetFramebufferAttachmentParameterivOES(
+        gles11::FRAMEBUFFER_OES, gles11::COLOR_ATTACHMENT0_OES,
+        gles11::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME_OES, &mut name,
+    );
+    Some((kind as GLenum, name as GLuint))
+}
+
 // Safety: caller's responsibility to use appropriate N.
 unsafe fn get_ints<const N: usize>(gles: &mut dyn GLES, pname: GLenum) -> [GLint; N] {
     let mut res = [0; N];
@@ -1299,6 +1325,17 @@ fn phase4_readback_restores_guest_packing_and_framebuffer() {
             g.CheckFramebufferStatusOES(FRAMEBUFFER_OES),
             FRAMEBUFFER_COMPLETE_OES
         );
+        assert_eq!(color_target(g, fb as GLint), Some((RENDERBUFFER_OES, rb)));
+        assert_eq!(color_target(g, 0), None);
+        let mut other = 0;
+        g.GenRenderbuffersOES(1, &mut other);
+        g.BindRenderbufferOES(RENDERBUFFER_OES, other);
+        g.RenderbufferStorageOES(RENDERBUFFER_OES, RGBA8_OES, 5, 3);
+        assert_ne!(rb, other);
+        assert_eq!(color_target(g, fb as GLint), Some((RENDERBUFFER_OES, rb)));
+        assert_eq!(get_int(g, RENDERBUFFER_BINDING_OES), other as i32);
+        g.BindRenderbufferOES(RENDERBUFFER_OES, rb);
+        g.DeleteRenderbuffersOES(1, &other);
         g.ClearColor(1.0, 0.0, 1.0, 1.0);
         g.Clear(COLOR_BUFFER_BIT);
         assert_eq!(g.GetError(), NO_ERROR);
