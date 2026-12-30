@@ -55,6 +55,8 @@ def audit(ref):
     checks['Invalid ASCII returns failure']= 'fn ascii_rejects_high_bytes' in source('frameworks/foundation/ns_string') and 'if !bytes.is_ascii()' in source('frameworks/foundation/ns_string')
     wrapper=win.partition('// During initial controller rotation')[2].partition('// A GL root can cache')[0]
     checks['Single full-screen child follows initial rotation on both hosts']=all(x in wrapper for x in ['rotated_wrapper_matches','surface.autoresizing_mask == 0','child setFrame:frame']) and 'cfg' not in wrapper
+    wrapper_view=source('frameworks/uikit/ui_view')
+    checks['Unload empty fullscreen wrapper above GL without trial']=('|| super::ui_view::covers_window_drawable(env, parent, old_view)' in source('frameworks/uikit/ui_view_controller') and 'fn empty_wrapper_unload_only_exposes_matching_drawable_below' in wrapper_view and 'window.subviews[..index]' in wrapper_view)
     cg=source('frameworks/core_graphics/cg_context')
     width=cg.partition('fn CGContextSetLineWidth(')[2].partition('fn CGContextSetStrokeColorWithColor')[0]
     checks['Zero stroke width preserves positive width on both hosts']=0<width.find('if width == 0.0 {')<width.find('return;')<width.find('assert!(width > 0.0)') and not any(x in width for x in ('cfg(', 'automated()', 'test_zero_width')) and 'CGContextSetLineWidth(env, ctx, 0.0);' in cg

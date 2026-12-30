@@ -286,11 +286,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     // An empty presentation wrapper can remain in front of the game
     // when the presenter unloads its view before trying to remove it.
     // Never change normal attachment, replacement, or nonempty content.
-    if env.options.test_wrapper_detach && new_view == nil && old_view != nil {
+    if new_view == nil && old_view != nil {
         let cls = |o| env.objc.try_get_class_name(crate::objc::ObjC::read_isa(o,&env.mem));
         if cls(this) == Some("UIViewController") && cls(old_view) == Some("UIView") {
             if let Some(parent) = super::ui_view::empty_wrapper_parent(env,old_view) {
-                if cls(parent) == Some("UIWindow") {
+                if cls(parent) == Some("UIWindow") && (env.options.test_wrapper_detach
+                    || super::ui_view::covers_window_drawable(env, parent, old_view)) {
                     () = msg![env; old_view removeFromSuperview];
                 }
             }

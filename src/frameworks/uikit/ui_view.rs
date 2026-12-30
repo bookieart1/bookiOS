@@ -195,6 +195,28 @@ pub(super) fn empty_wrapper_parent(env: &Environment, view: id) -> Option<id> {
         .then_some(host.superview)
 }
 
+// A discarded controller wrapper must not intercept the full-screen surface
+// beneath it. Leave other overlays and unrelated window contents alone.
+pub(super) fn covers_window_drawable(env: &Environment, parent: id, view: id) -> bool {
+    use crate::frameworks::core_animation::ca_layer::origin_aligned_size;
+    let window = env.objc.borrow::<UIViewHostObject>(parent);
+    let wrapper = env.objc.borrow::<UIViewHostObject>(view);
+    if !wrapper.user_interaction_enabled || wrapper.layer == nil || window.layer == nil {
+        return false;
+    }
+    let Some(size) = origin_aligned_size(env, window.layer) else { return false };
+    if !(size.width > 0.0 && size.height > 0.0)
+        || origin_aligned_size(env, wrapper.layer) != Some(size) {
+        return false;
+    }
+    let Some(index) = window.subviews.iter().position(|&v| v == view) else { return false };
+    window.subviews[..index].iter().any(|&v| {
+        let layer = env.objc.borrow::<UIViewHostObject>(v).layer;
+        layer != nil && env.objc.try_get_class_name(crate::objc::ObjC::read_isa(layer, &env.mem)) == Some("CAEAGLLayer")
+            && origin_aligned_size(env, layer) == Some(size)
+    })
+}
+
 /// A nested presenter may share its window root with a separate GL surface.
 /// Removing that whole root would also disconnect the active renderer.
 pub(super) fn shares_root_with_drawable(env: &mut Environment, root: id, view: id) -> bool {
@@ -216,6 +238,55 @@ pub(super) fn shares_root_with_drawable(env: &mut Environment, root: id, view: i
         let class: Class = msg![env; layer class];
         env.objc.class_is_subclass_of(class, gl)
     })
+}
+
+#[test]
+fn empty_wrapper_unload_only_exposes_matching_drawable_below() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    env.bundle.set_fake_identity_for_test();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    assert!(!env.options.test_wrapper_detach);
+    for (below, full, child, remove) in [
+        (true,true,false,true), (false,true,false,false),
+        (true,false,false,false), (true,true,true,false),
+    ] {
+        let window: id = msg_class![env; UIWindow new];
+        let surface: id = msg_class![env; UIView new];
+        let wrapper: id = msg_class![env; UIView new];
+        let controller: id = msg_class![env; UIViewController new];
+        let gl: id = msg_class![env; CAEAGLLayer new];
+        let old = std::mem::replace(&mut env.objc.borrow_mut::<UIViewHostObject>(surface).layer, gl);
+        let mut frame = CGRect::default();
+        frame.size.width = 320.;
+        frame.size.height = 480.;
+        () = msg![env; window setFrame:frame];
+        () = msg![env; window setHidden:false];
+        () = msg![env; surface setFrame:frame];
+        if !full { frame.size.height = 240.; }
+        () = msg![env; wrapper setFrame:frame];
+        () = msg![env; controller setView:wrapper];
+        if child {
+            let v: id = msg_class![env; UIView new];
+            () = msg![env; wrapper addSubview:v];
+            release(env,v);
+        }
+        if below { () = msg![env; window addSubview:surface]; }
+        () = msg![env; window addSubview:wrapper];
+        if !below { () = msg![env; window addSubview:surface]; }
+        () = msg![env; controller setView:nil];
+        let parent: id = msg![env; wrapper superview];
+        assert_eq!(parent, if remove { nil } else { window });
+        () = msg![env; wrapper removeFromSuperview];
+        () = msg![env; surface removeFromSuperview];
+        () = msg![env; window setHidden:true];
+        env.objc.borrow_mut::<UIViewHostObject>(surface).layer = old;
+        for o in [gl, controller, wrapper, surface, window] { release(env, o); }
+    }
+    release(env, pool);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+    env.mem.free(stack);
 }
 
 #[test]
