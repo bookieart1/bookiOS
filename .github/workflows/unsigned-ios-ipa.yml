@@ -54,8 +54,8 @@ env:
 jobs:
   build-unsigned-ipa:
     name: Build unsigned IPA on macOS
-    # Use Apple silicon with the same pinned Xcode 26.3 and iOS SDK.
-    runs-on: macos-26
+    # Use Intel with the same pinned Xcode 26.3 and iOS SDK.
+    runs-on: macos-15-intel
     timeout-minutes: 60
     env:
       IOS_CARGO_TARGET_DIR: ${{ github.workspace }}/.cargo-target/ios
@@ -76,7 +76,7 @@ jobs:
           test -n "$development_version"
           test "$(grep -c '^MARKETING_VERSION = ' iphone/Config.xcconfig)" = 1
           artifact_role="${{ inputs.artifact_role }}"
-          if [[ "$GITHUB_REF" == "refs/heads/compatibility/development-2.62-display-diagnostic" ]]; then
+          if [[ "$GITHUB_REF" == "refs/heads/compatibility/development-2.62-display-diagnostic-intel" ]]; then
             test "$artifact_role" = "display-diagnostic"
           fi
           case "$artifact_role" in
