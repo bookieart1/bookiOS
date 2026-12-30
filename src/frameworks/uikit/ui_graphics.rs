@@ -27,7 +27,6 @@ use crate::Environment;
 pub(super) struct State {
     pub(super) context_stack: Vec<CGContextRef>,
     // Non-owning. The outer drawLayer call already pushed this context.
-    #[cfg(windows)]
     pub(super) view_context: Option<CGContextRef>,
     pub(super) image_contexts: Vec<CGContextRef>,
     focused_context_events: u8,
@@ -290,7 +289,7 @@ fn phase23_pattern_background() {
     release(env, pool);
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[test]
 fn phase26_view_rows_follow_view_scope_only() {
     use crate::frameworks::core_graphics::{
@@ -320,15 +319,11 @@ fn phase26_view_rows_follow_view_scope_only() {
     };
     UIGraphicsBeginImageContext(env, rect.size);
     let ctx = UIGraphicsGetCurrentContext(env);
-    assert!(!env.options.test_view_image_rows);
     CGContextDrawImage(env, ctx, rect, cg);
     let normal = sample(env);
     assert_eq!(normal, source);
     let opposite = reversed;
     env.framework_state.uikit.ui_graphics.view_context = Some(ctx);
-    () = msg![env; image drawInRect:rect];
-    assert_eq!(sample(env), normal);
-    env.options.test_view_image_rows = true;
     () = msg![env; image drawInRect:rect];
     assert_eq!(sample(env), opposite);
     UIGraphicsBeginImageContext(env, rect.size);

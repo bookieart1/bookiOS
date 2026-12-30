@@ -31,7 +31,7 @@ def boundaries(files):
 def signature(seen):
     return hashlib.sha256(repr(sorted(seen.items())).encode()).hexdigest()
 
-REVIEWED_HOST_SIGNATURE='9e98e9a6eb80d8682feb13165b02bf02d848401b67914be7663610721e1e9a16'
+REVIEWED_HOST_SIGNATURE='74fc37349f62cb9602f263e0e826833b51f7c36f216ecc3681b26a9022a34c69'
 def read(ref,file):
     return subprocess.check_output(['git','-C',repo,'show',ref+':src/frameworks/foundation/ns_'+file+'.rs'],text=True)
 def audit(ref):
@@ -151,6 +151,13 @@ def audit(ref):
     checks['Replay finished sound without explicit stop']=all(key in player for key in ['host.drained = true;', '>(this).drained {', 'set_current_time = seek;', 'silent or changed replay after natural completion'])
     checks['Natural playback completion']='on_running_queue_drain(' in source('frameworks/avfoundation/av_audio_player') and 'player_drained' in source('frameworks/avfoundation/av_audio_player')
     image=source('frameworks/uikit/ui_image').partition('fn draw_ui_image(')[2].split('#[test]')[0]
+    graphics=source('frameworks/uikit/ui_graphics')
+    scope=wrapper_view.partition('- (())drawLayer:')[2].partition('UIGraphicsPopContext(env);')[0]
+    checks['View image row order scoped to shared drawRect']=(
+        0<scope.find('view_context.replace(context)')<scope.find('this drawRect:bounds')<scope.find('view_context = previous;')
+        and 0<image.find('view_context == Some(context)')<image.find('draw_image_rows(env, context, rect, image, true);')<image.find('let transform =')
+        and 'test_view_image_rows' not in graphics+scope+image+opts and '#[cfg(windows)]' not in scope+image
+        and 'fn phase26_view_rows_follow_view_scope_only()' in graphics)
     checks['Upright top-down UIKit artwork']='env.options.test_atlas_rows' not in image and 'transform.a > 0.0 && transform.d < 0.0 && transform.b == 0.0 && transform.c == 0.0' in image and 'draw_image_rows(env, context, rect, image, true);' in image.partition('let transform =')[2] and 'CGContextDrawImage(env, context, rect, image);' in image
     directory=source('libc/dirent')
     checks['Directory descriptors']=all(x in directory for x in ('fd: i32,','directory_stream_fd(env, guest_path)','super::posix_io::close(env, fd)')) and 'fn directory_stream_fd(' in source('libc/posix_io')
@@ -218,7 +225,7 @@ def audit(ref):
     parked=source('objc/objects')
     checks['Object reuse independent of Windows playback']=all(x in obj for x in ['if parked && env.objc.note_returned_dealloc','if env.objc.pool_checkout(']) and 'test_pool_reuse' not in options and 'pool=guarded' in options and all(x in parked for x in ['origin.thread != thread','origin.returned != self.pool_methods','origin.inside_dealloc || origin.returned.is_some()','phase28_pool_needs_completed_custom_dealloc_and_same_class_allocator'])
     retired=options.partition('Both hosts accept saved 2.61 opt-ins')[2].partition('return Ok(true);')[0]
-    checks['Read retired 2.61 options on either platform']=all('--test-'+k+'"' in retired for k in ('atlas-rows','array-file','nil-scanner','nil-date','layer-color','launch-views')) and '#[cfg' not in retired and 'pub test_array_file:' not in options
+    checks['Read retired 2.61 options on either platform']=all('--test-'+k+'"' in retired for k in ('atlas-rows','view-image-rows','array-file','nil-scanner','nil-date','layer-color','launch-views')) and '#[cfg' not in retired and 'pub test_array_file:' not in options
     checks['Resolved save and runtime profiles']=all(x in summary for x in ('self.user_defaults_compatibility_profile.as_str()', 'self.openfeint_compatibility_profile.as_str()', 'self.fps_limit','self.direct_memory_access && self.active_write_watches().is_empty()', 'self.diagnostic_campaign.as_str()'))
     checks['Bounded view input policy trace']='touch-policy view=' in source('frameworks/uikit/ui_view') and 'touch_policy_events < 32' in source('frameworks/uikit/ui_view')
     meter=source('audio/openal')

@@ -171,8 +171,6 @@ pub struct Options {
     pub test_unpaired_view_commit: bool,
     #[cfg(windows)]
     pub test_clear_on_alloc: bool,
-    #[cfg(windows)]
-    pub test_view_image_rows: bool,
     /// Windows experiment for launch geometry sampled before the first frame.
     #[cfg(windows)]
     pub layout_visible_window: bool,
@@ -233,7 +231,6 @@ impl Options {
             ("test_resource_cwd", self.test_resource_cwd),
             ("test_unpaired_view_commit", self.test_unpaired_view_commit),
             ("test_clear_on_alloc", self.test_clear_on_alloc),
-            ("test_view_image_rows", self.test_view_image_rows),
             ("layout_visible_window", self.layout_visible_window),
             ("launch_rotation_events", self.launch_rotation_events),
         ]
@@ -288,7 +285,7 @@ fn options_retired_261_flags_accept_saved_entries_without_reenabling_trials() {
     let compatibility = opts.compatibility_summary();
     let resolved = opts.resolved_summary();
     for name in [
-        "--test-array-file", "--test-atlas-rows", "--test-nil-date",
+        "--test-array-file", "--test-atlas-rows", "--test-view-image-rows", "--test-nil-date",
         "--test-nil-scanner", "--test-layer-color", "--test-launch-views", "--test-pool-reuse",
     ] {
         assert_eq!(opts.parse_argument(name), Ok(true));
@@ -385,8 +382,6 @@ impl Default for Options {
             test_unpaired_view_commit: false,
             #[cfg(windows)]
             test_clear_on_alloc: false,
-            #[cfg(windows)]
-            test_view_image_rows: false,
             #[cfg(windows)]
             layout_visible_window: false,
             #[cfg(windows)]
@@ -510,11 +505,6 @@ impl Options {
             return Ok(true);
         }
         #[cfg(windows)]
-        if arg == "--test-view-image-rows" {
-            self.test_view_image_rows = true;
-            return Ok(true);
-        }
-        #[cfg(windows)]
         if arg == "--test-unpaired-view-commit" {
             self.test_unpaired_view_commit = true;
             return Ok(true);
@@ -536,6 +526,7 @@ impl Options {
         if matches!(
             arg,
             "--test-atlas-rows"
+                | "--test-view-image-rows"
                 | "--test-array-file"
                 | "--test-nil-scanner"
                 | "--test-nil-date"

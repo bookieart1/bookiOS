@@ -550,7 +550,7 @@ mod tests {
 }
 
 // A CGContext backed by a view is sampled in the opposite row order from
-// layer contents. Only UIImage painting inside that drawRect scope is tested.
+// layer contents. Only UIImage painting inside that drawRect scope uses this rule.
 // A nested offscreen context, raw Quartz and GL uploads keep their own order.
 fn draw_ui_image(
     env: &mut Environment,
@@ -558,17 +558,8 @@ fn draw_ui_image(
     rect: CGRect,
     image: CGImageRef,
 ) {
-    #[cfg(windows)]
-    if env.options.test_view_image_rows
-        && env.framework_state.uikit.ui_graphics.view_context == Some(context)
-    {
+    if env.framework_state.uikit.ui_graphics.view_context == Some(context) {
         use crate::frameworks::core_graphics::cg_bitmap_context;
-        if crate::phase1::automated() {
-            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)<24 {
-                log!("coverage26 view image rect={rect:?} lr={:#x}",env.cpu.regs()[14]);
-            }
-        }
         cg_bitmap_context::draw_image_rows(env, context, rect, image, true);
         return;
     }

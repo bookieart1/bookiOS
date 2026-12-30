@@ -1772,17 +1772,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         let tile = super::ui_color::pattern_image(env, pattern);
         () = msg![env; tile drawAsPatternInRect:bounds];
     }
-    #[cfg(windows)]
-    let previous = if env.options.test_view_image_rows {
-        env.framework_state.uikit.ui_graphics.view_context.replace(context)
-    } else {
-        None
-    };
+    // A nested view draw temporarily owns a different backing store.
+    let previous = env.framework_state.uikit.ui_graphics.view_context.replace(context);
     () = msg![env; this drawRect:bounds];
-    #[cfg(windows)]
-    if env.options.test_view_image_rows {
-        env.framework_state.uikit.ui_graphics.view_context = previous;
-    }
+    env.framework_state.uikit.ui_graphics.view_context = previous;
     UIGraphicsPopContext(env);
 }
 
