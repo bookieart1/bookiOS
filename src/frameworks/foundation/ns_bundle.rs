@@ -42,8 +42,7 @@ pub const LANG_ID_TO_LANG_PROJ: &[(&str, &[&str])] = &[
 #[derive(Default)]
 pub struct State {
     main_bundle: Option<id>,
-    // Diagnostic only: a short, environment-owned window of packaged resources.
-    #[cfg(windows)]
+    // Bounded ownership of immutable resource bundles within one guest session.
     recent: std::collections::VecDeque<(String, id)>,
 }
 
@@ -322,15 +321,17 @@ pub const CLASSES: ClassExports = objc_classes! {
         return retain(env, main_bundle);
     }
 
-    #[cfg(windows)]
-    let trial_path = if env.options.test_bundle_cache
-        && crate::objc::ObjC::read_isa(this, &env.mem) == env.objc.get_known_class("NSBundle", &mut env.mem)
+    // Only plain NSBundle instances for existing packaged .bundle directories
+    // share identity. Do not cache mutable document paths or failed lookups.
+    let resource_key = if crate::objc::ObjC::read_isa(this, &env.mem)
+        == env.objc.get_known_class("NSBundle", &mut env.mem)
     {
-        let key = ns_string::to_rust_string(env,path).into_owned();
-        let base = ns_string::to_rust_string(env,main_path).into_owned();
-        let valid = key.starts_with(&format!("{base}/"))
-            && !key.split('/').any(|part| matches!(part, "." | ".."))
-            && env.fs.is_dir(GuestPath::new(&key));
+        let key = ns_string::to_rust_string(env, path).into_owned();
+        let base = ns_string::to_rust_string(env, main_path).into_owned();
+        let valid = key.strip_prefix(&format!("{base}/")).is_some_and(|relative| {
+            relative.ends_with(".bundle")
+                && relative.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        }) && env.fs.is_dir(GuestPath::new(&key));
         if valid {
             let found = env.framework_state.foundation.ns_bundle.recent.iter()
                 .find_map(|(k,b)| if k == &key { Some(*b) } else { None });
@@ -388,8 +389,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if let Some(old_info) = old_info {
         release(env, old_info);
     }
-    #[cfg(windows)]
-    if let Some(key) = trial_path {
+    if let Some(key) = resource_key {
         retain(env,this);
         let recent = &mut env.framework_state.foundation.ns_bundle.recent;
         recent.push_back((key,this));
@@ -860,30 +860,48 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
-    fn phase28_cached_resource_bundle_has_one_owner_and_misses_are_not_cached() {
-        let mut env = Environment::new_fake_for_test_with_thread();
+    fn packaged_bundle_identity_is_bounded_and_excludes_ordinary_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "resource-bundles-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        for i in 0..13 {
+            std::fs::create_dir(root.join(format!("{i}.bundle"))).unwrap();
+        }
+        let env = &mut Environment::new_fake_for_test_with_thread();
         env.bundle.set_fake_identity_for_test();
-        env.options.test_bundle_cache = true;
-        let env = &mut env;
+        *env.fs = crate::fs::Fs::new_fake_fs_with_writable_host_root(&root);
         let pool: id = msg_class![env; NSAutoreleasePool new];
-        let path = ns_string::from_rust_string(env, "/".to_owned());
-        let bundle: id = msg_class![env; NSBundle bundleWithPath:path];
-        assert_ne!(bundle, nil);
-        let another: id = msg_class![env; NSBundle bundleWithPath:path];
-        assert_eq!(another, bundle);
-        let missing = ns_string::from_rust_string(env, "/missing/absent.bundle".to_owned());
+        let path = ns_string::get_static_str(env, "/0.bundle");
+        let first: id = msg_class![env; NSBundle bundleWithPath:path];
+        assert_ne!(first, nil);
+        let again: id = msg_class![env; NSBundle bundleWithPath:path];
+        assert_eq!(first, again);
+        let missing = ns_string::get_static_str(env, "/missing.bundle");
         let absent: id = msg_class![env; NSBundle bundleWithPath:missing];
-        assert_eq!(absent,nil);
-        release(env,missing);
-        release(env,path);
+        assert_eq!(absent, nil);
+        let ordinary = ns_string::get_static_str(env, "/");
+        let uncached: id = msg_class![env; NSBundle bundleWithPath:ordinary];
+        assert_ne!(uncached, nil);
         () = msg![env; pool drain];
-        assert!(env.objc.get_host_object(bundle).is_some());
-        let recent = &mut env.framework_state.foundation.ns_bundle.recent;
-        assert_eq!(recent.len(),1);
-        let victim = recent.pop_front().unwrap().1;
-        release(env,victim);
-        assert!(env.objc.get_host_object(bundle).is_none());
+        assert_eq!(env.framework_state.foundation.ns_bundle.recent.len(), 1);
+        assert!(env.objc.get_host_object(first).is_some());
+        assert!(env.objc.get_host_object(uncached).is_none());
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        for i in 1..13 {
+            let path = ns_string::from_rust_string(env, format!("/{i}.bundle"));
+            let item: id = msg_class![env; NSBundle bundleWithPath:path];
+            assert_ne!(item, nil);
+            release(env, path);
+        }
+        assert_eq!(env.framework_state.foundation.ns_bundle.recent.len(), 12);
+        assert!(env.objc.get_host_object(first).is_none());
+        () = msg![env; pool drain];
+        for i in 0..13 {
+            std::fs::remove_dir(root.join(format!("{i}.bundle"))).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

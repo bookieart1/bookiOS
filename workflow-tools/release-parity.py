@@ -31,7 +31,7 @@ def boundaries(files):
 def signature(seen):
     return hashlib.sha256(repr(sorted(seen.items())).encode()).hexdigest()
 
-REVIEWED_HOST_SIGNATURE='87d8a3d660c89e213a474538367758460a4869b896b911db33c407930d4d09bc'
+REVIEWED_HOST_SIGNATURE='0cb6e990cc1433be8de6f34e9006d6224c524caa22259d791caaf0d0dd7b2ecc'
 def read(ref,file):
     return subprocess.check_output(['git','-C',repo,'show',ref+':src/frameworks/foundation/ns_'+file+'.rs'],text=True)
 def audit(ref):
@@ -51,6 +51,11 @@ def audit(ref):
     cg=source('frameworks/core_graphics/cg_context')
     width=cg.partition('fn CGContextSetLineWidth(')[2].partition('fn CGContextSetStrokeColorWithColor')[0]
     checks['Zero stroke width preserves positive width on both hosts']=0<width.find('if width == 0.0 {')<width.find('return;')<width.find('assert!(width > 0.0)') and not any(x in width for x in ('cfg(', 'automated()', 'test_zero_width')) and 'CGContextSetLineWidth(env, ctx, 0.0);' in cg
+    nsb=source('frameworks/foundation/ns_bundle')
+    checks['Packaged bundles share bounded lifetime on both hosts']=all(x in nsb for x in ['relative.ends_with(".bundle")','if recent.len() > 12','packaged_bundle_identity_is_bounded_and_excludes_ordinary_directories']) and 'test_bundle_cache' not in nsb
+    net=source('frameworks/cf_network/cf_host')
+    streams=source('frameworks/foundation/ns_stream')
+    checks['Constructed requests have proxy discovery and memory streams']='export_c_func!(CFNetworkCopyProxiesForURL(_, _))' in net and 'kCFProxyTypeNone' in net and '+ (id)inputStreamWithData:(id)data' in streams and 'fn CFHTTPMessageCreateRequest(' in source('frameworks/cf_network/cf_http_message')
     arrays=source('frameworks/foundation/ns_array')
     objc=source('objc')
     plain=objc.partition('pub(crate) fn has_plain_array_storage')[2].partition('\n}')[0]
