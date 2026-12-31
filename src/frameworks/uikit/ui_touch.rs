@@ -432,10 +432,16 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>, ti
                 crate::frameworks::uikit::ui_view::log_bounded_view_hierarchy(env, "p28-replay");
             }
         }
-        if env.options.display_trace && env.window.is_some() {
-            let field = env.framework_state.uikit.ui_responder.first_responder.to_bits();
+        let responder = env.framework_state.uikit.ui_responder.first_responder;
+        if env.window.is_some() && (env.options.display_trace || responder != nil) {
+            let field = responder.to_bits();
             let target = view.to_bits();
-            env.on_parent_stack_in_coroutine(move |w, _| w.trace_text_focus("down", field, target));
+            let recover = view != nil && responder != nil
+                && super::ui_view::ui_control::ui_text_field::owns_editing_session(env, responder);
+            env.on_parent_stack_in_coroutine(move |w, opts| {
+                if opts.display_trace { w.trace_text_focus("down", field, target); }
+                if recover { w.recover_text_input_on_touch(field, target); }
+            });
         }
         if view == nil {
             trace_delivery(env, "began-without-view", touch, nil, location.x, location.y);

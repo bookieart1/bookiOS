@@ -134,7 +134,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)initWithTimeInterval:(NSTimeInterval)secs
                  sinceDate:(id)date { // NSDate *
-    let time_interval = env.objc.borrow_mut::<NSDateHostObject>(date).time_interval + secs;
+    // Match timeIntervalSinceDate: for an absent reference.
+    let base: NSTimeInterval = if date == nil { 0.0 } else {
+        msg![env; date timeIntervalSinceReferenceDate]
+    };
+    let time_interval = base + secs;
     env.objc.borrow_mut::<NSDateHostObject>(this).time_interval = time_interval;
     this
 }
@@ -274,6 +278,13 @@ mod tests {
         let a: id = msg![env; a initWithTimeIntervalSinceReferenceDate:28.0f64];
         let b: id = msg_class![env; NSDate alloc];
         let b: id = msg![env; b initWithTimeIntervalSinceReferenceDate:37.0f64];
+        for (base, expected) in [(nil, 9.0), (a, 37.0)] {
+            let c: id = msg_class![env; NSDate alloc];
+            let c: id = msg![env; c initWithTimeInterval:9.0f64 sinceDate:base];
+            let value: f64 = msg![env; c timeIntervalSinceReferenceDate];
+            assert_eq!(value, expected);
+            release(env, c);
+        }
         let diff: f64 = msg![env; a timeIntervalSinceDate:b];
         let probe: f64 = msg![env; a timeIntervalSinceDate:nil];
         let reverse: f64 = msg![env; b timeIntervalSinceDate:a];

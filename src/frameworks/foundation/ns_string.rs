@@ -1028,6 +1028,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         .unwrap_or(0)
 }
 
+- (NSRange)rangeOfComposedCharacterSequencesForRange:(NSRange)range {
+    composed_range(scanner_units(env, this), range)
+}
+
 - (NSRange)rangeOfString:(id)search_string {
     msg![env; this rangeOfString:search_string options:0u32]
 }
@@ -1420,13 +1424,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)substringFromIndex:(NSUInteger)from {
-    let mut res_utf16: Utf16String = Vec::with_capacity(from as usize);
-
-    for_each_code_unit(env, this, |idx, c| {
-        if idx >= from {
-            res_utf16.push(c);
-        }
-    });
+    let units = scanner_units(env, this);
+    let res_utf16 = units.get(from as usize..).unwrap_or_default().to_vec();
 
     let res = msg_class![env; _touchHLE_NSString alloc];
     *env.objc.borrow_mut(res) = StringHostObject::Utf16(res_utf16);
@@ -2098,7 +2097,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithBytes:(ConstPtr<u8>)bytes
              length:(NSUInteger)len
            encoding:(NSStringEncoding)encoding {
-    let slice = env.mem.bytes_at(bytes, len);
+    let slice = if len == 0 { &[][..] } else { env.mem.bytes_at(bytes, len) };
     #[cfg(windows)]
     if env.options.display_trace && crate::phase1::automated() {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2381,7 +2380,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithBytes:(ConstPtr<u8>)bytes
              length:(NSUInteger)len
            encoding:(NSStringEncoding)encoding {
-    let slice = env.mem.bytes_at(bytes, len);
+    let slice = if len == 0 { &[][..] } else { env.mem.bytes_at(bytes, len) };
     let Some(host_object) = StringHostObject::try_decode(Cow::Borrowed(slice), encoding) else {
         release(env, this);
         return nil;
@@ -2671,6 +2670,56 @@ pub fn to_rust_string(env: &mut Environment, string: id) -> Cow<'static, str> {
         .borrow_mut::<StringHostObject>(string)
         .to_utf8()
         .unwrap()
+}
+
+// Expand UTF-16 ranges across surrogate pairs and common joined sequences.
+// This is a subset of Unicode grapheme boundaries (no full script tables).
+fn composed_range(units: &[u16], range: NSRange) -> NSRange {
+    let end = range.location.checked_add(range.length).unwrap();
+    assert!(end as usize <= units.len());
+    if range.length == 0 { return range; }
+    let mut start = 0u32;
+    let mut pos = 0u32;
+    let mut prev = 0u32;
+    let mut flags = 0u32;
+    for scalar in char::decode_utf16(units.iter().copied()) {
+        let c = scalar.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let n = c as u32;
+        let flag = matches!(n, 0x1f1e6..=0x1f1ff);
+        let join = matches!(n, 0x300..=0x36f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff
+            | 0x200c..=0x200d | 0x20d0..=0x20ff | 0x3099..=0x309a | 0xfe00..=0xfe0f
+            | 0xfe20..=0xfe2f | 0x1f3fb..=0x1f3ff | 0xe0100..=0xe01ef)
+            || prev == 0x200d || (prev == 13 && n == 10) || (flag && flags % 2 == 1);
+        if !join {
+            if pos >= end { break; }
+            if pos <= range.location { start = pos; }
+        }
+        flags = if flag { flags + 1 } else { 0 };
+        pos += c.len_utf16() as u32;
+        prev = n;
+    }
+    NSRange { location: start, length: pos - start }
+}
+
+#[test]
+fn phase263_ranges_expand_in_utf16_units() {
+    for (s, offset, length, expected) in [
+        ("abc", 1, 1, (1, 1)), ("ae\u{301}z", 2, 1, (1, 2)),
+        ("a\u{1f600}b", 1, 1, (1, 2)), ("a\u{1f600}b", 2, 1, (1, 2)),
+        ("a\u{1f469}\u{200d}\u{1f4bb}z", 3, 1, (1, 5)),
+        ("ab\r\nc", 1, 2, (1, 3)), ("abc", 3, 0, (3, 0)),
+    ] {
+        let actual = composed_range(&s.encode_utf16().collect::<Vec<_>>(),
+            NSRange { location: offset, length });
+        assert_eq!((actual.location, actual.length), expected);
+    }
+}
+
+/// Borrow the backing UTF-16 units without creating autoreleased substrings.
+/// Only used for internal NSString storage. Do not hold over guest callbacks.
+pub(super) fn scanner_units(env: &mut Environment, string: id) -> &[u16] {
+    let object = env.objc.borrow_mut::<StringHostObject>(string);
+    object.convert_to_utf16_inplace().0.as_slice()
 }
 
 /// Copy an NSString's contents for bounded diagnostics without guest calls,
@@ -3299,6 +3348,15 @@ mod ns_string_tests {
         // argument, so provide synthetic guest stack space for that call.
         let stack = env.mem.alloc(0x1000);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let absent: ConstPtr<u8> = Ptr::null();
+        let immutable: id = msg_class![env; NSString alloc];
+        let empty: id = msg_class![env; NSMutableString alloc];
+        for receiver in [immutable, empty] {
+            let value: id = msg![env; receiver initWithBytes:absent length:0u32 encoding:NSUTF8StringEncoding];
+            assert_ne!(value, nil);
+            assert_eq!(to_rust_string(env, value), "");
+            release(env, value);
+        }
         let mutable: id = msg_class![env; NSMutableString alloc];
         let selector = env.objc.register_host_selector(
             "initWithData:encoding:".to_owned(),

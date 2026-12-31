@@ -2857,6 +2857,21 @@ impl Window {
         echo!("focus-trace stage={stage} field={field:#x} recipient={target:#x} text_active={active} requested={requested} window_focused={focused}");
     }
 
+    /// The native keyboard can be dismissed without a guest resignation.
+    /// A hardware keyboard may be active even when no screen keyboard shows.
+    pub(crate) fn recover_text_input_on_touch(&mut self, field: u32, target: u32) {
+        assert!(self.on_main_stack);
+        let (active, requested, focused) = unsafe {
+            (sdl2_sys::SDL_IsTextInputActive() as i32 != 0,
+             sdl2_sys::SDL_IsScreenKeyboardShown(self.window.raw()) as i32 != 0,
+             sdl2_sys::SDL_GetKeyboardFocus() == self.window.raw())
+        };
+        if focused && !active && !requested {
+            self.start_text_input();
+            self.trace_text_focus("recovered", field, target);
+        }
+    }
+
     pub fn start_text_input(&self) {
         #[cfg(windows)]
         crate::pilot_keys::text(true);

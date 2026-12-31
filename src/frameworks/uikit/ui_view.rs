@@ -681,6 +681,8 @@ pub(crate) fn complete_animations(env: &mut Environment) {
 fn animate(
     env: &mut Environment,
     duration: NSTimeInterval,
+    delay: NSTimeInterval,
+    options: u32,
     animations: MutPtr<BlockLiteral>,
     completion: MutPtr<BlockLiteral>,
 ) {
@@ -690,6 +692,16 @@ fn animate(
         () = msg_class![env; UIView setAnimationDuration:duration];
     } else {
         () = msg_class![env; CATransaction setDisableActions:true];
+    }
+    if delay > 0.0 {
+        () = msg_class![env; UIView setAnimationDelay:delay];
+    }
+    if options & (1 << 2) != 0 {
+        () = msg_class![env; UIView setAnimationBeginsFromCurrentState:true];
+    }
+    let curve = ((options >> 16) & 3) as UIViewAnimationCurve;
+    if curve != UIViewAnimationCurveEaseInOut {
+        () = msg_class![env; UIView setAnimationCurve:curve];
     }
     if !animations.is_null() {
         invoke_block_synchronously(env, animations);
@@ -878,13 +890,22 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (())animateWithDuration:(NSTimeInterval)duration
                animations:(MutPtr<BlockLiteral>)animations {
-    animate(env, duration, animations, MutPtr::null());
+    animate(env, duration, 0.0, 0, animations, MutPtr::null());
 }
 
 + (())animateWithDuration:(NSTimeInterval)duration
                animations:(MutPtr<BlockLiteral>)animations
                completion:(MutPtr<BlockLiteral>)completion {
-    animate(env, duration, animations, completion);
+    animate(env, duration, 0.0, 0, animations, completion);
+}
+
+// Transition effects and repeat/autoreverse are not yet modeled.
++ (())animateWithDuration:(NSTimeInterval)duration
+                    delay:(NSTimeInterval)delay
+                  options:(u32)options
+               animations:(MutPtr<BlockLiteral>)animations
+               completion:(MutPtr<BlockLiteral>)completion {
+    animate(env, duration, delay, options, animations, completion);
 }
 
 + (())beginAnimations:(id)animation_id // NSString*
@@ -1378,6 +1399,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())insertSubview:(id)view atIndex:(NSInteger)index {
     assert!(view != nil);
+    assert!(index >= 0);
     let changed = prepare_insert(env, view, this);
 
     let subview_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
@@ -1390,9 +1412,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         ..
     } = env.objc.borrow_mut(this);
 
-    subviews.insert(index as usize, view);
+    // The destination may have lost its last child during removal, or a
+    // platform-owned view may be absent. Append above the existing children
+    // in that case. Use the same effective index for the backing layer.
+    let index = (index as usize).min(subviews.len());
+    subviews.insert(index, view);
 
-    assert!(index >= 0);
     () = msg![env; this_layer insertSublayer:subview_layer atIndex:(index as u32)];
     () = msg![env; this setNeedsLayout];
     () = msg![env; view setNeedsLayout];
@@ -2515,5 +2540,31 @@ fn phase28_view_move_notifies_once_after_each_change_and_handles_removal() {
     release(env,b);
     release(env,pool);
     env.cpu.regs_mut()[crate::cpu::Cpu::SP]=0;
+    env.mem.free(stack);
+}
+
+
+#[test]
+fn phase263_insert_above_missing_child_and_reorder() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let parent: id = msg_class![env; UIView new];
+    let child: id = msg_class![env; UIView new];
+    let other: id = msg_class![env; UIView new];
+    () = msg![env; parent insertSubview:child atIndex:1i32];
+    () = msg![env; parent insertSubview:child atIndex:1i32];
+    () = msg![env; parent insertSubview:other atIndex:0i32];
+    assert_eq!(env.objc.borrow::<UIViewHostObject>(parent).subviews, [other, child]);
+    let layer: id = msg![env; child layer];
+    let actual: id = msg![env; layer superlayer];
+    let expected: id = msg![env; parent layer];
+    assert_eq!(actual, expected);
+    release(env, other);
+    release(env, child);
+    release(env, parent);
+    release(env, pool);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
     env.mem.free(stack);
 }

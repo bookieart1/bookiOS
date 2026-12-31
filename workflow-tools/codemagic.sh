@@ -1,8 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 test "$(git rev-parse HEAD)" = "$CM_COMMIT"
-test "$CM_BRANCH" = "build/idared-262-codemagic"
+test "$CM_BRANCH" = "build/idared-263-codemagic"
 [[ "$CM_BUILD_ID" =~ ^[0-9a-f]{24}$ ]]
+python3 -B workflow-tools/receipt.py
 xcodebuild -version | grep -Fx 'Xcode 26.3'
 export RUNNER_TEMP="$(mktemp -d)"
 export CMAKE="$PWD/vendor/cmake/bin/cmake"
@@ -12,7 +13,7 @@ export GITHUB_SHA="$CM_COMMIT"
 unset GITHUB_RUN_ID
 DEV_BUNDLE_ID=com.bookieart1.idared32bit.dev
 DEV_DISPLAY_NAME='iDared Dev'
-DEVELOPMENT_VERSION=2.62
+DEVELOPMENT_VERSION=2.63
 ARTIFACT_SUFFIX=''
 git submodule update --init --recursive
 printf 'Codemagic build %s' "$CM_BUILD_ID" > "$RUNNER_TEMP/provider.txt"
@@ -132,7 +133,7 @@ python3 workflow-tools/archive-check.py "build/iDared-Dev-$DEVELOPMENT_VERSION$A
 set -euo pipefail
 ARCHIVE="$RUNNER_TEMP/iDared32bit.xcarchive"
 mkdir -p build/native-symbols
-cp "$RUNNER_TEMP/dependency-revisions.txt" "$RUNNER_TEMP/archive-receipt.json" "$RUNNER_TEMP/release-checks.txt" workflow-tools/reviewed-runtime.txt build/native-symbols/
+cp "$RUNNER_TEMP/dependency-revisions.txt" "$RUNNER_TEMP/archive-receipt.json" "$RUNNER_TEMP/release-checks.txt" workflow-tools/reviewed-runtime.txt workflow-tools/review263.json build/native-symbols/
 cp -R "$ARCHIVE/dSYMs" build/native-symbols/
 test -n "$(find build/native-symbols/dSYMs -name '*.dSYM' -print -quit)"
 {
@@ -148,3 +149,7 @@ cat build/native-symbols/identity.txt
 )
 test -s "build/iDared-Dev-$DEVELOPMENT_VERSION$ARTIFACT_SUFFIX-native-symbols.zip"
 
+
+python3 -B workflow-tools/receipt.py
+mkdir verified
+cp build/iDared-Dev-2.63.ipa build/iDared-Dev-2.63-native-symbols.zip verified/

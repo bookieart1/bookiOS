@@ -409,6 +409,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 };
 
+pub(crate) fn owns_editing_session(env: &Environment, field: id) -> bool {
+    field != nil && env.framework_state.uikit.ui_responder.first_responder == field
+        && env.objc.borrow::<UITextFieldHostObject>(field).editing
+}
+
 pub fn handle_text(env: &mut Environment, text_field: id, text: String) {
     log_dbg!("Calling handle_text for {:?} with '{}'", text_field, text);
     // SDL delivers committed strings, which can contain multiple UTF-16
@@ -628,6 +633,8 @@ fn phase28_old_field_resignation_cannot_hide_a_new_keyboard() {
     env.objc.borrow_mut::<UITextFieldHostObject>(old).editing = true;
     env.objc.borrow_mut::<UITextFieldHostObject>(active).editing = true;
     env.framework_state.uikit.ui_responder.first_responder = active;
+    assert!(!owns_editing_session(env, old));
+    assert!(owns_editing_session(env, active));
     let ok: bool = msg![env; old resignFirstResponder];
     assert!(ok);
     assert_eq!(env.framework_state.uikit.ui_responder.first_responder, active);

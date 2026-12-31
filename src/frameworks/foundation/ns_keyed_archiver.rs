@@ -123,6 +123,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     encode_object_for_key(env, this, object, key);
 }
 
+- (())encodeInt32:(i32)val forKey:(id)key {
+    () = msg![env; this encodeInt:val forKey:key];
+}
+
 - (())encodeInt:(i32)val
          forKey:(id)key {
     let key = normalize_key(env, key);
@@ -382,6 +386,30 @@ fn encode_object_for_key(env: &mut Environment, archiver: id, object: id, normal
 mod tests {
     use super::*;
     use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
+
+    #[test]
+    fn phase263_signed_archive_roundtrip() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        for value in [i32::MIN, -12, 0, 42, i32::MAX] {
+            let writer: id = msg_class![env; NSKeyedArchiver new];
+            let key = get_static_str(env, "value");
+            () = msg![env; writer encodeInt32:value forKey:key];
+            let data: id = msg![env; writer encodedData];
+            let reader: id = msg_class![env; NSKeyedUnarchiver alloc];
+            let reader: id = msg![env; reader initForReadingWithData:data];
+            let actual: i32 = msg![env; reader decodeInt32ForKey:key];
+            assert_eq!(actual, value);
+            () = msg![env; reader finishDecoding];
+            release(env, reader);
+            release(env, writer);
+        }
+        release(env, pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 
     #[test]
     fn phase28_keyed_conditional_references_follow_only_unconditional_owners() {

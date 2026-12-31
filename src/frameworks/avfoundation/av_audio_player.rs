@@ -34,6 +34,7 @@ const kNumberBuffers: usize = 3;
 
 struct AVAudioPlayerHostObject {
     delegate: id,
+    source_data: id,
     audio_file_url: id,
     output_callback: AudioQueueOutputCallback,
     audio_file_id: Option<AudioFileID>,
@@ -123,6 +124,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     let host_object = Box::new(AVAudioPlayerHostObject {
         delegate: nil,
+        source_data: nil,
         audio_file_url: nil,
         output_callback: callback,
         audio_file_id: None,
@@ -200,6 +202,8 @@ pub const CLASSES: ClassExports = objc_classes! {
             if !out_error.is_null() {
                 env.mem.write(out_error, nil);
             }
+            let source: id = msg![env; data copy];
+            env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).source_data = source;
             log_pang_lifetime(env, this, "init-data-success");
             this
         }
@@ -226,6 +230,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)delegate {
     env.objc.borrow::<AVAudioPlayerHostObject>(this).delegate
 }
+- (id)data {
+    env.objc.borrow::<AVAudioPlayerHostObject>(this).source_data
+}
+
 - (id)url {
     // Retained by URL initialization and preserved by stop. Data-backed
     // players have no URL; reading the property does not transfer ownership.
@@ -389,9 +397,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     AudioQueueDispose(env, audio_queue.unwrap(), true);
     env.mem.free(audio_queue_buffers.unwrap().cast());
 
-    let &AVAudioPlayerHostObject { audio_file_url, output_callback, num_of_loops, volume, audio_file_id, delegate, .. } = env.objc.borrow(this);
+    let &AVAudioPlayerHostObject { source_data, audio_file_url, output_callback, num_of_loops, volume, audio_file_id, delegate, .. } = env.objc.borrow(this);
     *env.objc.borrow_mut::<AVAudioPlayerHostObject>(this) = AVAudioPlayerHostObject {
         delegate,
+        source_data,
         audio_file_url,
         output_callback,
         num_of_loops,
@@ -424,7 +433,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())dealloc {
     log_pang_lifetime(env, this, "dealloc-enter");
     () = msg![env; this stop];
-    let &AVAudioPlayerHostObject {audio_file_url, audio_file_id, ..} = env.objc.borrow(this);
+    let &AVAudioPlayerHostObject {source_data, audio_file_url, audio_file_id, ..} = env.objc.borrow(this);
+    release(env, source_data);
     release(env, audio_file_url);
     if let Some(audio_file_id) = audio_file_id {
         AudioFileClose(env, audio_file_id);
@@ -723,6 +733,9 @@ mod tests {
         assert_ne!(player, nil);
         let url: id = msg![env; player url];
         assert_eq!(url, nil);
+        let source: id = msg![env; player data];
+        let source_len: NSUInteger = msg![env; source length];
+        assert_eq!(source_len, length);
         let ready: bool = msg![env; player prepareToPlay];
         assert!(ready);
         let queue = env.objc.borrow::<AVAudioPlayerHostObject>(player).audio_queue;
@@ -737,7 +750,10 @@ mod tests {
         assert_eq!(samples, [0.0; 20]);
         let started: bool = msg![env; player play];
         assert!(started);
-        env.openal_manager.mix_for_test(&mut samples);
+        env.openal_manager.mix_for_test(&mut samples[..8]);
+        let repeated: bool = msg![env; player play];
+        assert!(repeated);
+        env.openal_manager.mix_for_test(&mut samples[8..]);
         assert!(samples[0] > 0.2 && samples[8] < -0.2, "{samples:?}");
         assert_eq!(&samples[16..], &[0.0; 4]);
         // Simulate a guest that requests a graceful stop during the final

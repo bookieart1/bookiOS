@@ -716,7 +716,11 @@ impl Environment {
             false => None,
         });
 
-        let main_thread_init_routine = Coroutine::new(move |yielder, mut env: Environment| {
+        // Nested guest callbacks run on this guarded host stack, independently
+        // of the emulated ARM stack. Reserve headroom for archive decoding.
+        let main_stack = corosensei::stack::DefaultStack::new(4 * 1024 * 1024)
+            .map_err(|err| format!("Could not reserve the main emulator stack: {err}"))?;
+        let main_thread_init_routine = Coroutine::with_stack(main_stack, move |yielder, mut env: Environment| {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 env.with_yielder(yielder, move |env| {
                     echo!("CPU emulation begins now.");

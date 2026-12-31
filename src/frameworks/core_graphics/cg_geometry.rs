@@ -431,6 +431,73 @@ fn CGRectOffset(_env: &mut Environment, rect: CGRect, dx: CGFloat, dy: CGFloat) 
     }
 }
 
+fn CGRectDivide(
+    env: &mut Environment,
+    rect: CGRect,
+    slice: crate::mem::MutPtr<CGRect>,
+    remainder: crate::mem::MutPtr<CGRect>,
+    amount: CGFloat,
+    edge: u32,
+) {
+    let mut part = CGRectStandardize(env, rect);
+    let mut rest = part;
+    if part != CGRectNull {
+        match edge {
+            0 | 2 => {
+                part.size.width = amount.max(0.0).min(part.size.width);
+                rest.size.width -= part.size.width;
+                if edge == 0 {
+                    rest.origin.x += part.size.width;
+                } else {
+                    part.origin.x += rest.size.width;
+                }
+            }
+            1 | 3 => {
+                part.size.height = amount.max(0.0).min(part.size.height);
+                rest.size.height -= part.size.height;
+                if edge == 1 {
+                    rest.origin.y += part.size.height;
+                } else {
+                    part.origin.y += rest.size.height;
+                }
+            }
+            _ => panic!("invalid CGRectEdge {edge}"),
+        }
+    }
+    if !slice.is_null() {
+        env.mem.write(slice, part);
+    }
+    if !remainder.is_null() {
+        env.mem.write(remainder, rest);
+    }
+}
+
+#[test]
+fn phase263_divide_all_edges_and_null() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let part = env.mem.alloc(16).cast();
+    let rest = env.mem.alloc(16).cast();
+    let r = CGRectMake(env, 4., 6., 8., 10.);
+    for (edge, a, b) in [
+        (0, (4.,6.,3.,10.), (7.,6.,5.,10.)),
+        (1, (4.,6.,8.,3.), (4.,9.,8.,7.)),
+        (2, (9.,6.,3.,10.), (4.,6.,5.,10.)),
+        (3, (4.,13.,8.,3.), (4.,6.,8.,7.)),
+    ] {
+        CGRectDivide(env, r, part, rest, 3., edge);
+        assert_eq!(env.mem.read(part), CGRectMake(env, a.0, a.1, a.2, a.3));
+        assert_eq!(env.mem.read(rest), CGRectMake(env, b.0, b.1, b.2, b.3));
+    }
+    CGRectDivide(env, r, part, rest, 20., 2);
+    assert_eq!(env.mem.read(part), r);
+    assert!(env.mem.read(rest).size.width == 0.);
+    CGRectDivide(env, CGRectNull, part, rest, 2., 1);
+    assert_eq!(env.mem.read(part), CGRectNull);
+    assert_eq!(env.mem.read(rest), CGRectNull);
+    env.mem.free(part.cast());
+    env.mem.free(rest.cast());
+}
+
 fn CGRectInset(env: &mut Environment, rect: CGRect, dx: CGFloat, dy: CGFloat) -> CGRect {
     if rect == CGRectNull { return CGRectNull; }
     let rect = CGRectStandardize(env, rect);
@@ -515,6 +582,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGRectMake(_, _, _, _)),
     export_c_func!(CGRectIsNull(_)),
     export_c_func!(CGRectOffset(_, _, _)),
+    export_c_func!(CGRectDivide(_, _, _, _, _)),
     export_c_func!(CGRectInset(_, _, _)),
     export_c_func!(CGRectStandardize(_)),
     export_c_func!(CGRectIntegral(_)),

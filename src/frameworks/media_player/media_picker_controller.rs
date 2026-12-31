@@ -44,6 +44,27 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.diagnostic_media_event("media-picker-init", picker, nil, media_types);
     picker
 }
+// No host music library is attached. Finish presentation first, then let
+// the guest handle a normal cancellation rather than trapping it in a blank view.
+- (())viewDidAppear:(bool)animated {
+    () = msg_super![env; this viewDidAppear:animated];
+    let sel = env.objc.register_host_selector("_touchHLE_cancelUnavailable:".into(), &mut env.mem);
+    () = msg![env; this performSelector:sel withObject:nil afterDelay:0.0f64];
+}
+- (())_touchHLE_cancelUnavailable:(id)_unused {
+    let parent: id = msg![env; this parentViewController];
+    if parent == nil { return; }
+    let modal: id = msg![env; parent modalViewController];
+    if modal != this { return; }
+    let delegate = state(env, this).delegate;
+    let sel = env.objc.register_host_selector("mediaPickerDidCancel:".into(), &mut env.mem);
+    let handles: bool = msg![env; delegate respondsToSelector:sel];
+    if handles {
+        () = msg![env; delegate mediaPickerDidCancel:this];
+    } else {
+        () = msg![env; parent dismissModalViewControllerAnimated:false];
+    }
+}
 - (NSUInteger)mediaTypes {
     state(env, this).media_types
 }

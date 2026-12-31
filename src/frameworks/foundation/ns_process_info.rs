@@ -70,6 +70,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     1
 }
 
+- (id)operatingSystemName {
+    assert_process_info_singleton(env, this);
+    ns_string::get_static_str(env, "NSMACHOperatingSystem")
+}
+
 - (id)operatingSystemVersionString {
     assert_process_info_singleton(env, this); // TODO
     // Keep this consistent with UIDevice's emulated systemVersion.

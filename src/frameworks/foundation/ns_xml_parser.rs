@@ -144,6 +144,24 @@ pub const CLASSES: ClassExports = objc_classes! {
                 break;
             },
             Ok(e) => {
+                // Report malformed guest data through parserError. Raw CDATA
+                // stays binary for delegates implementing foundCDATA:.
+                let invalid = match &e {
+                    Event::Text(t) | Event::Comment(t) => t.decode().err().map(|e| e.to_string()),
+                    Event::Start(t) | Event::Empty(t) => {
+                        std::str::from_utf8(t.as_ref()).err().map(|e| e.to_string())
+                            .or_else(|| t.attributes().find_map(|a| match a {
+                                Ok(a) => a.unescape_value().err().map(|e| e.to_string()),
+                                Err(e) => Some(e.to_string()),
+                            }))
+                    }
+                    Event::End(t) => std::str::from_utf8(t.name().as_ref()).err().map(|e| e.to_string()),
+                    _ => None,
+                };
+                if let Some(error) = invalid {
+                    parse_failure = Some((reader.buffer_position(), error));
+                    break;
+                }
                 match &e {
                     Event::Start(_) => open_elements += 1,
                     Event::End(_) => open_elements = open_elements.saturating_sub(1),
@@ -158,6 +176,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     }
 
+    let end_position = reader.buffer_position();
     let (delegate, should_process_namespaces) = {
         let host = env.objc.borrow::<NSXMLParserHostObject>(this);
         (host.delegate, host.should_process_namespaces)
@@ -305,8 +324,13 @@ pub const CLASSES: ClassExports = objc_classes! {
                         .register_host_selector("parser:foundCharacters:".to_string(), &mut env.mem);
                     let responds: bool = msg![env; delegate respondsToSelector:sel];
                     if responds {
-                        let text = e.decode().unwrap().to_string();
-                        let text = from_rust_string(env, text);
+                        let text = match e.decode() {
+                            Ok(text) => from_rust_string(env, text.into_owned()),
+                            Err(error) => {
+                                parse_failure = Some((end_position, error.to_string()));
+                                break;
+                            }
+                        };
                         let text = autorelease(env, text);
                         () = msg![env; delegate parser:this foundCharacters:text];
                     }
@@ -540,20 +564,22 @@ mod tests {
         let stack = env.mem.alloc(1024);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 1024;
         let pool: id = msg_class![env; NSAutoreleasePool new];
-        let xml = b"<root>";
-        let length = xml.len() as u32;
-        let bytes = env.mem.alloc(length);
-        env.mem.bytes_at_mut(bytes.cast(), length).copy_from_slice(xml);
-        let data: id = msg_class![env; NSData dataWithBytes:(bytes.cast_const()) length:length];
-        let parser: id = msg_class![env; NSXMLParser alloc];
-        let parser: id = msg![env; parser initWithData:data];
+        for xml in [b"<root>".as_slice(), b"<r>\xff</r>", b"<r a='&bogus;'/>", b"<\xff/>"] {
+            let length = xml.len() as u32;
+            let bytes = env.mem.alloc(length);
+            env.mem.bytes_at_mut(bytes.cast(), length).copy_from_slice(xml);
+            let data: id = msg_class![env; NSData dataWithBytes:(bytes.cast_const()) length:length];
+            let parser: id = msg_class![env; NSXMLParser alloc];
+            let parser: id = msg![env; parser initWithData:data];
 
-        let parsed: bool = msg![env; parser parse];
-        assert!(!parsed);
-        let error: id = msg![env; parser parserError];
-        assert_ne!(error, nil);
+            let parsed: bool = msg![env; parser parse];
+            assert!(!parsed);
+            let error: id = msg![env; parser parserError];
+            assert_ne!(error, nil);
 
-        release(env, parser);
+            release(env, parser);
+            env.mem.free(bytes.cast());
+        }
         release(env, pool);
     }
 }

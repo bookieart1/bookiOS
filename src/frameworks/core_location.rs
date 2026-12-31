@@ -48,6 +48,11 @@ const CLASSES: ClassExports = objc_classes! {
     false
 }
 
+// No stored fix is available while the location provider is disabled.
+- (id)location {
+    crate::objc::nil
+}
+
 - (())setDelegate:(id)_delegate {
     // TODO
 }

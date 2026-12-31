@@ -5,8 +5,8 @@
  */
 //! The `NSScanner` class.
 
-use crate::frameworks::foundation::ns_string::{from_u16_vec, to_rust_string};
-use crate::frameworks::foundation::{unichar, NSNotFound, NSRange, NSUInteger};
+use crate::frameworks::foundation::ns_string::{from_u16_vec, scanner_units};
+use crate::frameworks::foundation::{unichar, NSUInteger};
 use crate::mem::MutPtr;
 use crate::objc::{
     autorelease, id, msg, msg_class, nil, objc_classes, release, retain, ClassExports, HostObject,
@@ -214,53 +214,37 @@ pub const CLASSES: ClassExports = objc_classes! {
             intoString:(MutPtr<id>)result { // NSString **
     skip_characters(env, this);
 
-    let NSScannerHostObject { to_be_skipped, string, len, pos } = std::mem::take(env.objc.borrow_mut::<NSScannerHostObject>(this));
-    log_dbg!("scanUpToString:'{}' intoString: from '{}' at {}", to_rust_string(env, stop_string), to_rust_string(env, string), pos);
-
-    // TODO: avoid string copying
-    let left: id = msg![env; string substringFromIndex:pos];
-    let range: NSRange = msg![env; left rangeOfString:stop_string];
-    if range.location == 0 {
-        *env.objc.borrow_mut::<NSScannerHostObject>(this) = NSScannerHostObject { to_be_skipped, string, len, pos };
-        return false;
-    }
-
-    let scan_len = if range.location == NSNotFound as NSUInteger {
-        len - pos
+    let NSScannerHostObject { string, pos, len, .. } =
+        env.objc.borrow::<NSScannerHostObject>(this).clone();
+    if pos >= len { return false; }
+    let stop = scanner_units(env, stop_string).to_vec();
+    let remaining = &scanner_units(env, string)[pos as usize..];
+    let count = if stop.is_empty() {
+        remaining.len()
     } else {
-        range.location
+        remaining.windows(stop.len()).position(|w| w == stop.as_slice()).unwrap_or(remaining.len())
     };
-    assert!(pos + scan_len <= len);
-    *env.objc.borrow_mut::<NSScannerHostObject>(this) = NSScannerHostObject { to_be_skipped, string, len, pos: pos + scan_len };
-
+    if count == 0 { return false; }
     if !result.is_null() {
-        let copy: id = msg![env; left substringToIndex:scan_len];
-        log_dbg!("scanned '{}' up to {}", to_rust_string(env, copy), pos + scan_len);
-        // Note: substring is already autoreleased
-        env.mem.write(result, copy);
+        let token = remaining[..count].to_vec();
+        let value = from_u16_vec(env, token);
+        autorelease(env, value);
+        env.mem.write(result, value);
     }
+    env.objc.borrow_mut::<NSScannerHostObject>(this).pos = pos + count as NSUInteger;
     true
 }
 
-- (bool)scanString:(id)scan_string // NSString *
-        intoString:(MutPtr<id>)result { // NSString **
+- (bool)scanString:(id)scan_string intoString:(MutPtr<id>)result {
     skip_characters(env, this);
-
-    let NSScannerHostObject { to_be_skipped, string, len, pos } = std::mem::take(env.objc.borrow_mut::<NSScannerHostObject>(this));
-    log_dbg!("scanString:{} intoString: from '{}' at {}", to_rust_string(env, scan_string), to_rust_string(env, string), pos);
-
-    // TODO: avoid string copying
-    let left: id = msg![env; string substringFromIndex:pos];
-    let same_prefix: bool = msg![env; left hasPrefix:scan_string];
-    if !same_prefix {
-        *env.objc.borrow_mut::<NSScannerHostObject>(this) = NSScannerHostObject { to_be_skipped, string, len, pos };
+    let NSScannerHostObject { string, pos, len, .. } =
+        env.objc.borrow::<NSScannerHostObject>(this).clone();
+    if pos >= len { return false; }
+    let token = scanner_units(env, scan_string).to_vec();
+    if token.is_empty() || !scanner_units(env, string)[pos as usize..].starts_with(&token) {
         return false;
     }
-
-    let scan_len: NSUInteger = msg![env; scan_string length];
-    assert!(pos + scan_len <= len);
-    *env.objc.borrow_mut::<NSScannerHostObject>(this) = NSScannerHostObject { to_be_skipped, string, len, pos: pos + scan_len };
-
+    env.objc.borrow_mut::<NSScannerHostObject>(this).pos = pos + token.len() as NSUInteger;
     if !result.is_null() {
         let copy: id = msg![env; scan_string copy];
         autorelease(env, copy);
@@ -269,20 +253,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     true
 }
 
+// NSInteger is 32 bits on the guest ABI.
+- (bool)scanInteger:(MutPtr<i32>)result {
+    msg![env; this scanInt:result]
+}
+
 - (bool)scanInt:(MutPtr<i32>)result {
     skip_characters(env, this);
-
-    let NSScannerHostObject { to_be_skipped, string, len, pos } = std::mem::take(env.objc.borrow_mut::<NSScannerHostObject>(this));
-    let left: id = msg![env; string substringFromIndex:pos];
-    if left == nil {
-        *env.objc.borrow_mut::<NSScannerHostObject>(this) = NSScannerHostObject { to_be_skipped, string, len, pos };
-        return false;
-    }
-
-    let st = to_rust_string(env, left);
+    let NSScannerHostObject { string, len, pos, .. } =
+        env.objc.borrow::<NSScannerHostObject>(this).clone();
+    let st = numeric_token(env, string, pos, len, false);
     let Some((cutoff, value)) = signed_integer_prefix(&st) else {
         log_dbg!("scanInt: no valid int found for '{}'", st);
-        *env.objc.borrow_mut::<NSScannerHostObject>(this) = NSScannerHostObject { to_be_skipped, string, len, pos };
         return false;
     };
 
@@ -292,7 +274,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         env.mem.write(result, res);
     }
 
-    *env.objc.borrow_mut::<NSScannerHostObject>(this) = NSScannerHostObject { to_be_skipped, string, len, pos: pos + cutoff as NSUInteger };
+    env.objc.borrow_mut::<NSScannerHostObject>(this).pos = pos + cutoff as NSUInteger;
     true
 }
 
@@ -303,8 +285,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if pos >= len {
         return false;
     }
-    let left: id = msg![env; string substringFromIndex:pos];
-    let text = to_rust_string(env, left).into_owned();
+    let text = numeric_token(env, string, pos, len, false);
     let Some((cutoff, value)) = signed_integer_prefix(&text) else {
         return false;
     };
@@ -323,8 +304,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if pos >= len {
         return false;
     }
-    let left: id = msg![env; string substringFromIndex:pos];
-    let text = to_rust_string(env, left).into_owned();
+    let text = numeric_token(env, string, pos, len, true);
     let Some(cutoff) = floating_point_prefix_len(&text) else {
         return false;
     };
@@ -347,8 +327,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if pos >= len {
         return false;
     }
-    let left: id = msg![env; string substringFromIndex:pos];
-    let text = to_rust_string(env, left).into_owned();
+    let text = numeric_token(env, string, pos, len, true);
     let Some(cutoff) = floating_point_prefix_len(&text) else {
         return false;
     };
@@ -366,6 +345,28 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+// Do not autorelease the entire remaining string for each number.
+// ASCII token lengths also count UTF-16 units.
+fn numeric_token(env: &mut Environment, string: id, pos: NSUInteger, len: NSUInteger, float: bool) -> String {
+    let mut token = String::new();
+    let mut decimal = false;
+    let mut exponent = false;
+    let mut sign_allowed = true;
+    for &unit in &scanner_units(env, string)[pos as usize..len as usize] {
+        let Ok(byte) = u8::try_from(unit) else { break };
+        match byte {
+            b'0'..=b'9' => {}
+            b'+' | b'-' if sign_allowed => {}
+            b'.' if float && !decimal && !exponent => decimal = true,
+            b'e' | b'E' if float && !exponent => exponent = true,
+            _ => break,
+        }
+        sign_allowed = matches!(byte, b'e' | b'E');
+        token.push(char::from(byte));
+    }
+    token
+}
 
 fn signed_integer_prefix(text: &str) -> Option<(usize, i64)> {
     let bytes = text.as_bytes();
@@ -463,6 +464,57 @@ mod tests {
     use super::*;
     use crate::frameworks::foundation::ns_string::from_rust_string;
     use crate::objc::{msg, msg_class, release};
+
+    #[test]
+    fn phase263_repeated_delimiter_and_float_without_suffix_objects() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let input = from_rust_string(env, "v=1.5;".repeat(8192));
+        let scanner: id = msg_class![env; NSScanner alloc];
+        let scanner: id = msg![env; scanner initWithString:input];
+        let equals = from_rust_string(env, "=".into());
+        let end = from_rust_string(env, ";".into());
+        let ignore: MutPtr<id> = MutPtr::null();
+        let number: MutPtr<f32> = MutPtr::null();
+        for _ in 0..8192 {
+            let found: bool = msg![env; scanner scanUpToString:equals intoString:ignore];
+            assert!(found);
+            let found: bool = msg![env; scanner scanString:equals intoString:ignore];
+            assert!(found);
+            let found: bool = msg![env; scanner scanFloat:number];
+            assert!(found);
+            let found: bool = msg![env; scanner scanString:end intoString:ignore];
+            assert!(found);
+        }
+        let found: bool = msg![env; scanner scanUpToString:end intoString:ignore];
+        assert!(!found);
+        for obj in [scanner, input, equals, end] { release(env, obj); }
+    }
+
+    #[test]
+    fn phase263_numeric_scans_repeated_and_utf16() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let input = from_rust_string(env, format!("{}-42\u{1f34e}", "1.5 ".repeat(4096)));
+        let scanner: id = msg_class![env; NSScanner alloc];
+        let scanner: id = msg![env; scanner initWithString:input];
+        let out: MutPtr<i32> = env.mem.alloc(4).cast();
+        let number: MutPtr<f32> = out.cast();
+        for _ in 0..4096 {
+            let ok: bool = msg![env; scanner scanFloat:number];
+            assert!(ok);
+            assert_eq!(env.mem.read(number), 1.5);
+        }
+        let ok: bool = msg![env; scanner scanInteger:out];
+        assert!(ok);
+        assert_eq!(env.mem.read(out), -42);
+        let pos: NSUInteger = msg![env; scanner scanLocation];
+        assert_eq!(pos, 4096 * 4 + 3);
+        let ok: bool = msg![env; scanner scanInt:out];
+        assert!(!ok);
+        assert_eq!(env.mem.read(out), -42);
+        env.mem.free(out.cast());
+        release(env, scanner);
+        release(env, input);
+    }
 
     #[test]
     fn floating_point_scans_update_location_and_preserve_output_on_failure() {

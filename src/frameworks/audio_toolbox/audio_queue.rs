@@ -1660,6 +1660,14 @@ pub fn AudioQueueStart(
 
     assert!(in_device_start_time.is_null()); // TODO
 
+    // OpenAL SourcePlay rewinds an already playing source. Repeated queue
+    // starts must preserve its cursor. Paused queues use Stopped and resume
+    // below, and refill still handles underruns independently.
+    if State::get(&mut env.framework_state).audio_queues.get(&in_aq)
+        .is_some_and(|q| q.is_running == AudioQueueIsRunning::Running) {
+        return 0;
+    }
+
     let uses_openal = State::get(&mut env.framework_state)
         .audio_queues
         .get(&in_aq)

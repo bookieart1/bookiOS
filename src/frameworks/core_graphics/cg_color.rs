@@ -231,7 +231,9 @@ pub fn from_rgba(env: &mut Environment, rgba: (CGFloat, CGFloat, CGFloat, CGFloa
 }
 
 /// Shortcut for use by `UIColor`
+#[track_caller]
 pub fn to_rgba(objc: &ObjC, color: CGColorRef) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
+    assert!(!color.is_null(), "missing backing CGColor");
     let &CGColorHostObject {
         color_space_name,
         r,

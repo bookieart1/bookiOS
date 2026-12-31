@@ -214,10 +214,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())scheduleInRunLoop:(id)run_loop forMode:(id)mode {
     assert_ne!(run_loop, nil);
+    // Custom modes are names, not an enumeration. Preserve them for
+    // removal. Offline errors still use the existing run-loop queue.
+    assert_ne!(mode, nil);
     let mode_name = to_rust_string(env, mode).into_owned();
-    assert!(mode_name == "kCFRunLoopDefaultMode" || mode_name == "kCFRunLoopCommonModes", "unimplemented stream run-loop mode {mode_name:?}");
-    let schedules = &env.objc.borrow::<SocketStream>(this).schedules;
-    if !schedules.contains(&(run_loop, mode)) {
+    let schedules = env.objc.borrow::<SocketStream>(this).schedules.clone();
+    if !schedules.iter().any(|&(r, m)| r == run_loop && to_rust_string(env, m) == mode_name) {
         retain(env, run_loop);
         retain(env, mode);
         env.objc.borrow_mut::<SocketStream>(this).schedules.push((run_loop, mode));
@@ -297,6 +299,14 @@ mod tests {
         create_pair(env, host, 443, output, MutPtr::null());
         let stream = env.mem.read(output);
         let delegate: id = msg_class![env; NSObject new];
+        let mode = ns_string::get_static_str(env, "CustomNetworkMode");
+        let run_loop: id = msg_class![env; NSRunLoop currentRunLoop];
+        for _ in 0..2 {
+            () = msg![env; stream scheduleInRunLoop:run_loop forMode:mode];
+        }
+        assert_eq!(env.objc.borrow::<SocketStream>(stream).schedules.len(), 1);
+        () = msg![env; stream removeFromRunLoop:run_loop forMode:mode];
+        assert!(env.objc.borrow::<SocketStream>(stream).schedules.is_empty());
         () = msg![env; stream setDelegate:delegate];
         let actual: id = msg![env; stream delegate];
         assert_eq!(actual, delegate);

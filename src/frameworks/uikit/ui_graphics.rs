@@ -259,6 +259,8 @@ fn phase23_pattern_background() {
     let tile = UIGraphicsGetImageFromCurrentImageContext(env);
     UIGraphicsEndImageContext(env);
     let color: id = msg_class![env; UIColor colorWithPatternImage:tile];
+    assert_eq!(super::ui_color::get_rgba(&env.objc, color), (1., 0., 0., 1.));
+    assert!(super::ui_color::solid_layer_color(env, color).is_none());
     let frame = rect(5.0, 2.0);
     let view: id = msg_class![env; UIView alloc];
     let view: id = msg![env; view initWithFrame:frame];
@@ -273,6 +275,8 @@ fn phase23_pattern_background() {
     for show in [true, false] {
         if !show {
             () = msg![env; view setBackgroundColor:nil];
+            let cleared: id = msg![env; view backgroundColor];
+            assert_eq!(cleared, nil);
         }
         () = msg![env; view drawLayer:layer inContext:ctx];
         let image = UIGraphicsGetImageFromCurrentImageContext(env);

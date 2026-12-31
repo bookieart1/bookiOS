@@ -490,6 +490,8 @@ fn convert_line_break_mode(ui_mode: UILineBreakMode) -> WrapMode {
         // TODO: support this properly; fake support is so that UILabel works,
         // which has this as its default line break mode
         UILineBreakModeTailTruncation => WrapMode::Word,
+        // Keep single-line text bounded until glyph ellipsis is supported.
+        UILineBreakModeHeadTruncation | UILineBreakModeMiddleTruncation => WrapMode::Clip,
         _ => unimplemented!("TODO: line break mode {}", ui_mode),
     }
 }

@@ -18,6 +18,7 @@ ADBannerView :UIView
 AVAsset :NSObject
 AVAudioPlayer +allocWithZone:
 AVAudioPlayer -currentTime
+AVAudioPlayer -data
 AVAudioPlayer -dealloc
 AVAudioPlayer -delegate
 AVAudioPlayer -duration
@@ -287,6 +288,7 @@ CLHeading :NSObject
 CLLocationManager +headingAvailable
 CLLocationManager +locationServicesEnabled
 CLLocationManager -headingAvailable
+CLLocationManager -location
 CLLocationManager -locationServicesEnabled
 CLLocationManager -setDelegate:
 CLLocationManager -setDesiredAccuracy:
@@ -392,6 +394,7 @@ MPMediaEntity :NSObject
 MPMediaItemCollection :MPMediaEntity
 MPMediaLibrary +defaultMediaLibrary
 MPMediaLibrary :NSObject
+MPMediaPickerController -_touchHLE_cancelUnavailable:
 MPMediaPickerController -allowsPickingMultipleItems
 MPMediaPickerController -dealloc
 MPMediaPickerController -delegate
@@ -401,6 +404,7 @@ MPMediaPickerController -prompt
 MPMediaPickerController -setAllowsPickingMultipleItems:
 MPMediaPickerController -setDelegate:
 MPMediaPickerController -setPrompt:
+MPMediaPickerController -viewDidAppear:
 MPMediaPickerController :UIViewController
 MPMediaPlaylist :MPMediaItemCollection
 MPMediaQuery +playlistsQuery
@@ -975,6 +979,7 @@ NSKeyedArchiver -encodeCGSize:forKey:
 NSKeyedArchiver -encodeConditionalObject:forKey:
 NSKeyedArchiver -encodeDouble:forKey:
 NSKeyedArchiver -encodeFloat:forKey:
+NSKeyedArchiver -encodeInt32:forKey:
 NSKeyedArchiver -encodeInt:forKey:
 NSKeyedArchiver -encodeInteger:forKey:
 NSKeyedArchiver -encodeObject:forKey:
@@ -1407,6 +1412,7 @@ NSPredicate :NSObject
 NSProcessInfo +processInfo
 NSProcessInfo -environment
 NSProcessInfo -globallyUniqueString
+NSProcessInfo -operatingSystemName
 NSProcessInfo -operatingSystemVersionString
 NSProcessInfo -physicalMemory
 NSProcessInfo -processIdentifier
@@ -1560,6 +1566,7 @@ NSString -propertyListFromStringsFileFormat
 NSString -rangeOfCharacterFromSet:
 NSString -rangeOfCharacterFromSet:options:
 NSString -rangeOfCharacterFromSet:options:range:
+NSString -rangeOfComposedCharacterSequencesForRange:
 NSString -rangeOfString:
 NSString -rangeOfString:options:
 NSString -rangeOfString:options:range:
@@ -2819,6 +2826,7 @@ UIView +allocWithZone:
 UIView +animateWithDuration:animations:
 UIView +animateWithDuration:animations:completion:
 UIView +areAnimationsEnabled
+UIView +animateWithDuration:delay:options:animations:completion:
 UIView +beginAnimations:context:
 UIView +commitAnimations
 UIView +layerClass
@@ -3260,6 +3268,7 @@ _touchHLE_NSScanner -scanDouble:
 _touchHLE_NSScanner -scanFloat:
 _touchHLE_NSScanner -scanHexInt:
 _touchHLE_NSScanner -scanInt:
+_touchHLE_NSScanner -scanInteger:
 _touchHLE_NSScanner -scanLocation
 _touchHLE_NSScanner -scanLongLong:
 _touchHLE_NSScanner -scanString:intoString:

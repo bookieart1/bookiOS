@@ -112,6 +112,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     assert_ne!(image, nil);
     let color: id = msg![env; this alloc];
     let image = crate::objc::retain(env, image);
+    // UIView still tiles the original. Solid-only paths (e.g. label
+    // rasterization) need an owned fallback instead of a null CGColor.
+    let cg: id = msg![env; image CGImage];
+    if cg != nil {
+        let tile = crate::frameworks::core_graphics::cg_image::borrow_image(&env.objc, cg);
+        let (width, height) = tile.dimensions();
+        let sample = tile.get_pixel(((width / 2) as i32, (height / 2) as i32))
+            .filter(|p| p.3 > 0.0)
+            .or_else(|| tile.pixels().chunks_exact(4).position(|p| p[3] != 0)
+                .and_then(|i| tile.get_pixel(((i % width as usize) as i32, (i / width as usize) as i32))))
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let fallback = cg_color::from_rgba(env, sample);
+        env.objc.borrow_mut::<UIColorHostObject>(color).cg_color = fallback;
+    }
     env.objc.borrow_mut::<UIColorHostObject>(color).pattern = image;
     autorelease(env, color)
 }
@@ -147,6 +161,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 // TODO: more initializers, set methods, more accessors
 
 - (id)initWithCGColor:(CGColorRef)cg_color {
+    if cg_color == nil {
+        crate::objc::release(env, this);
+        return nil;
+    }
     CGColorRetain(env, cg_color);
     env.objc.borrow_mut::<UIColorHostObject>(this).cg_color = cg_color;
     this
@@ -275,7 +293,9 @@ pub const CLASSES: ClassExports = objc_classes! {
          green:(MutPtr<CGFloat>)g
           blue:(MutPtr<CGFloat>)b
          alpha:(MutPtr<CGFloat>)a {
+    if pattern_image(env, this) != nil { return false; }
     let color = env.objc.borrow::<UIColorHostObject>(this).cg_color;
+    if color == nil { return false; }
     let (r_, g_, b_, a_) = cg_color::to_rgba(&env.objc, color);
     env.mem.write(r, r_);
     env.mem.write(g, g_);
@@ -359,6 +379,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 /// `UIColor*`.
 pub fn get_rgba(objc: &ObjC, ui_color: id) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
     let color = objc.borrow::<UIColorHostObject>(ui_color).cg_color;
+    if color == nil {
+        log_dbg!("Uninitialized UIColor used for drawing, leaving it transparent");
+        return (0., 0., 0., 0.);
+    }
     cg_color::to_rgba(objc, color)
 }
 
