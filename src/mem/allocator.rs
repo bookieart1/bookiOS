@@ -484,6 +484,15 @@ impl HeapAllocator {
         }
     }
 
+    pub(super) fn is_external(&self, base: VAddr) -> bool {
+        self.external_chunks.get_size_with_base(base).is_some()
+    }
+
+    pub(super) fn live_size(&self, base: VAddr) -> Option<u32> {
+        self.used_chunks.get_size_with_base(base)
+            .or_else(|| self.external_chunks.get_size_with_base(base)).map(|size| size.get())
+    }
+
     /// This is used for realloc
     pub fn find_allocated_size(&mut self, base: VAddr) -> GuestUSize {
         if let Some(size) = self.external_chunks.get_size_with_base(base) {

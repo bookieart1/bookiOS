@@ -5,11 +5,10 @@
  */
 //! `NSHTTPCookieStorage`.
 //!
-//! Cookies are currently kept in memory for the lifetime of the app. URL
-//! filtering is not implemented yet, so `cookiesForURL:` returns the same
-//! collection as `cookies`.
+//! Guest-local session cookies. No host cookie store or network access.
 
-use super::{ns_array, NSUInteger};
+use super::{ns_array, ns_string::{get_static_str, to_rust_string}, NSUInteger};
+use crate::Environment;
 use crate::dyld::{ConstantExports, HostConstant};
 use crate::objc::{
     autorelease, id, msg, nil, objc_classes, release, retain, ClassExports, HostObject, NSZonePtr,
@@ -19,6 +18,11 @@ type NSHTTPCookieAcceptPolicy = NSUInteger;
 const NSHTTPCookieAcceptPolicyOnlyFromMainDocumentDomain: NSHTTPCookieAcceptPolicy = 2;
 
 pub const CONSTANTS: ConstantExports = &[
+    ("_NSHTTPCookieName", HostConstant::NSString("Name")),
+    ("_NSHTTPCookieValue", HostConstant::NSString("Value")),
+    ("_NSHTTPCookiePath", HostConstant::NSString("Path")),
+    ("_NSHTTPCookieDomain", HostConstant::NSString("Domain")),
+    ("_NSHTTPCookieSecure", HostConstant::NSString("Secure")),
     (
         "_NSHTTPCookieManagerAcceptPolicyChangedNotification",
         HostConstant::NSString("NSHTTPCookieManagerAcceptPolicyChangedNotification"),
@@ -42,9 +46,103 @@ struct NSHTTPCookieStorageHostObject {
 }
 impl HostObject for NSHTTPCookieStorageHostObject {}
 
+struct Cookie {
+    properties: id,
+}
+impl HostObject for Cookie {}
+
+fn property(env: &mut Environment, properties: id, key: &'static str) -> id {
+    let key = get_static_str(env, key);
+    msg![env; properties objectForKey:key]
+}
+
+fn cookie_matches(domain: &str, path: &str, host: &str, request: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let domain = domain.to_ascii_lowercase();
+    let bare = domain.strip_prefix('.').unwrap_or(&domain);
+    !bare.is_empty() && (host == bare || (domain.starts_with('.') && host.ends_with(&domain)))
+        && (request == path || request.strip_prefix(path).is_some_and(|tail|
+            path.ends_with('/') || tail.starts_with('/')))
+}
+
+#[test]
+fn session_cookie_scope() {
+    assert!(cookie_matches(".example.test", "/a", "x.EXAMPLE.test", "/a/b"));
+    assert!(!cookie_matches(".example.test", "/a", "badexample.test", "/a"));
+    assert!(!cookie_matches("example.test", "/a", "example.test", "/ab"));
+    assert!(!cookie_matches("example.test", "/", "x.example.test", "/"));
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
+
+@implementation NSHTTPCookie: NSObject
+
++ (id)allocWithZone:(NSZonePtr)_zone {
+    env.objc.alloc_object(this, Box::new(Cookie { properties: nil }), &mut env.mem)
+}
+
++ (id)cookieWithProperties:(id)props {
+    let cookie: id = msg![env; this alloc];
+    let result: id = msg![env; cookie initWithProperties:props];
+    if result == nil { nil } else { autorelease(env, result) }
+}
+
+- (id)initWithProperties:(id)props {
+    let string = env.objc.get_known_class("NSString", &mut env.mem);
+    for key in ["Name", "Value", "Domain", "Path"] {
+        let value = property(env, props, key);
+        let valid: bool = msg![env; value isKindOfClass:string];
+        if !valid || (key != "Value" && to_rust_string(env, value).is_empty()) {
+            release(env, this);
+            return nil;
+        }
+    }
+    let properties: id = msg![env; props copy];
+    env.objc.borrow_mut::<Cookie>(this).properties = properties;
+    this
+}
+
+- (id)properties {
+    env.objc.borrow::<Cookie>(this).properties
+}
+
+- (())dealloc {
+    let properties = env.objc.borrow::<Cookie>(this).properties;
+    if properties != nil { release(env, properties); }
+    env.objc.dealloc_object(this, &mut env.mem)
+}
+
+- (id)name {
+    let props = env.objc.borrow::<Cookie>(this).properties;
+    property(env, props, "Name")
+}
+
+- (id)value {
+    let props = env.objc.borrow::<Cookie>(this).properties;
+    property(env, props, "Value")
+}
+
+- (id)path {
+    let props = env.objc.borrow::<Cookie>(this).properties;
+    property(env, props, "Path")
+}
+
+- (id)domain {
+    let props = env.objc.borrow::<Cookie>(this).properties;
+    property(env, props, "Domain")
+}
+
+- (bool)isSecure {
+    let props = env.objc.borrow::<Cookie>(this).properties;
+    let secure = property(env, props, "Secure");
+    secure != nil && msg![env; secure boolValue]
+}
+
+- (bool)isSessionOnly { true }
+
+@end
 
 @implementation NSHTTPCookieStorage: NSObject
 
@@ -88,8 +186,35 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, array)
 }
 
-- (id)cookiesForURL:(id)_url { // NSURL*
-    msg![env; this cookies]
+- (id)cookiesForURL:(id)url {
+    let mut matching = Vec::new();
+    let cookies = env.objc.borrow::<NSHTTPCookieStorageHostObject>(this).cookies.clone();
+    if !cookies.is_empty() && url != nil {
+        let host: id = msg![env; url host];
+        let scheme: id = msg![env; url scheme];
+        let path: id = msg![env; url path];
+        if host != nil && scheme != nil {
+            let host = to_rust_string(env, host);
+            let scheme = to_rust_string(env, scheme);
+            let path = if path == nil { "/".into() } else { to_rust_string(env, path) };
+            let request = if path.is_empty() { "/" } else { path.as_ref() };
+            for cookie in cookies {
+                let secure: bool = msg![env; cookie isSecure];
+                if secure && !scheme.eq_ignore_ascii_case("https") { continue; }
+                let domain: id = msg![env; cookie domain];
+                let scope: id = msg![env; cookie path];
+                if domain == nil || scope == nil { continue; }
+                let domain = to_rust_string(env, domain);
+                let scope = to_rust_string(env, scope);
+                if cookie_matches(&domain, &scope, &host, request) {
+                    retain(env, cookie);
+                    matching.push(cookie);
+                }
+            }
+        }
+    }
+    let array = ns_array::from_vec(env, matching);
+    autorelease(env, array)
 }
 
 - (())setCookie:(id)cookie { // NSHTTPCookie*

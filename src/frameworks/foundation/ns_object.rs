@@ -47,6 +47,27 @@ fn three_byte_struct(types: &str, encoding: &[u8], bytes: &[u8]) -> Option<u32> 
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]))
 }
 
+// After self and _cmd, a flat unsigned pair occupies r2 and r3.
+fn unsigned_pair(types: &str, encoding: &[u8], bytes: &[u8]) -> Option<(u32, u32)> {
+    let spec = types[types.find('{')?..].trim_end_matches(|c: char| c.is_ascii_digit());
+    let name = spec.strip_prefix('{')?.strip_suffix("=II}")?;
+    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'?')
+        || spec.as_bytes() != encoding || bytes.len() != 8 {
+        return None;
+    }
+    Some((u32::from_le_bytes(bytes[..4].try_into().ok()?),
+          u32::from_le_bytes(bytes[4..].try_into().ok()?)))
+}
+
+#[test]
+fn phase32_pair_layout() {
+    let ty = "v16@0:4{_ccBlendFunc=II}8";
+    let src = b"{_ccBlendFunc=II}";
+    assert_eq!(unsigned_pair(ty, src, &[1,0,0,0,3,3,0,0]), Some((1,771)));
+    assert_eq!(unsigned_pair(ty, b"{other=II}", &[0;8]), None);
+    assert_eq!(unsigned_pair(ty, src, &[0;7]), None);
+}
+
 // Exact, unqualified, flat three-float setter. On 32-bit ARM the
 // first two words travel in r2/r3, the third at the top of the stack.
 #[derive(Debug, PartialEq)]
@@ -272,6 +293,46 @@ fn perform_selector_on_thread(
     }
 }
 
+// A guest can release an arbitrarily long linked list from dealloc.
+// Bound native recursion while draining the same guest thread's work
+// before the outermost release returns. Headless fixtures may lack a thread.
+fn finalize_object(env: &mut Environment, this: id) {
+    let Some(thread) = env.threads.get_mut(env.current_thread) else {
+        return run_finalizer(env, this);
+    };
+    let state = &mut thread.framework_state.foundation;
+    if state.finalizer_depth >= 24 {
+        state.pending_finalizers.push(this);
+        return;
+    }
+    state.finalizer_depth += 1;
+    run_finalizer(env, this);
+    if env.get_tl_framework_state().foundation.finalizer_depth == 1 {
+        while let Some(next) = env.get_tl_framework_state().foundation.pending_finalizers.pop() {
+            run_finalizer(env, next);
+        }
+    }
+    env.get_tl_framework_state().foundation.finalizer_depth -= 1;
+}
+
+fn run_finalizer(env: &mut Environment, this: id) {
+    let class = ObjC::read_isa(this, &env.mem);
+    env.objc.mark_dealloc_call(this, env.current_thread, true);
+    () = msg![env; this dealloc];
+    let parked = env.objc.mark_dealloc_call(this, env.current_thread, false);
+    // Some framework classes free their host object directly and
+    // never call NSObject.dealloc. Do not detach from a live pool.
+    if env.objc.get_host_object(this).is_none() {
+        crate::objc::objc_removeAssociatedObjects(env, this);
+    }
+    if parked && env.objc.note_returned_dealloc(this,class,&env.mem) && env.options.display_trace {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+            log!("p28-pool returned obj={:?} class={}",this,env.objc.get_class_name(class));
+        }
+    }
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -442,21 +503,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             after,
         );
         if reached_zero {
-            let class = ObjC::read_isa(this, &env.mem);
-            env.objc.mark_dealloc_call(this, env.current_thread, true);
-            () = msg![env; this dealloc];
-            let parked = env.objc.mark_dealloc_call(this, env.current_thread, false);
-            // Some framework classes free their host object directly and
-            // never call NSObject.dealloc. Do not detach from a live pool.
-            if env.objc.get_host_object(this).is_none() {
-                crate::objc::objc_removeAssociatedObjects(env, this);
-            }
-            if parked && env.objc.note_returned_dealloc(this,class,&env.mem) && env.options.display_trace {
-                static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
-                    log!("p28-pool returned obj={:?} class={}",this,env.objc.get_class_name(class));
-                }
-            }
+            finalize_object(env, this);
         }
     }
 }
@@ -869,6 +916,16 @@ pub const CLASSES: ClassExports = objc_classes! {
                     let value: u64 = msg![env; value unsignedLongLongValue];
                     () = msg_send(env, (this, sel, value));
                 },
+                '{' if types.trim_end_matches(|c:char| c.is_ascii_digit()).ends_with("=II}") => {
+                    use super::ns_value::NSValueHostObject;
+                    let (a,b) = match env.objc.get_host_object(value)
+                        .and_then(|obj|obj.as_any().downcast_ref::<NSValueHostObject>()) {
+                        Some(NSValueHostObject::Raw {bytes,obj_c_type}) =>
+                            unsigned_pair(&types,env.mem.cstr_at(*obj_c_type),bytes),
+                        _ => None,
+                    }.expect("expected a matching unsigned pair");
+                    () = msg_send(env,(this,sel,a,b));
+                }
                 '{' if point_setter(&types) => {
                     let point = unbox_point(env, value).expect("CGPoint setter requires a matching point value");
                     () = msg_send(env, (this, sel, point));
@@ -1182,6 +1239,25 @@ forUndefinedKey:(id)key { // NSString*
 mod tests {
     use super::*;
     use crate::objc::release;
+
+    #[test]
+    fn deep_final_release_drains_owned_children_before_returning() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let mut child: id = msg_class![env; NSMutableArray new];
+        let mut objects = vec![child];
+        for _ in 0..512 {
+            let parent: id = msg_class![env; NSMutableArray new];
+            () = msg![env; parent addObject:child];
+            release(env, child);
+            objects.push(parent);
+            child = parent;
+        }
+        release(env, child);
+        assert!(objects.into_iter().all(|obj| env.objc.get_host_object(obj).is_none()));
+        let state = &env.get_tl_framework_state().foundation;
+        assert_eq!(state.finalizer_depth, 0);
+        assert!(state.pending_finalizers.is_empty());
+    }
 
     #[test]
     fn phase28_instance_self_preserves_identity_and_ownership() {

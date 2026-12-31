@@ -246,6 +246,16 @@ fn fread(
     // really does expect you to just multiply and divide like this, with no
     // attempt being made to ensure a whole number are read or written!
     let mut total_size = item_size.checked_mul(n_items).unwrap();
+    // ungetc rewinds seekable descriptors. Advance for pushed bytes even
+    // when they satisfy the entire request, as fgetc does.
+    let fd = env.mem.read(file_ptr).fd;
+    if fd != STDIN_FILENO && total_size != 0 {
+        let count = env.libc_state.stdio.get_file_host_obj_mut(&mut env.mem, file_ptr)
+            .pushbacks.len().min(total_size as usize);
+        if count > 0 && posix_io::lseek(env, fd, count as _, SEEK_CUR) < 0 {
+            return 0;
+        }
+    }
     let FILEHostObject {
         ref mut pushbacks, ..
     } = env
@@ -375,7 +385,14 @@ fn fgets(
 ) -> MutPtr<u8> {
     let mut read = 0;
     let mut tmp = str;
-    while read < size && fread(env, tmp.cast(), 1, 1, stream) != 0 {
+    if size == 0 || size > i32::MAX as u32 {
+        return Ptr::null();
+    }
+    if size == 1 {
+        env.mem.write(str, 0);
+        return str;
+    }
+    while read < size - 1 && fread(env, tmp.cast(), 1, 1, stream) != 0 {
         tmp += 1;
         read += 1;
         if env.mem.read(tmp - 1) == b'\n' {
@@ -914,6 +931,32 @@ mod tests {
         assert_eq!(setvbuf(&mut env, stream, Ptr::null(), _IONBF, 0), 0);
         assert_eq!(setvbuf(&mut env, stream, Ptr::null(), 99, 0), -1);
         assert_eq!(get_errno(&mut env), EINVAL);
+    }
+
+    #[test]
+    fn line_read_reserves_terminator_and_advances_pushed_bytes() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let root = std::env::temp_dir().join(format!("touchhle-lines-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("line.txt"), b"abcd\nef").unwrap();
+        *env.fs = crate::fs::Fs::new_fake_fs_with_writable_host_root(&root);
+        let path = env.mem.alloc_and_write_cstr(b"/line.txt");
+        let mode = env.mem.alloc_and_write_cstr(b"r");
+        let file = fopen(&mut env, path.cast_const(), mode.cast_const());
+        assert!(!file.is_null());
+        let buf = env.mem.alloc_and_write_cstr(b"12345");
+        assert_eq!(fgets(&mut env, buf, 1, file), buf);
+        assert_eq!(env.mem.read(buf), 0);
+        assert_eq!(fgetc(&mut env, file), 97);
+        assert_eq!(ungetc(&mut env, 88, file), 88);
+        assert_eq!(fgets(&mut env, buf, 4, file), buf);
+        assert_eq!(env.mem.bytes_at(buf.cast_const().cast(), 5), b"Xbc\x005");
+        assert_eq!(fgets(&mut env, buf, 4, file), buf);
+        assert_eq!(env.mem.bytes_at(buf.cast_const().cast(), 3), b"d\n\x00");
+        assert_eq!(fgetc(&mut env, file), 101);
+        assert_eq!(fclose(&mut env, file), 0);
+        std::fs::remove_file(root.join("line.txt")).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

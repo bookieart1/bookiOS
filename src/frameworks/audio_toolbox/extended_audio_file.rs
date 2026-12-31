@@ -11,7 +11,7 @@
 
 use super::audio_file::{
     kAudioFileBadPropertySizeError, kAudioFilePropertyDataFormat, kAudioFileReadPermission,
-    property_size, AudioFileClose, AudioFileGetProperty, AudioFileID, AudioFileOpenURL,
+    property_size, AudioFileClose, AudioFileGetProperty, AudioFileID, open_for_playback,
     AudioFileReadBytes,
 };
 use super::audio_queue::is_supported_audio_format;
@@ -85,7 +85,7 @@ fn ExtAudioFileOpenURL(
     );
 
     let audio_file_ptr: MutPtr<AudioFileID> = env.mem.alloc(guest_size_of::<AudioFileID>()).cast();
-    let res = AudioFileOpenURL(env, in_url, kAudioFileReadPermission, 0, audio_file_ptr);
+    let res = open_for_playback(env, in_url, kAudioFileReadPermission, 0, audio_file_ptr);
     let guest_audio_file = env.mem.read(audio_file_ptr);
     env.mem.free(audio_file_ptr.cast());
     if res != 0 {

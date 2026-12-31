@@ -26,17 +26,17 @@ use crate::window::DeviceFamily;
 // Legacy projects use language names while newer ones use language code lprojs
 // TODO: complete this list or use some crate for mapping
 pub const LANG_ID_TO_LANG_PROJ: &[(&str, &[&str])] = &[
-    ("da", &["Danish.lproj", "da.lproj"]),
-    ("nl", &["Dutch.lproj", "nl.lproj"]),
-    ("en", &["English.lproj", "en.lproj"]),
-    ("fi", &["Finnish.lproj", "fi.lproj"]),
-    ("fr", &["French.lproj", "fr.lproj"]),
-    ("de", &["German.lproj", "de.lproj"]),
-    ("it", &["Italian.lproj", "it.lproj"]),
-    ("ja", &["Japanese.lproj", "ja.lproj"]),
-    ("no", &["Norwegian.lproj", "no.lproj"]),
-    ("es", &["Spanish.lproj", "es.lproj"]),
-    ("sv", &["Swedish.lproj", "sv.lproj"]),
+    ("da", &["Danish.lproj", "da.lproj", "dan.lproj"]),
+    ("nl", &["Dutch.lproj", "nl.lproj", "nld.lproj"]),
+    ("en", &["English.lproj", "en.lproj", "eng.lproj"]),
+    ("fi", &["Finnish.lproj", "fi.lproj", "fin.lproj"]),
+    ("fr", &["French.lproj", "fr.lproj", "fra.lproj"]),
+    ("de", &["German.lproj", "de.lproj", "deu.lproj"]),
+    ("it", &["Italian.lproj", "it.lproj", "ita.lproj"]),
+    ("ja", &["Japanese.lproj", "ja.lproj", "jpn.lproj"]),
+    ("no", &["Norwegian.lproj", "no.lproj", "nor.lproj"]),
+    ("es", &["Spanish.lproj", "es.lproj", "spa.lproj"]),
+    ("sv", &["Swedish.lproj", "sv.lproj", "swe.lproj"]),
 ];
 
 #[derive(Default)]
@@ -553,11 +553,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     let langs: id = msg_class![env; NSLocale preferredLanguages];
     let lang_count: NSUInteger = msg![env; langs count];
     let mut unknown_codes = HashSet::new();
+    let mut nested_languages = Vec::new();
     for i in 0..lang_count {
         let lang_code: id = msg![env; langs objectAtIndex:i];
         let lang_code = ns_string::to_rust_string(env, lang_code); // TODO: avoid copy
         if let Some(&(_, lprojs)) = LANG_ID_TO_LANG_PROJ.iter().find(|&&(code, _)| code == lang_code) {
             for lproj in lprojs {
+                nested_languages.push(*lproj);
                 let lproj: id = ns_string::get_static_str(env, lproj);
                 let localized_path = path_for_device_resource_helper(env, this, name, lproj, directory, extension);
                 if localized_path != nil {
@@ -581,6 +583,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 
     for lproj in ["English.lproj", "en.lproj"] {
+        if !nested_languages.contains(&lproj) {
+            nested_languages.push(lproj);
+        }
         let lproj: id = ns_string::get_static_str(env, lproj);
         let path = path_for_device_resource_helper(env, this, name, lproj, directory, extension);
         if path != nil {
@@ -589,6 +594,22 @@ pub const CLASSES: ClassExports = objc_classes! {
         let path = path_for_resource_helper(env, this, name, lproj, directory, extension);
         if path != nil {
             return path;
+        }
+    }
+    // Some older bundles localize inside a resource folder. Search this
+    // layout only after every conventional candidate has missed.
+    if directory != nil && nested_locale_directory(&ns_string::to_rust_string(env, directory)) {
+        for lang in nested_languages {
+            let component = ns_string::get_static_str(env, lang);
+            let nested: id = msg![env; directory stringByAppendingPathComponent:component];
+            let path = path_for_device_resource_helper(env, this, name, nil, nested, extension);
+            if path != nil {
+                return path;
+            }
+            let path = path_for_resource_helper(env, this, name, nil, nested, extension);
+            if path != nil {
+                return path;
+            }
         }
     }
     diagnostic_resource_miss(env, this, name, extension, directory);
@@ -781,7 +802,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)allocWithZone:(NSZonePtr)_zone {
     let bundle_path = env.bundle.bundle_path().as_str().to_string();
-    let bundle_path = ns_string::main_bundle_path(env, bundle_path);
+    let bundle_path = ns_string::fixed_sandbox_path(env, bundle_path);
     let bundle_identifier = env.bundle.bundle_identifier().to_string();
     let bundle_identifier = ns_string::from_rust_string(env, bundle_identifier);
     let host_object = NSBundleHostObject {
@@ -915,6 +936,21 @@ mod tests {
             bundle_resource_root_for_layout(root, false).as_str(),
             "/Legacy.bundle"
         );
+    }
+}
+
+fn nested_locale_directory(directory: &str) -> bool {
+    directory.split('/').all(|part| {
+        !matches!(part, "" | "." | "..") && !part.to_ascii_lowercase().ends_with(".lproj")
+    })
+}
+
+#[test]
+fn nested_locale_respects_explicit_language_and_bundle_boundaries() {
+    assert!(nested_locale_directory("res"));
+    assert!(nested_locale_directory("data/menu"));
+    for dir in ["", "/res", "res/../data", "res/efigsj.lproj", "EN.LPROJ/menu"] {
+        assert!(!nested_locale_directory(dir));
     }
 }
 

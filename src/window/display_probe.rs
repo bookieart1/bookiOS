@@ -351,6 +351,57 @@ pub(super) unsafe fn native_views(context: HostObjcId, window: HostObjcId) -> (u
     )
 }
 
+#[cfg(any(test, target_os = "ios"))]
+pub(super) fn compositor_presented(compositor: usize, swapped: usize) -> bool {
+    compositor != 0 && compositor == swapped
+}
+
+#[test]
+fn protect_composed_startup_frames_until_a_direct_swap() {
+    // Artwork, then a UIKit frame with no remaining splash pixels, then
+    // a game GL frame. The first two are owned by the compositor.
+    let frames = [1, 1, 3].map(|owner| compositor_presented(1, owner));
+    assert_eq!(frames, [true, true, false]);
+    assert!(!compositor_presented(0, 0));
+}
+
+// Only restore a view owned by the window's compositor when
+// first attachment of a *different* context displaced that exact view.
+#[cfg(any(test, target_os = "ios"))]
+pub(super) fn displaced_art(before: (usize, usize), after: (usize, usize)) -> bool {
+    before.0 != 0 && before.0 == before.1 && after.0 != 0
+        && after.0 == after.1 && before.0 != after.0
+}
+
+#[test]
+fn only_restore_an_actually_displaced_launch_view() {
+    assert!(displaced_art((2, 2), (3, 3)));
+    for pair in [((2,2),(3,2)), ((0,0),(3,3)), ((2,2),(2,2)), ((2,2),(3,4)), ((1,2),(3,3))] {
+        assert!(!displaced_art(pair.0, pair.1));
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub(super) unsafe fn restore_art_view(view: usize) -> bool {
+    use std::os::raw::c_char;
+    #[link(name = "objc")]
+    extern "C" {
+        fn sel_registerName(name: *const c_char) -> HostObjcId;
+        fn objc_msgSend();
+    }
+    let responds: unsafe extern "C" fn(HostObjcId, HostObjcId, HostObjcId) -> bool =
+        std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+    let present: unsafe extern "C" fn(HostObjcId, HostObjcId) =
+        std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+    let selector = sel_registerName(b"presentAsWindowView\0".as_ptr().cast());
+    let view = view as HostObjcId;
+    if view.is_null() || !responds(view, sel_registerName(b"respondsToSelector:\0".as_ptr().cast()), selector) {
+        return false;
+    }
+    present(view, selector);
+    true
+}
+
 #[test]
 fn phase18_display_labels_and_options_are_bounded_and_independent() {
     let mut ids = DisplayIds::default();

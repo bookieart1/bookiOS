@@ -41,6 +41,7 @@ pub struct State {
     current_ctx: MutPtr<GuestALCcontext>,
     warned_invalid_contexts: HashSet<MutPtr<GuestALCcontext>>,
     warned_invalid_devices: HashSet<MutPtr<GuestALCdevice>>,
+    query_errors: HashMap<MutPtr<GuestALCdevice>, ALenum>,
     warned_null_device: bool,
     warned_mixer_rate: bool,
     warned_mixer_get_rate: bool,
@@ -197,6 +198,12 @@ fn alcCloseDevice(env: &mut Environment, device: MutPtr<GuestALCdevice>) -> bool
 }
 
 fn alcGetError(env: &mut Environment, device: MutPtr<GuestALCdevice>) -> i32 {
+    if let Some(error) = State::get(env).query_errors.remove(&device) {
+        return error;
+    }
+    if device.is_null() {
+        return al::ALC_NO_ERROR;
+    }
     let Some(&host_device) = State::get(env).devices.get(&device) else {
         if State::get(env).warned_invalid_devices.insert(device) {
             log!(
@@ -1020,14 +1027,44 @@ fn alcGetEnumValue(
 ) -> ALenum {
     todo!();
 }
+fn alc_version_component(param: ALenum, size: ALCsizei) -> Result<ALCint, ALenum> {
+    if size <= 0 {
+        return Err(al::ALC_INVALID_VALUE);
+    }
+    match param {
+        // ALC_MAJOR_VERSION and ALC_MINOR_VERSION for our OpenAL 1.1 interface.
+        0x1000 | 0x1001 => Ok(1),
+        _ => Err(al::ALC_INVALID_ENUM),
+    }
+}
+
+#[test]
+fn alc_version_queries_accept_scalar_and_oversized_buffers() {
+    assert_eq!(alc_version_component(0x1001, 4), Ok(1));
+    assert_eq!(alc_version_component(0x1000, 1), Ok(1));
+    assert_eq!(alc_version_component(0x1001, 0), Err(al::ALC_INVALID_VALUE));
+    assert_eq!(alc_version_component(-1, 4), Err(al::ALC_INVALID_ENUM));
+}
+
 fn alcGetIntegerv(
-    _env: &mut Environment,
-    _device: MutPtr<GuestALCdevice>,
-    _param: ALenum,
-    _size: ALCsizei,
-    _values: MutPtr<ALCint>,
+    env: &mut Environment,
+    device: MutPtr<GuestALCdevice>,
+    param: ALenum,
+    size: ALCsizei,
+    values: MutPtr<ALCint>,
 ) {
-    todo!();
+    let state = State::get(env);
+    let error = if !device.is_null() && !state.devices.contains_key(&device) {
+        al::ALC_INVALID_DEVICE
+    } else if values.is_null() {
+        al::ALC_INVALID_VALUE
+    } else {
+        match alc_version_component(param, size) {
+            Ok(value) => return env.mem.write(values, value),
+            Err(error) => error,
+        }
+    };
+    state.query_errors.entry(device).or_insert(error);
 }
 fn alcIsExtensionPresent(
     _env: &mut Environment,

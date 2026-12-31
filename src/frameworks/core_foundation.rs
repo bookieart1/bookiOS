@@ -141,15 +141,41 @@ fn CFShow(env: &mut Environment, obj: CFTypeRef) {
     log!("{}", to_rust_string(env, description));
 }
 
-const CONSTANTS: ConstantExports = &[(
-    "_kCFCoreFoundationVersionNumber",
-    HostConstant::Custom(|env| {
-        let version_number_ptr = env.mem.alloc_and_write(478.26f64); // iPhoneOS 2.1
-        env.mem
-            .alloc_and_write(version_number_ptr)
-            .cast()
-            .cast_const()
-    }),
-)];
+const CONSTANTS: ConstantExports = &[
+    (
+        "_kCFNull",
+        HostConstant::Custom(|env| {
+            let null: id = crate::objc::msg_class![env; NSNull null];
+            env.mem.alloc_and_write(null).cast_void().cast_const()
+        }),
+    ),
+    (
+        "_kCFCoreFoundationVersionNumber",
+        HostConstant::Custom(|env| {
+            let version_number_ptr = env.mem.alloc_and_write(478.26f64); // iPhoneOS 2.1
+            env.mem
+                .alloc_and_write(version_number_ptr)
+                .cast()
+                .cast_const()
+        }),
+    ),
+];
+
+#[test]
+fn cf_null_is_the_foundation_singleton() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(4096);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 4096;
+    let (_, HostConstant::Custom(make)) =
+        CONSTANTS.iter().find(|(name, _)| *name == "_kCFNull").unwrap()
+    else {
+        panic!("missing CFNull provider")
+    };
+    let slot = make(env);
+    let value: id = env.mem.read(slot.cast::<id>());
+    let expected: id = crate::objc::msg_class![env; NSNull null];
+    assert_ne!(value, crate::objc::nil);
+    assert_eq!(value, expected);
+}
 
 const FUNCTIONS: FunctionExports = &[export_c_func!(CFShow(_))];

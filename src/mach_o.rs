@@ -308,6 +308,29 @@ fn cpu_subtype_to_str(ty: cpu_subtype_t) -> &'static str {
     }
 }
 
+// A fat header may advertise a newer CPU than the embedded executable.
+// Prefer a self-consistent slice, retaining the previous rank as fallback.
+fn arm_slice_priority(bytes: &[u8], subtype: mach_object::cpu_subtype_t) -> (bool, u8) {
+    let rank = match subtype {
+        mach_object::CPU_SUBTYPE_ARM_V7S => 3,
+        mach_object::CPU_SUBTYPE_ARM_V7 => 2,
+        mach_object::CPU_SUBTYPE_ARM_V6 => 1,
+        _ => 0,
+    };
+    let consistent = bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe, 12, 0, 0, 0])
+        && bytes.get(8..12) == Some(&(subtype as u32).to_le_bytes()[..]);
+    (consistent, rank)
+}
+
+#[test]
+fn prefer_consistent_arm_slice_before_cpu_rank() {
+    let mut header = [0xce, 0xfa, 0xed, 0xfe, 12, 0, 0, 0, 9, 0, 0, 0];
+    let v7 = arm_slice_priority(&header, mach_object::CPU_SUBTYPE_ARM_V7);
+    assert!(v7 > arm_slice_priority(&header, mach_object::CPU_SUBTYPE_ARM_V7S));
+    header[8] = 11;
+    assert!(arm_slice_priority(&header, mach_object::CPU_SUBTYPE_ARM_V7S) > v7);
+}
+
 impl MachO {
     /// Load the all the sections from a Mach-O binary (provided as `bytes`)
     /// into the guest memory (`into_mem`), and return a struct containing
@@ -332,26 +355,22 @@ impl MachO {
                 // multiply-accumulates, half-precision conversions and
                 // integer divide to ARMv7), then ARMv7, then ARMv6. Any
                 // other ARM slice comes last.
-                fn slice_rank(subtype: mach_object::cpu_subtype_t) -> u8 {
-                    match subtype {
-                        mach_object::CPU_SUBTYPE_ARM_V7S => 3,
-                        mach_object::CPU_SUBTYPE_ARM_V7 => 2,
-                        mach_object::CPU_SUBTYPE_ARM_V6 => 1,
-                        _ => 0,
-                    }
-                }
-
                 let mut best_subslice = None;
                 let mut best_rank = None;
                 for (arch, _) in files {
                     if arch.cputype != mach_object::CPU_TYPE_ARM {
                         continue;
                     }
-                    let rank = slice_rank(arch.cpusubtype);
+                    let start = arch.offset as usize;
+                    let Some(slice) = bytes.get(start..start.saturating_add(arch.size as usize)) else {
+                        continue;
+                    };
+                    let rank = arm_slice_priority(slice, arch.cpusubtype);
+                    if !rank.0 {
+                        log!("ARM slice metadata mismatch at offset {start:#x} in {name}");
+                    }
                     if best_rank.is_none_or(|best_rank| rank > best_rank) {
-                        best_subslice = Some(
-                            &bytes[arch.offset as usize..arch.offset as usize + arch.size as usize],
-                        );
+                        best_subslice = Some(slice);
                         best_rank = Some(rank);
                     }
                 }

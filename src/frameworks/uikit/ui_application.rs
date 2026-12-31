@@ -188,6 +188,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())setStatusBarOrientation:(UIInterfaceOrientation)orientation {
     let prev_orientation = env.window().current_rotation();
+    if orientation == UIInterfaceOrientationPortrait
+        && matches!(prev_orientation, DeviceOrientation::LandscapeLeft | DeviceOrientation::LandscapeRight)
+        && super::ui_view::ui_window::locked_launch_landscape(env)
+    {
+        if env.options.display_trace { echo!("Kept landscape-only drawable during launch status bar update"); }
+        return;
+    }
     env.on_parent_stack_in_coroutine(|window, _| {window.rotate_device(match orientation {
         UIDeviceOrientationPortrait => DeviceOrientation::Portrait,
         UIDeviceOrientationPortraitUpsideDown => DeviceOrientation::PortraitUpsideDown,
@@ -299,12 +306,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     let Some((scheme, remainder)) = value.split_once(':') else {
         return false;
     };
+    // Report the caller's own declared callback schemes without claiming
+    // any external application is installed or opening a host URL.
+    if env.bundle.declares_url_scheme(scheme) {
+        return true;
+    }
     if remainder.is_empty() {
         return false;
     }
-    // These are the schemes the host bridge can actually hand off without
-    // inventing an installed third-party application. Custom URL schemes are
-    // therefore reported unavailable, matching UIApplication's query role.
     matches!(
         scheme.to_ascii_lowercase().as_str(),
         "http" | "https" | "mailto" | "tel"
@@ -352,6 +361,14 @@ pub const CLASSES: ClassExports = objc_classes! {
         retain(env, *window);
     }
     let windows = ns_array::from_vec(env, windows);
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SNAPSHOTS: AtomicUsize = AtomicUsize::new(0);
+        if SNAPSHOTS.fetch_add(1, Ordering::Relaxed) < 4 {
+            crate::frameworks::foundation::ns_autorelease_pool::trace_snapshot(env, windows);
+        }
+    }
     autorelease(env, windows)
 }
 
@@ -382,7 +399,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 // UIResponder implementation
 // From the Apple UIView docs regarding [UIResponder nextResponder]:
 // "The shared UIApplication object normally returns nil, but it returns its
-//  app delegate if that object is a subclass of UIResponder and hasn’t
+//  app delegate if that object is a subclass of UIResponder and hasnÃ¢â‚¬â„¢t
 //  already been called to handle the event."
 - (id)nextResponder {
     let delegate = msg![env; this delegate];

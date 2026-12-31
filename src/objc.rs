@@ -48,6 +48,7 @@ pub use selectors::{selector, SEL};
 use crate::mem::{ConstPtr, ConstVoidPtr, GuestUSize, MutPtr, Ptr};
 use crate::Environment;
 use classes::{
+    objc_allocateClassPair, objc_registerClassPair, class_addIvar,
     class_addMethod, class_conformsToProtocol, class_copyPropertyList, class_getClassMethod,
     class_getInstanceMethod, class_getInstanceSize, class_getInstanceVariable,
     class_getMethodImplementation, class_getProperty, class_getSuperclass, class_isMetaClass,
@@ -64,7 +65,7 @@ use messages::{
     MsgSendSuperSignature,
 };
 use methods::{method_list_t, method_t};
-use objects::{objc_object, object_getClass, HostObjectEntry};
+use objects::{objc_object, object_getClass, object_setClass, HostObjectEntry};
 use properties::{
     ivar_getOffset, ivar_getTypeEncoding, ivar_list_t, objc_copyStruct, objc_getProperty,
     objc_setProperty, object_getInstanceVariable, object_setInstanceVariable, object_setIvar,
@@ -197,6 +198,7 @@ pub struct ObjC {
     associations: HashMap<id, HashMap<u32, (id, u32)>>,
     // For participating NSObject, UIView, UIScrollView and UIViewController allocation paths.
     // Keep only those destructors whose class finished constructing.
+    pooled_allocator: Option<SEL>,
     member_dtors: HashMap<id, Vec<(crate::abi::GuestFunction, SEL)>>,
     /// Known selectors (interned method name strings).
     selectors: HashMap<String, SEL>,
@@ -210,6 +212,7 @@ pub struct ObjC {
     ///
     /// Look at the `isa` to get the metaclass for a class.
     classes: HashMap<String, Class>,
+    pending_classes: HashMap<Class, String>,
 
     /// Mutexes used in @synchronized blocks (objc_sync_enter/exit).
     sync_mutexes: HashMap<id, MutexId>,
@@ -254,10 +257,12 @@ impl ObjC {
     pub fn new() -> ObjC {
         ObjC {
             associations: HashMap::new(),
+            pooled_allocator: None,
             member_dtors: HashMap::new(),
             selectors: HashMap::new(),
             objects: HashMap::new(),
             classes: HashMap::new(),
+            pending_classes: HashMap::new(),
             sync_mutexes: HashMap::new(),
             initializer_threads: HashMap::new(),
             method_handles: HashMap::new(),
@@ -642,6 +647,9 @@ const FUNCTIONS: FunctionExports = &[
     export_c_func!(objc_msgSend_stret(_, _, _)),
     export_c_func!(objc_msgSendSuper2(_, _)),
     export_c_func!(objc_msgSendSuper2_stret(_, _, _)),
+    export_c_func!(objc_allocateClassPair(_, _, _)),
+    export_c_func!(objc_registerClassPair(_)),
+    export_c_func!(class_addIvar(_, _, _, _, _)),
     export_c_func!(objc_getClass(_)),
     export_c_func!(objc_getMetaClass(_)),
     export_c_func!(objc_setAssociatedObject(_, _, _, _)),
@@ -656,6 +664,7 @@ const FUNCTIONS: FunctionExports = &[
     export_c_func!(objc_autoreleasePoolPop(_)),
     export_c_func!(objc_storeStrong(_, _)),
     export_c_func!(object_getClass(_)),
+    export_c_func!(object_setClass(_, _)),
     export_c_func!(object_getInstanceVariable(_, _, _)),
     export_c_func!(object_setInstanceVariable(_, _, _)),
     export_c_func!(object_setIvar(_, _, _)),

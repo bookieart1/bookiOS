@@ -405,6 +405,23 @@ impl StringHostObject {
     }
 }
 
+// Legacy bundled text tables can contain isolated Windows punctuation
+// despite declaring ASCII. Never reinterpret valid UTF-8 or binary data.
+fn legacy_single_byte_text(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_err()
+        && bytes.contains(&b'\n')
+        && bytes.iter().all(|&b| matches!(b, b'\t' | b'\n' | b'\r' | 32..=126 | 128..=255)
+            && !matches!(b, 0x81 | 0x8d | 0x8f | 0x90 | 0x9d))
+        && bytes.iter().filter(|b| !b.is_ascii()).count() <= bytes.len() / 20
+}
+
+#[test]
+fn legacy_text_excludes_binary_and_utf8() {
+    assert!(legacy_single_byte_text(b"amount,price\r\nfirst,\x80100\r\n"));
+    assert!(!legacy_single_byte_text(b"amount,price\r\nfirst,\xc2\xa3100\r\n"));
+    assert!(!legacy_single_byte_text(b"amount,price\r\nfirst,\x8000\0\r\n"));
+}
+
 /// Decode Foundation's historical non-lossy ASCII representation. Printable
 /// ASCII is copied directly; non-ASCII UTF-16 code units are represented with
 /// `\\uXXXX`, and legacy writers may use three-digit octal byte escapes.
@@ -816,6 +833,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)stringWithCString:(ConstPtr<u8>)c_string
                encoding:(NSStringEncoding)encoding {
+    // Some older clients pass a missing optional C string (e.g. GL extensions).
+    // Propagate absence, without inventing text or reading the guest null page.
+    if c_string.is_null() { return nil; }
     let new: id = msg![env; this alloc];
     let new: id = msg![env; new initWithCString:c_string encoding:encoding];
     autorelease(env, new)
@@ -951,6 +971,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     assert!(C_STRING_FRIENDLY_ENCODINGS.contains(&encoding), "encoding {encoding}");
     let len: NSUInteger = env.mem.cstr_at(c_string).len().try_into().unwrap();
     msg![env; this initWithBytes:c_string length:len encoding:encoding]
+}
+
+// The guest supplies native-endian UTF-16 code units, not a byte count.
+// Delegate buffer ownership to the existing byte initializer.
+- (id)initWithCharactersNoCopy:(MutPtr<unichar>)characters
+                       length:(NSUInteger)length
+                 freeWhenDone:(bool)free_when_done {
+    let Some(bytes) = length.checked_mul(2) else {
+        if free_when_done && !characters.is_null() { env.mem.free(characters.cast_void()); }
+        release(env, this);
+        return nil;
+    };
+    msg![env; this initWithBytesNoCopy:(characters.cast::<u8>())
+                             length:bytes
+                           encoding:NSUTF16LittleEndianStringEncoding
+                       freeWhenDone:free_when_done]
 }
 
 - (id)initWithBytesNoCopy:(MutPtr<u8>)bytes
@@ -1125,8 +1161,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (NSComparisonResult)compare:(id)other { // NSString*
-    // Historical ordering for nil is unspecified. Never apply this to
-    // compare:options:, equality, sorting by default, or a nil receiver.
+    // Historical ordering for nil is unspecified. Keep missing values
+    // distinct from present strings. A nil receiver still returns zero.
     if other == nil && env.options.compare_missing_string {
         return NSOrderedDescending;
     }
@@ -1156,6 +1192,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         num
     }
 
+    if other == nil && mask == NSCaseInsensitiveSearch && env.options.compare_missing_string {
+        // Optional configuration values can be absent while the caller
+        // checks a series of named choices, then takes a default branch.
+        return NSOrderedDescending;
+    }
     if other == nil {
         let regs = env.cpu.regs();
         log!("NSString compare:options: received nil: receiver={:?} mask={:#x} pc={:#x} lr={:#x}; preserving native-contract failure", this, mask, regs[15], regs[14]);
@@ -1407,6 +1448,23 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (ConstPtr<u8>)UTF8String {
     msg![env; this cStringUsingEncoding:NSUTF8StringEncoding]
+}
+
+- (id)stringByPaddingToLength:(NSUInteger)length withString:(id)pad startingAtIndex:(NSUInteger)index {
+    let mut units = scanner_units(env, this).to_vec();
+    let length = length as usize;
+    if units.len() < length {
+        let pattern = scanner_units(env, pad);
+        let start = index as usize;
+        assert!(start < pattern.len(), "invalid NSString padding index");
+        let count = length - units.len();
+        units.extend(pattern.iter().copied().cycle().skip(start).take(count));
+    } else {
+        units.truncate(length);
+    }
+    let res = msg_class![env; _touchHLE_NSString alloc];
+    *env.objc.borrow_mut(res) = StringHostObject::Utf16(units);
+    autorelease(env, res)
 }
 
 - (id)substringToIndex:(NSUInteger)to {
@@ -1721,6 +1779,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     // TODO: avoid copy
     let text = to_rust_string(env, this);
     ui_font::size_with_font(env, font, &text, Some((size, line_break_mode)))
+}
+
+- (CGSize)sizeWithFont:(id)font
+              forWidth:(CGFloat)width
+         lineBreakMode:(UILineBreakMode)mode {
+    let text = to_rust_string(env, this);
+    let line = text.split(['\n', '\r']).next().unwrap_or("");
+    let limit = width.max(0.0);
+    let bounds = CGSize { width: limit, height: CGFloat::MAX };
+    let natural = ui_font::size_with_font(env, font, line, None);
+    if natural.width <= limit || limit == 0.0 {
+        return CGSize { width: natural.width.min(limit), height: natural.height };
+    }
+    let first = ui_font::break_lines_with_font(env, font, line, Some((bounds, mode)))
+        .first().map_or(0.0, |(width, _)| *width);
+    CGSize { width: first.min(limit), height: natural.height }
 }
 
 - (CGSize)sizeWithFont:(id)font
@@ -2231,6 +2305,16 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     };
 
+    let encoding = if encoding == NSASCIIStringEncoding && error.is_null()
+        && path_string.strip_prefix(env.bundle.bundle_path().as_str())
+            .is_some_and(|relative| relative.starts_with('/') && !relative.split('/').any(|part| part == ".."))
+        && legacy_single_byte_text(&bytes)
+    {
+        log!("Decoding legacy single-byte bundle text {:?}", path_string);
+        NSWindowsCP1252StringEncoding
+    } else {
+        encoding
+    };
     let Some(host_object) = StringHostObject::try_decode(Cow::Owned(bytes), encoding) else {
         // TODO: populate NSError when the caller requests it.
         assert!(error.is_null());
@@ -2584,8 +2668,8 @@ pub fn get_static_str(env: &mut Environment, from: &'static str) -> id {
     }
 }
 
-/// One owned immutable path per guest main bundle. Never use for arbitrary file lookups.
-pub(super) fn main_bundle_path(env: &mut Environment, path: String) -> id {
+/// Only for bounded, cached guest paths such as the main bundle and system directories. Never use for arbitrary file lookups.
+pub(super) fn fixed_sandbox_path(env: &mut Environment, path: String) -> id {
     let string: id = msg_class![env; _touchHLE_NSString_Static alloc];
     *env.objc.borrow_mut(string) = StringHostObject::Utf8(Cow::Owned(path));
     string
@@ -2597,7 +2681,7 @@ fn phase28_main_bundle_path_is_stable_but_file_names_are_releasable() {
     let stack = env.mem.alloc(0x10000);
     env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
     let pool: id = msg_class![env; NSAutoreleasePool new];
-    let path = main_bundle_path(env, "/Applications/Example.app".to_owned());
+    let path = fixed_sandbox_path(env, "/Applications/Example.app".to_owned());
     let file = from_rust_string(env, "image.png".to_owned());
     assert!(env.objc.has_static_lifetime(path));
     assert!(!env.objc.has_static_lifetime(file));
@@ -3289,6 +3373,8 @@ mod ns_string_tests {
         ] {
             let actual: NSComparisonResult = msg![env; left compare:right];
             assert_eq!(actual, expected);
+            let folded: NSComparisonResult = msg![env; left compare:right options:NSCaseInsensitiveSearch];
+            assert_eq!(folded, expected);
         }
     }
 
@@ -3310,6 +3396,25 @@ mod ns_string_tests {
     }
 
     #[test]
+    fn absent_c_string_is_distinct_from_empty() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let missing = ConstPtr::<u8>::null();
+        let absent: id = msg_class![env; NSString stringWithCString:missing encoding:NSASCIIStringEncoding];
+        assert_eq!(absent, nil);
+        let ptr = env.mem.alloc_and_write_cstr(b"");
+        let valid: id = msg_class![env; NSString stringWithCString:(ptr.cast_const()) encoding:NSASCIIStringEncoding];
+        assert_ne!(valid, nil);
+        assert_eq!(to_rust_string(env, valid), "");
+        env.mem.free(ptr.cast());
+        release(env, pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
     fn phase25_string_boolean_inherited_by_mutable_strings() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let mutable = mutable_from_rust_string(env, String::new());
@@ -3325,6 +3430,29 @@ mod ns_string_tests {
             release(env, immutable);
         }
         release(env, mutable);
+    }
+
+    #[test]
+    fn character_buffer_ownership_and_utf16_length() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let stack = env.mem.alloc(4096);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 4096;
+        for owned in [false,true] {
+            let raw = env.mem.alloc(6).cast::<unichar>();
+            for (i, unit) in "A\u{1f680}".encode_utf16().enumerate() {
+                env.mem.write(raw + i as u32, unit);
+            }
+            let receiver: id = msg_class![env; NSString alloc];
+            let value: id = msg![env; receiver initWithCharactersNoCopy:raw length:3u32 freeWhenDone:owned];
+            assert_eq!(to_rust_string(env, value), "A\u{1f680}");
+            release(env, value);
+            if !owned {
+                assert_eq!(env.mem.read(raw), 65);
+                env.mem.free(raw.cast_void());
+            }
+        }
+        env.mem.free(stack);
     }
 
     #[test]
@@ -3430,6 +3558,17 @@ mod ns_string_tests {
             NSNonLossyASCIIStringEncoding,
         )
         .is_none());
+    }
+
+    #[test]
+    fn non_lossy_ascii_resource_paths_and_unicode_round_trip() {
+        for text in ["/var/mobile/My App/gameSettings.xml", "A\\B\0\u{e9}\u{3042}\u{1f642}"] {
+            let units: Vec<_> = text.encode_utf16().collect();
+            let bytes = encode_utf16_units(&units, NSNonLossyASCIIStringEncoding, false, false).unwrap();
+            assert!(!bytes.contains(&0));
+            if text.starts_with('/') { assert_eq!(bytes, text.as_bytes()); }
+            assert_eq!(decode_non_lossy_ascii(&bytes).as_deref(), Some(text));
+        }
     }
 
     #[test]
@@ -3921,6 +4060,19 @@ fn encode_utf16_units(
     };
 
     let mut bytes = match encoding {
+        NSNonLossyASCIIStringEncoding => {
+            // Escape each UTF-16 code unit separately, including surrogate pairs.
+            let mut out = Vec::with_capacity(units.len());
+            for unit in string.encode_utf16() {
+                match unit {
+                    0x5c => out.extend_from_slice(b"\\\\"),
+                    9 | 10 | 13 | 0x20..=0x7e => out.push(unit as u8),
+                    0..=255 => out.extend_from_slice(format!("\\{unit:03o}").as_bytes()),
+                    _ => out.extend_from_slice(format!("\\u{unit:04x}").as_bytes()),
+                }
+            }
+            out
+        }
         NSUTF8StringEncoding => string.into_bytes(),
         NSASCIIStringEncoding => {
             if !lossy && !string.is_ascii() {
@@ -4183,4 +4335,21 @@ fn string_by_replacing_occurrences_inner(
     let result_ns_string = msg_class![env; _touchHLE_NSString alloc];
     *env.objc.borrow_mut(result_ns_string) = StringHostObject::Utf16(result);
     autorelease(env, result_ns_string)
+}
+
+#[cfg(test)]
+#[test]
+fn padding_cycles_from_index_and_counts_utf16_units() {
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    // The third selector argument is passed on the guest stack.
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let a = get_static_str(env, "\u{1f600}");
+    let pad = get_static_str(env, "abc");
+    let expanded: id = msg![env; a stringByPaddingToLength:7u32 withString:pad startingAtIndex:1u32];
+    assert_eq!(scanner_units(env, expanded), "\u{1f600}bcabc".encode_utf16().collect::<Vec<_>>());
+    let short: id = msg![env; expanded stringByPaddingToLength:2u32 withString:pad startingAtIndex:0u32];
+    assert_eq!(scanner_units(env, short).len(), 2);
+    release(env, pool);
 }

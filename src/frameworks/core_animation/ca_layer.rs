@@ -78,6 +78,7 @@ pub(super) struct CALayerHostObject {
     pub(super) drawable_properties: id,
     /// Last storage allocation in guest pixels, for the opt-in launch check.
     launch_storage: Option<(u32, u32)>,
+    direct_presented: bool,
     /// For CAEAGLLayer only (internal state for compositor)
     pub(super) presented_pixels: Option<(Vec<u8>, u32, u32)>,
     /// Internal, only exposed when calling `drawLayer:inContext:`
@@ -130,6 +131,7 @@ impl ContentsGravity {
 }
 
 pub(crate) fn set_launch_storage(env: &mut Environment, layer: id, size: Option<(u32, u32)>) {
+    env.objc.borrow_mut::<CALayerHostObject>(layer).direct_presented = false;
     let window = &env.framework_state.uikit.ui_view.ui_window;
     if env.options.layout_swapped_drawable && !window.launch_layout_closed && !window.launch_drawable_refit {
         let scale = env.options.scale_hack.get();
@@ -158,6 +160,17 @@ pub(crate) fn mount_geometry(env: &Environment, layer: id) -> (CGSize, CGAffineT
 pub(crate) fn visible_drawable(env: &Environment, layer: id) -> bool {
     let host = env.objc.borrow::<CALayerHostObject>(layer);
     !host.hidden && host.opacity > 0.0 && host.presented_pixels.is_some()
+}
+
+pub(crate) fn mark_direct_present(env: &mut Environment, layer: id) {
+    env.objc.borrow_mut::<CALayerHostObject>(layer).direct_presented = true;
+}
+
+pub(crate) fn presented_direct_size(env: &Environment, layer: id) -> Option<CGSize> {
+    if !env.objc.borrow::<CALayerHostObject>(layer).direct_presented {
+        return None;
+    }
+    origin_aligned_size(env, layer)
 }
 
 pub(crate) fn visible_launch_layer(env: &Environment, layer: id) -> Option<bool> {
@@ -381,6 +394,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         video_gravity: nil,
         drawable_properties: nil,
         launch_storage: None,
+        direct_presented: false,
         presented_pixels: None,
         cg_context: None,
         gles_texture: None,

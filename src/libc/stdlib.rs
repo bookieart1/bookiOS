@@ -174,7 +174,7 @@ fn free(env: &mut Environment, ptr: MutVoidPtr) {
         // "If ptr is a NULL pointer, no operation is performed."
         return;
     }
-    env.mem.free(ptr);
+    env.mem.free_guest_raw(ptr);
 }
 
 fn atexit(
@@ -354,7 +354,7 @@ fn srand(env: &mut Environment, seed: u32) {
     env.libc_state.stdlib.rand = seed;
 }
 
-// BSD's rand() seed function — we just use host system time,
+// BSD's rand() seed function â€” we just use host system time,
 // good enough for games that want fresh "fake" randomness each run.
 fn sranddev(env: &mut Environment) {
     let time = SystemTime::now()
@@ -496,6 +496,14 @@ fn initstate(
     srandom(env, seed);
     set_errno(env, 0);
     previous
+}
+
+// Keep the legacy guest PRNG separate from rand and random.
+fn arc4random_stir(env: &mut Environment) {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hash = std::collections::hash_map::RandomState::new().build_hasher();
+    hash.write_u32(env.libc_state.stdlib.arc4random);
+    env.libc_state.stdlib.arc4random = hash.finish() as u32;
 }
 
 fn arc4random(env: &mut Environment) -> u32 {
@@ -819,6 +827,74 @@ fn phase26c_strtoll_boundaries_radices_end_pointer_and_errno() {
     assert_eq!(strtoll(env, s.cast_const(), MutPtr::null(), 10), -4294967297);
 }
 
+fn wcstoull(env: &mut Environment, s: ConstPtr<wchar_t>, end: MutPtr<MutPtr<wchar_t>>, base: i32) -> u64 {
+    use crate::libc::errno::ERANGE;
+    if !end.is_null() {
+        env.mem.write(end, s.cast_mut());
+    }
+    if base != 0 && !(2..=36).contains(&base) {
+        set_errno(env, EINVAL);
+        return 0;
+    }
+    let mut i = 0u32;
+    let at = |idx: u32| u8::try_from(env.mem.read(s + idx)).unwrap_or(0xff);
+    while matches!(at(i), b' ' | 9..=13) {
+        i += 1;
+    }
+    let negative = at(i) == b'-';
+    if negative || at(i) == b'+' {
+        i += 1;
+    }
+    let radix = if matches!(base, 0 | 16) && at(i) == b'0'
+        && matches!(at(i + 1), b'x' | b'X') && at(i + 2).is_ascii_hexdigit()
+    {
+        i += 2;
+        16
+    } else if base == 0 {
+        if at(i) == b'0' { 8 } else { 10 }
+    } else {
+        base as u32
+    };
+    let start = i;
+    let mut value = Some(0u64);
+    while let Some(d) = char::from(at(i)).to_digit(radix) {
+        let d = u64::from(d);
+        value = value.and_then(|n| n.checked_mul(u64::from(radix)))
+            .and_then(|n| n.checked_add(d));
+        i += 1;
+    }
+    if i != start && !end.is_null() {
+        env.mem.write(end, (s + i).cast_mut());
+    }
+    value.map(|n| if negative { n.wrapping_neg() } else { n }).unwrap_or_else(|| {
+        set_errno(env, ERANGE);
+        u64::MAX
+    })
+}
+
+#[test]
+fn wide_unsigned_limits_and_end() {
+    use crate::libc::errno::{get_errno, ERANGE};
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let input: MutPtr<wchar_t> = env.mem.alloc(128).cast();
+    let end = env.mem.alloc_and_write(MutPtr::<wchar_t>::null());
+    for (text, base, value, consumed, error) in [
+        ("18446744073709551615", 10, u64::MAX, 20, 0),
+        ("18446744073709551616!", 10, u64::MAX, 20, ERANGE),
+        (" -0x2!", 0, u64::MAX - 1, 5, 0),
+        ("0129", 0, 10, 3, 0),
+        (" +?", 10, 0, 0, 0),
+    ] {
+        for (i, c) in text.bytes().chain([0]).enumerate() {
+            env.mem.write(input + i as u32, c as wchar_t);
+        }
+        set_errno(env, 0);
+        assert_eq!(wcstoull(env, input.cast_const(), end, base), value);
+        assert_eq!(env.mem.read(end), input + consumed);
+        assert_eq!(get_errno(env), error);
+    }
+}
+
 fn strtoull(
     env: &mut Environment,
     str: ConstPtr<u8>,
@@ -1121,6 +1197,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(srandomdev()),
     export_c_func!(random()),
     export_c_func!(arc4random()),
+    export_c_func!(arc4random_stir()),
     export_c_func!(div(_, _)),
     export_c_func!(getenv(_)),
     export_c_func!(setenv(_, _, _)),
@@ -1132,6 +1209,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(strtof_l(_, _, _)),
     export_c_func!(strtoul(_, _, _)),
     export_c_func!(wcstoul(_, _, _)),
+    export_c_func!(wcstoull(_, _, _)),
     export_c_func!(strtoull(_, _, _)),
     export_c_func!(strtoll(_, _, _)),
     export_c_func!(strtol(_, _, _)),
@@ -1477,49 +1555,36 @@ where
         } else {
             ungetc_fn(env, subject, maybe_sign);
         }
-        // We need to do base detection before we can start counting
-        // the number length, but after we maybe skipped the sign
-        // TODO: detect base and skip prefix in one pass
-        if base == 0 {
-            let curr: u8 = getc_fn(env, subject, offset + whitespace_len + len)?.into();
-            base = if curr == b'0' {
-                let next: u8 = getc_fn(env, subject, offset + whitespace_len + len + 1)?.into();
-                ungetc_fn(env, subject, next);
-                ungetc_fn(env, subject, curr);
-                if next == b'x' || next == b'X' {
-                    16
-                } else {
-                    8
-                }
-            } else {
-                ungetc_fn(env, subject, curr);
-                10
-            }
-        }
-        // Skipping prefix if needed
-        if base == 8 || base == 16 {
+        // A leading zero is a digit even if the width or EOF prevents
+        // lookahead. Only reclassify it when we consume a hex prefix.
+        if base == 0 || base == 16 {
+            let detect = base == 0;
             let curr: u8 = getc_fn(env, subject, offset + whitespace_len + len)?.into();
             if curr == b'0' {
+                if detect {
+                    base = 8;
+                }
+                chars.push(curr);
                 len += 1;
                 if len == max_length {
                     return Ok(());
                 }
-                prefix_length += 1;
-                if base == 16 {
-                    let next: u8 = getc_fn(env, subject, offset + whitespace_len + len)?.into();
-                    if next == b'x' || next == b'X' {
-                        len += 1;
-                        if len == max_length {
-                            return Ok(());
-                        }
-                        prefix_length += 1;
-                    } else {
-                        ungetc_fn(env, subject, next);
+                let next: u8 = getc_fn(env, subject, offset + whitespace_len + len)?.into();
+                if matches!(next, b'x' | b'X') {
+                    base = 16;
+                    chars.pop();
+                    prefix_length += 2;
+                    len += 1;
+                    if len == max_length {
+                        return Ok(());
                     }
                 } else {
-                    ungetc_fn(env, subject, curr);
+                    ungetc_fn(env, subject, next);
                 }
             } else {
+                if detect {
+                    base = 10;
+                }
                 ungetc_fn(env, subject, curr);
             }
         }
@@ -1555,10 +1620,6 @@ where
         }
         res
     } else {
-        // Special case - prefix of invalid octal number is a valid number 0
-        if base == 8 && prefix_length > 0 {
-            return Ok((Q::default(), whitespace_len + prefix_length));
-        }
         return Err(());
     };
     Ok((res, whitespace_len + len))

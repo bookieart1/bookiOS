@@ -287,7 +287,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     let key_ns_string = get_static_str(env, "UIButtonStatefulContent");
     let dict: id = msg![env; coder decodeObjectForKey:key_ns_string];
-    assert!(dict != nil);
+    // A button may be populated by its controller after the nib loads.
+    if dict == nil {
+        update(env, this);
+        return this;
+    }
     log_dbg!("UIButtonStatefulContent dict: {}", {
         let desc: id = msg![env; dict description];
         to_rust_string(env, desc)

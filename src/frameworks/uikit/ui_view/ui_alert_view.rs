@@ -577,6 +577,13 @@ pub const CLASSES: ClassExports = objc_classes! {
         && cancel_button == Some(0) && crate::phase1::replay_menu(&title, &message, &buttons);
     #[cfg(not(windows))]
     let exit_to_menu = false;
+    #[cfg(windows)]
+    if !exit_to_menu && !replay_ok && crate::phase1::blocked_by_prompt() {
+        // Leave UIKit presentation ownership intact pending shutdown.
+        // No synthetic button, cancellation, or delegate callback.
+        release(env, this);
+        return;
+    }
     let index = if exit_to_menu {
         Some(1)
     } else if replay_ok {

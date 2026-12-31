@@ -111,6 +111,7 @@ impl HostObject for NSRunLoopHostObject {}
 #[derive(Clone, Debug)]
 struct ObjectSelectorSource {
     target: id,
+    borrowed_finalizer: bool,
     selector: SEL,
     argument: id,
     // None represents an unrepresentably distant deadline. The request
@@ -398,7 +399,14 @@ fn add_perform_request_with_order(
     } else {
         MutPtr::null()
     };
-    retain(env, target);
+    // A synchronous sender stays inside dealloc until delivery or cancellation
+    // signals its semaphore. Retaining it here would resurrect a dying object.
+    // Delayed and asynchronous calls must still own their targets.
+    let borrowed_finalizer = should_sync && delay.is_none()
+        && env.objc.inside_final_release(target, env.current_thread);
+    if !borrowed_finalizer {
+        retain(env, target);
+    }
     retain(env, argument);
 
     let NSRunLoopHostObject {
@@ -407,6 +415,7 @@ fn add_perform_request_with_order(
     let due_by = selector_deadline(Instant::now(), delay);
     let request = ObjectSelectorSource {
         target,
+        borrowed_finalizer,
         selector,
         argument,
         due_by,
@@ -452,11 +461,12 @@ pub(crate) fn cancel_perform_requests(
         if arg_equal {
             let ObjectSelectorSource {
                 target,
+                borrowed_finalizer,
                 argument,
                 semaphore,
                 ..
             } = obj;
-            release(env, target);
+            if !borrowed_finalizer { release(env, target); }
             release(env, argument);
             if !semaphore.is_null() {
                 sem_post(env, semaphore);
@@ -507,7 +517,7 @@ pub(super) fn cancel_all_perform_requests_for_target(
             kept.push_back(request);
             continue;
         }
-        release(env, request.target);
+        if !request.borrowed_finalizer { release(env, request.target); }
         release(env, request.argument);
         if !request.semaphore.is_null() {
             sem_post(env, request.semaphore);
@@ -563,6 +573,53 @@ pub(crate) fn remove_source(env: &mut Environment, run_loop: id, source: id) {
     };
     if removed.is_some() {
         release(env, source);
+    }
+}
+
+fn deliver_request(env: &mut Environment, run_loop: id, request: ObjectSelectorSource) {
+    let ObjectSelectorSource {
+        target,
+        borrowed_finalizer,
+        selector,
+        argument,
+        due_by: _,
+        order: _,
+        semaphore,
+    } = request;
+    log_dbg!("Running object selector request {target:?} {:?} {argument:?} on run loop {run_loop:?}", selector.as_str(env.mem.as_mut()));
+    let selector_name = selector.as_str(&env.mem).to_owned();
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() && (selector_name.contains("login") || selector_name.contains("error:") || selector_name=="invoke") {
+        log!("runloop28 delivered {target:?} {selector_name} {argument:?} lr={:#x}",env.cpu.regs()[14]);
+    }
+    env.diagnostic_selector_event(
+        "delivered",
+        run_loop,
+        target,
+        &selector_name,
+        argument,
+        None,
+    );
+
+    if selector_name.ends_with(':') {
+        if needs_empty_second_argument(&selector_name, argument) {
+            if env.options.display_trace {
+                log!("runloop empty second argument for {selector_name}");
+            }
+            () = msg_send_no_type_checking(env, (target, selector, argument, nil));
+        } else {
+            () = msg_send_no_type_checking(env, (target, selector, argument));
+        }
+    } else {
+        // As on a device, a method without one ignores it.
+        () = msg_send(env, (target, selector));
+    }
+
+    if !borrowed_finalizer { release(env, target); }
+    release(env, argument);
+
+    if !semaphore.is_null() {
+        sem_post(env, semaphore);
     }
 }
 
@@ -735,49 +792,8 @@ pub(crate) fn run_with_timer_mode(
             match to_run {
                 Some(index) => {
                     // TODO: remove() is linear here
-                    let ObjectSelectorSource {
-                        target,
-                        selector,
-                        argument,
-                        due_by: _,
-                        order: _,
-                        semaphore,
-                    } = selector_objects.remove(index).unwrap();
-                    log_dbg!("Running object selector request {target:?} {:?} {argument:?} on run loop {run_loop:?}", selector.as_str(env.mem.as_mut()));
-                    let selector_name = selector.as_str(&env.mem).to_owned();
-                    #[cfg(windows)]
-    if env.options.display_trace && crate::phase1::automated() && (selector_name.contains("login") || selector_name.contains("error:") || selector_name=="invoke") {
-        log!("runloop28 delivered {target:?} {selector_name} {argument:?} lr={:#x}",env.cpu.regs()[14]);
-    }
-    env.diagnostic_selector_event(
-                        "delivered",
-                        run_loop,
-                        target,
-                        &selector_name,
-                        argument,
-                        None,
-                    );
-
-                    if selector_name.ends_with(':') {
-                        if needs_empty_second_argument(&selector_name, argument) {
-                            if env.options.display_trace {
-                                log!("runloop empty second argument for {selector_name}");
-                            }
-                            () = msg_send_no_type_checking(env, (target, selector, argument, nil));
-                        } else {
-                            () = msg_send_no_type_checking(env, (target, selector, argument));
-                        }
-                    } else {
-                        // As on a device, a method without one ignores it.
-                        () = msg_send(env, (target, selector));
-                    }
-
-                    release(env, target);
-                    release(env, argument);
-
-                    if !semaphore.is_null() {
-                        sem_post(env, semaphore);
-                    }
+                    let request = selector_objects.remove(index).unwrap();
+                    deliver_request(env, run_loop, request);
                 }
                 None => {
                     for oss in selector_objects {
@@ -872,6 +888,37 @@ pub(super) fn run_loop_for_thread(env: &mut Environment, this: Class, thread_id:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synchronous_cleanup_borrows_only_the_finalizing_target() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let run_loop: id = msg_class![env; NSRunLoop currentRunLoop];
+        let target: id = msg_class![env; NSObject new];
+        let arg: id = msg_class![env; NSObject new];
+        let sel = env.objc.register_host_selector("isEqual:".to_owned(), &mut env.mem);
+        let thread = env.current_thread;
+        assert!(env.objc.decrement_refcount(target, thread, 0, 0));
+        env.objc.mark_dealloc_call(target, thread, true);
+        let sem = add_perform_request(env, run_loop, target, sel, arg, None, true);
+        assert_eq!(env.objc.get_refcount(arg).get(), 2);
+        () = msg![env; run_loop cancelPerformSelectorsWithTarget:target];
+        assert!(env.sem_decrement(sem, false));
+        crate::libc::semaphore::host_destroy_semaphore(env, sem);
+        assert!(env.objc.inside_final_release(target, thread));
+        assert_eq!(env.objc.get_refcount(arg).get(), 1);
+        let sem = add_perform_request(env, run_loop, target, sel, arg, None, true);
+        let request = env.objc.borrow_mut::<NSRunLoopHostObject>(run_loop)
+            .selector_objects.pop_front().unwrap();
+        assert!(request.borrowed_finalizer);
+        deliver_request(env, run_loop, request);
+        assert!(env.sem_decrement(sem, false));
+        crate::libc::semaphore::host_destroy_semaphore(env, sem);
+        assert!(env.objc.inside_final_release(target, thread));
+        assert_eq!(env.objc.get_refcount(arg).get(), 1);
+        env.objc.mark_dealloc_call(target, thread, false);
+        env.objc.dealloc_object(target, &mut env.mem);
+        release(env, arg);
+    }
 
     #[test]
     fn phase28_async_on_running_thread_uses_its_run_loop() {

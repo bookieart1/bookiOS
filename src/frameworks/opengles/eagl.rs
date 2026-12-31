@@ -81,6 +81,7 @@ pub(super) struct EAGLContextHostObject {
     renderbuffer_drawable_bindings: Rc<RefCell<HashMap<GLuint, id>>>,
     fps_counter: Option<FpsCounter>,
     next_frame_due: Option<Instant>,
+    pub(super) draw_textures: Rc<RefCell<HashMap<GLuint, DrawTexture>>>,
     pub mapped_buffers: HashMap<GLuint, (MutPtr<GLvoid>, *mut GLvoid)>,
     /// On iOS, the framebuffer object SDL bound as current for this
     /// context's own view right after it was created. There is no true
@@ -92,7 +93,7 @@ pub(super) struct EAGLContextHostObject {
     /// case where we need it (see present_renderbuffer below). Always 0 on
     /// other platforms, where binding 0 is genuinely the default
     /// framebuffer.
-    drawable_framebuffer: GLuint,
+    pub(super) drawable_framebuffer: GLuint,
     /// Presentation count used for a fixed set of bounded GL-state milestones.
     diagnostic_present_snapshots: u16,
 }
@@ -144,6 +145,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)alloc {
     let host_object = Box::new(EAGLContextHostObject {
         gles_ctx: None,
+        draw_textures: Default::default(),
         renderbuffer_drawable_bindings: Rc::new(RefCell::new(HashMap::new())),
         fps_counter: None,
         next_frame_due: None,
@@ -231,6 +233,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     env.window.as_mut().unwrap().set_share_with_current_context(false);
 
+    env.objc.borrow_mut::<EAGLContextHostObject>(this).draw_textures = env.objc.borrow::<EAGLContextHostObject>(group).draw_textures.clone();
     env.objc.borrow_mut::<EAGLContextHostObject>(this).renderbuffer_drawable_bindings = env.objc.borrow::<EAGLContextHostObject>(group).renderbuffer_drawable_bindings.clone();
     this
 }
@@ -562,6 +565,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         unsafe {
             present_renderbuffer(env, this);
         }
+        crate::frameworks::core_animation::ca_layer::mark_direct_present(env, drawable);
     } else {
         if fullscreen_layer != nil {
             // If there's a single layer that covers the screen, and this isn't
@@ -1056,9 +1060,14 @@ unsafe fn present_renderbuffer(env: &mut Environment, _context: id) {
         old_capabilities
     };
     let old_matrix_mode: GLenum = get_int(gles, gles11::MATRIX_MODE) as _;
+    // Guest matrix stacks may already be full. A failed Push followed by
+    // LoadIdentity and Pop destroys guest state on shallow native ES stacks.
+    // Preserve the tops without changing stack depth. Texture unit state
+    // is already snapshotted above.
+    let modelview_top: [GLfloat; 16] = get_floats(gles, gles11::MODELVIEW_MATRIX);
+    let projection_top: [GLfloat; 16] = get_floats(gles, gles11::PROJECTION_MATRIX);
     for mode in [gles11::MODELVIEW, gles11::PROJECTION, gles11::TEXTURE] {
         gles.MatrixMode(mode);
-        gles.PushMatrix();
         gles.LoadIdentity();
     }
     let old_color: [GLfloat; 4] = get_floats(gles, gles11::CURRENT_COLOR);
@@ -1146,10 +1155,12 @@ unsafe fn present_renderbuffer(env: &mut Environment, _context: id) {
             _ => unreachable!(),
         }
     }
-    for mode in [gles11::MODELVIEW, gles11::PROJECTION, gles11::TEXTURE] {
-        gles.MatrixMode(mode);
-        gles.PopMatrix();
-    }
+    gles.MatrixMode(gles11::MODELVIEW);
+    gles.LoadMatrixf(modelview_top.as_ptr());
+    gles.MatrixMode(gles11::PROJECTION);
+    gles.LoadMatrixf(projection_top.as_ptr());
+    gles.MatrixMode(gles11::TEXTURE);
+    gles.LoadMatrixf(texture_units[0].matrix.as_ptr());
     gles.MatrixMode(old_matrix_mode);
     gles.Color4f(old_color[0], old_color[1], old_color[2], old_color[3]);
     gles.Viewport(
@@ -1310,8 +1321,16 @@ fn phase4_readback_restores_guest_packing_and_framebuffer() {
         g.GenRenderbuffersOES(1, &mut rb);
         g.BindRenderbufferOES(RENDERBUFFER_OES, rb);
         g.RenderbufferStorageOES(RENDERBUFFER_OES, RGBA8_OES, 5, 3);
+        let mut window_fb = 0;
+        g.GenFramebuffersOES(1, &mut window_fb);
+        g.BindFramebufferOES(FRAMEBUFFER_OES, window_fb);
+        let names = super::gles_guest::FramebufferNames(window_fb);
+        assert_eq!(names.guest(get_int(g, FRAMEBUFFER_BINDING_OES) as GLuint), 0);
         g.GenFramebuffersOES(1, &mut fb);
-        g.BindFramebufferOES(FRAMEBUFFER_OES, fb);
+        let game = names.guest(fb);
+        assert_ne!(game, 0);
+        g.BindFramebufferOES(FRAMEBUFFER_OES, names.host(game).unwrap());
+        assert_eq!(names.guest(get_int(g, FRAMEBUFFER_BINDING_OES) as GLuint), game);
         g.FramebufferRenderbufferOES(
             FRAMEBUFFER_OES,
             COLOR_ATTACHMENT0_OES,
@@ -1348,7 +1367,10 @@ fn phase4_readback_restores_guest_packing_and_framebuffer() {
             assert_eq!(g.GetError(), NO_ERROR);
             pixels = data;
         }
-        g.DeleteFramebuffersOES(1, &fb);
+        g.DeleteFramebuffersOES(1, &names.host(game).unwrap());
+        assert_eq!(g.IsFramebufferOES(fb), FALSE);
+        assert_eq!(g.IsFramebufferOES(window_fb), TRUE);
+        g.DeleteFramebuffersOES(1, &window_fb);
         g.DeleteRenderbuffersOES(1, &rb);
     }
 }
@@ -1356,3 +1378,99 @@ fn phase4_readback_restores_guest_packing_and_framebuffer() {
 #[cfg(all(test,windows))]
 #[path="phase1_gl.rs"]
 mod phase1_gl;
+
+// Shared texture metadata is independent of the framebuffer and viewport.
+#[derive(Default,Clone,Copy)]
+pub(super) struct DrawTexture {
+    pub size: [GLsizei;2],
+    pub crop: [GLint;4],
+}
+
+impl DrawTexture {
+    fn coords(self) -> [f32;8] {
+        let [x,y,w,h]=self.crop.map(|v|v as f32);
+        let [tw,th]=self.size.map(|v|v.max(1) as f32);
+        [x/tw,y/th,(x+w)/tw,y/th,x/tw,(y+h)/th,(x+w)/tw,(y+h)/th]
+    }
+}
+
+#[test]
+fn draw_texture_negative_crop_and_default() {
+    assert_eq!(DrawTexture::default().coords(), [0.;8]);
+    let t=DrawTexture{size:[128,64],crop:[32,64,64,-32]};
+    assert_eq!(t.coords(),[0.25,1.,0.75,1.,0.25,0.5,0.75,0.5]);
+}
+
+// Draw into the current viewport using window coordinates. Keep fragment
+// operations (including scissor, blending and depth test) under guest control.
+pub(super) unsafe fn draw_texture(g:&mut dyn GLES, textures:&HashMap<GLuint,DrawTexture>, rect:[f32;5]) {
+    use gles11::*;
+    let [x,y,z,w,h]=rect;
+    let [vx,vy,vw,vh]=get_ints(g,VIEWPORT);
+    if vw<=0 || vh<=0 || w<=0. || h<=0. {return}
+    let left=2.*(x-vx as f32)/vw as f32-1.;
+    let bottom=2.*(y-vy as f32)/vh as f32-1.;
+    let right=left+2.*w/vw as f32;
+    let top=bottom+2.*h/vh as f32;
+    let z=z.clamp(0.,1.)*2.-1.;
+    let points=[left,bottom,z,right,bottom,z,left,top,z,right,top,z];
+    let active=get_int(g,ACTIVE_TEXTURE);
+    let client=get_int(g,CLIENT_ACTIVE_TEXTURE);
+    let buffer=get_int(g,ARRAY_BUFFER_BINDING);
+    let mode=get_int(g,MATRIX_MODE);
+    let mv=get_floats::<16>(g,MODELVIEW_MATRIX);
+    let pr=get_floats::<16>(g,PROJECTION_MATRIX);
+    let vertex=(get_int(g,VERTEX_ARRAY_BUFFER_BINDING),get_int(g,VERTEX_ARRAY_SIZE),
+        get_int(g,VERTEX_ARRAY_TYPE),get_int(g,VERTEX_ARRAY_STRIDE),get_ptr(g,VERTEX_ARRAY_POINTER));
+    let arrays=[VERTEX_ARRAY,NORMAL_ARRAY,COLOR_ARRAY].map(|a|(a,get_bool(g,a)));
+    let caps=[CULL_FACE,LIGHTING,FOG,POLYGON_OFFSET_FILL].map(|a|(a,g.IsEnabled(a)!=FALSE));
+    for (cap,on) in caps {if on {g.Disable(cap)}}
+    g.DisableClientState(COLOR_ARRAY);
+    g.DisableClientState(NORMAL_ARRAY);
+    g.EnableClientState(VERTEX_ARRAY);
+    g.BindBuffer(ARRAY_BUFFER,0);
+    g.VertexPointer(3,FLOAT,0,points.as_ptr().cast());
+    g.MatrixMode(MODELVIEW);g.LoadIdentity();
+    g.MatrixMode(PROJECTION);g.LoadIdentity();
+    g.MatrixMode(TEXTURE);
+    let mut units=Vec::new();
+    for i in 0..get_int(g,MAX_TEXTURE_UNITS) {
+        let u=TEXTURE0+i as GLenum;
+        g.ActiveTexture(u);
+        g.ClientActiveTexture(u);
+        let on=get_bool(g,TEXTURE_COORD_ARRAY);
+        let saved=if g.IsEnabled(TEXTURE_2D)!=FALSE {
+            let t=get_int(g,TEXTURE_BINDING_2D) as GLuint;
+            let coords=Box::new(textures.get(&t).copied().unwrap_or_default().coords());
+            let old=(get_int(g,TEXTURE_COORD_ARRAY_BUFFER_BINDING),get_int(g,TEXTURE_COORD_ARRAY_SIZE),
+                get_int(g,TEXTURE_COORD_ARRAY_TYPE),get_int(g,TEXTURE_COORD_ARRAY_STRIDE),
+                get_ptr(g,TEXTURE_COORD_ARRAY_POINTER),get_floats::<16>(g,TEXTURE_MATRIX),coords);
+            g.LoadIdentity();
+            g.EnableClientState(TEXTURE_COORD_ARRAY);
+            g.TexCoordPointer(2,FLOAT,0,old.6.as_ptr().cast());
+            Some(old)
+        } else {g.DisableClientState(TEXTURE_COORD_ARRAY);None};
+        units.push((u,on,saved));
+    }
+    g.DrawArrays(TRIANGLE_STRIP,0,4);
+    for (unit,on,saved) in units {
+        g.ActiveTexture(unit);
+        g.ClientActiveTexture(unit);
+        if let Some((b,n,t,s,p,m,_coords))=saved {
+            g.BindBuffer(ARRAY_BUFFER,b as _);
+            g.TexCoordPointer(n,t as _,s,p);
+            g.LoadMatrixf(m.as_ptr());
+        }
+        if on {g.EnableClientState(TEXTURE_COORD_ARRAY)}else{g.DisableClientState(TEXTURE_COORD_ARRAY)}
+    }
+    g.ActiveTexture(active as _);
+    g.ClientActiveTexture(client as _);
+    g.BindBuffer(ARRAY_BUFFER,vertex.0 as _);
+    g.VertexPointer(vertex.1,vertex.2 as _,vertex.3,vertex.4);
+    g.BindBuffer(ARRAY_BUFFER,buffer as _);
+    for (a,on) in arrays {if on {g.EnableClientState(a)}else{g.DisableClientState(a)}}
+    for (cap,on) in caps {if on {g.Enable(cap)}}
+    g.MatrixMode(MODELVIEW);g.LoadMatrixf(mv.as_ptr());
+    g.MatrixMode(PROJECTION);g.LoadMatrixf(pr.as_ptr());
+    g.MatrixMode(mode as _);
+}

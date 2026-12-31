@@ -57,6 +57,10 @@ pub struct AudioComponentInstanceHostObject {
     /// Per-input-bus formats for mixer units. Each mixer element is a distinct
     /// bus and therefore has its own stream format.
     pub mixer_input_stream_formats: Vec<Option<AudioStreamBasicDescription>>,
+    pub mixer_callbacks: Vec<Option<AURenderCallbackStruct>>,
+    pub mixer_fraction: Vec<f64>,
+    pub mixer_parameters: Vec<[f32; 5]>,
+    pub volume: f32,
     pub render_callback: Option<AURenderCallbackStruct>,
     pub render_notifies: Vec<AURenderCallbackStruct>,
     pub last_render_time: Option<Instant>,
@@ -95,6 +99,10 @@ impl Default for AudioComponentInstanceHostObject {
             input_stream_format: None,
             output_stream_format: None,
             mixer_input_stream_formats: vec![None],
+            mixer_callbacks: vec![None],
+            mixer_fraction: vec![0.0],
+            mixer_parameters: vec![[0., 0., 1., 0., 1.]],
+            volume: 1.,
             render_callback: None,
             render_notifies: Vec::new(),
             last_render_time: None,

@@ -446,6 +446,30 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, cell)
 }
 
+- (CGRect)rectForRowAtIndexPath:(id)index_path {
+    if index_path == nil {
+        return CGRect::default();
+    }
+    let section: NSInteger = msg![env; index_path section];
+    let row: NSInteger = msg![env; index_path row];
+    let bounds: CGRect = msg![env; this bounds];
+    let host = env.objc.borrow::<UITableViewHostObject>(this);
+    let Some(&count) = host.section_row_counts.get(section as usize) else {
+        return CGRect::default();
+    };
+    if row < 0 || row >= count {
+        return CGRect::default();
+    }
+    // Match reloadData's fixed height layout in content coordinates, even
+    // for rows beyond the eager cell limit. Scrolling changes bounds.origin.
+    let preceding: i64 = host.section_row_counts[..section as usize]
+        .iter().map(|&n| i64::from(n)).sum();
+    CGRect {
+        origin: CGPoint { x: 0.0, y: (preceding + i64::from(row)) as CGFloat * host.row_height },
+        size: CGSize { width: bounds.size.width, height: host.row_height },
+    }
+}
+
 - (id)cellForRowAtIndexPath:(id)index_path {
     if index_path == nil {
         return nil;
@@ -514,6 +538,13 @@ pub const CLASSES: ClassExports = objc_classes! {
             atScrollPosition:(UITableViewScrollPosition)position
                     animated:(bool)_animated {
     assert_ne!(index_path, nil, "UITableView cannot scroll to a nil index path");
+    // A controller may request its initial position before the first layout.
+    let host = env.objc.borrow::<UITableViewHostObject>(this);
+    if host.needs_initial_reload && !host.is_reloading {
+        retain(env, index_path);
+        () = msg![env; this reloadData];
+        autorelease(env, index_path);
+    }
     let section: NSInteger = msg![env; index_path section];
     let row: NSInteger = msg![env; index_path row];
     let (row_height, content_height, row_start, current_offset) = {
@@ -1009,6 +1040,20 @@ mod tests {
         let index_path: id = msg_class![env; NSIndexPath indexPathForRow:0i32 inSection:1i32];
         let found: id = msg![env; table cellForRowAtIndexPath:index_path];
         assert_eq!(found, second);
+        let mut bounds = CGRect::default();
+        bounds.size = CGSize { width: 240.0, height: 60.0 };
+        () = msg![env; table setBounds:bounds];
+        () = msg![env; table setRowHeight:32.0f32];
+        env.objc.borrow_mut::<UITableViewHostObject>(table).section_row_counts = vec![1, 600];
+        let distant: id = msg_class![env; NSIndexPath indexPathForRow:550i32 inSection:1i32];
+        let frame: CGRect = msg![env; table rectForRowAtIndexPath:distant];
+        assert_eq!(frame, CGRect {
+            origin: CGPoint { x: 0., y: 551. * 32. },
+            size: CGSize { width: 240., height: 32. },
+        });
+        let invalid: id = msg_class![env; NSIndexPath indexPathForRow:1i32 inSection:0i32];
+        let empty: CGRect = msg![env; table rectForRowAtIndexPath:invalid];
+        assert_eq!(empty, CGRect::default());
         release(env, table);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);

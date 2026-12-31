@@ -718,7 +718,8 @@ impl Environment {
 
         // Nested guest callbacks run on this guarded host stack, independently
         // of the emulated ARM stack. Reserve headroom for archive decoding.
-        let main_stack = corosensei::stack::DefaultStack::new(4 * 1024 * 1024)
+        // Allow diagnostic builds to measure deep callbacks beyond the old guard.
+        let main_stack = corosensei::stack::DefaultStack::new(if cfg!(debug_assertions) { 8 } else { 4 } * 1024 * 1024)
             .map_err(|err| format!("Could not reserve the main emulator stack: {err}"))?;
         let main_thread_init_routine = Coroutine::with_stack(main_stack, move |yielder, mut env: Environment| {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -996,7 +997,7 @@ impl Environment {
             launch_image,
             &options,
         )));
-        // Only the app picker fills a taller screen, games keep 320×480. It's
+        // Only the app picker fills a taller screen, games keep 320Ã—480. It's
         // also drawn at the screen's real resolution.
         window.as_mut().unwrap().fit_screen_to_device();
         window.as_mut().unwrap().enable_hidpi_ui();
@@ -1331,7 +1332,9 @@ impl Environment {
         let stack_high_addr = stack_alloc.to_bits() + stack_size;
         assert!(stack_high_addr.is_multiple_of(4));
 
-        let thread_routine = Coroutine::new(move |yielder, mut env: Environment| {
+        let worker_stack = corosensei::stack::DefaultStack::new(if cfg!(debug_assertions) { 4 } else { 1 } * 1024 * 1024)
+            .expect("reserve worker stack");
+        let thread_routine = Coroutine::with_stack(worker_stack, move |yielder, mut env: Environment| {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 env.with_yielder(yielder, move |env| {
                     let regs = env.cpu.regs_mut();
@@ -1370,7 +1373,7 @@ impl Environment {
 
         let new_thread_id = self.threads.len() - 1;
 
-        log_dbg!("Created new thread {} with stack {:#x}–{:#x}, will execute function {:?} with data {:?}", new_thread_id, stack_alloc.to_bits(), (stack_high_addr - 1), start_routine, user_data);
+        log_dbg!("Created new thread {} with stack {:#x}â€“{:#x}, will execute function {:?} with data {:?}", new_thread_id, stack_alloc.to_bits(), (stack_high_addr - 1), start_routine, user_data);
 
         new_thread_id
     }
@@ -1802,6 +1805,25 @@ impl Environment {
                 );
             }
 
+            #[cfg(windows)]
+            if !self.is_app_picker && !self.return_to_app_picker && self.quit_deadline.is_none()
+                && crate::phase1::stalled_script(self.cpu.regs()[cpu::Cpu::PC], self.cpu.regs()[cpu::Cpu::LR], self.current_thread)
+            {
+                // Capture the waiting threads as well as the one that happened
+                // to be running when the Windows scripted deadline expired.
+                for (tid, thread) in self.threads.iter().enumerate().take(16) {
+                    if thread.is_alive() {
+                        echo_no_panic!("stalled guest thread {tid} waiting {:?}", thread.blocked_by);
+                        if let ThreadBlock::Mutex(m) = &thread.blocked_by {
+                            let owner = (0..self.threads.len())
+                                .find(|&id| self.mutex_state.mutex_is_locked_by(*m, id));
+                            echo_no_panic!("stalled guest mutex {m} owner {owner:?}");
+                        }
+                        self.stack_trace_for_thread(tid);
+                    }
+                }
+                self.return_to_app_picker = true;
+            }
             // Only at the existing safe return boundary. Never dispatch
             // termination callbacks from inside a blocked guest call.
             if !self.is_app_picker && !self.return_to_app_picker && self.quit_deadline.is_none()
@@ -2656,7 +2678,7 @@ impl Environment {
                                 host_sem.value
                             );
                             host_sem.value -= 1;
-                            host_sem.waiting.remove(&self.current_thread);
+                            host_sem.waiting.remove(&thread_id);
                             self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
                         }

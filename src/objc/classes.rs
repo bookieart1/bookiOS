@@ -1462,6 +1462,98 @@ mod dev_244_tests {
     }
 }
 
+// Dynamic guest subclasses are invisible to lookup until registration.
+// Support ordinary subclasses only; root classes and extra class storage
+// require a different allocation layout.
+pub(super) fn objc_allocateClassPair(env: &mut Environment, parent: Class, name: ConstPtr<u8>, extra: GuestUSize) -> Class {
+    if parent == nil || name.is_null() || extra != 0 || env.objc.pending_classes.contains_key(&parent) {
+        return nil;
+    }
+    let Ok(name) = env.mem.cstr_at_utf8(name) else { return nil; };
+    let name = name.to_owned();
+    if name.is_empty() || env.objc.classes.contains_key(&name)
+        || env.objc.pending_classes.values().any(|n| n == &name) {
+        return nil;
+    }
+    let base = env.objc.borrow::<ClassHostObject>(parent);
+    if base.is_metaclass { return nil; }
+    let size = base.instance_size;
+    let meta_parent = ObjC::read_isa(parent, &env.mem);
+    let root_meta = ObjC::read_isa(meta_parent, &env.mem);
+    let blank = ClassTemplate { name: "", superclass: None, class_methods: &[], instance_methods: &[] };
+    let mut meta = ClassHostObject::from_template(&blank, true, meta_parent, &env.objc);
+    meta.name = name.clone();
+    let meta = env.objc.alloc_static_object(root_meta, Box::new(meta), &mut env.mem);
+    let mut host = ClassHostObject::from_template(&blank, false, parent, &env.objc);
+    host.name = name.clone();
+    host.instance_start = size;
+    host.instance_size = size;
+    let class = env.objc.alloc_static_object(meta, Box::new(host), &mut env.mem);
+    env.objc.pending_classes.insert(class, name);
+    class
+}
+
+pub(super) fn objc_registerClassPair(env: &mut Environment, class: Class) {
+    if let Some(name) = env.objc.pending_classes.remove(&class) {
+        env.objc.classes.entry(name).or_insert(class);
+    }
+}
+
+pub(super) fn class_addIvar(
+    env: &mut Environment, class: Class, name: ConstPtr<u8>, size: GuestUSize, alignment: u8, types: ConstPtr<u8>,
+) -> bool {
+    if !env.objc.pending_classes.contains_key(&class) || size == 0 || name.is_null()
+        || types.is_null() || !class_getInstanceVariable(env, class, name).is_null() {
+        return false;
+    }
+    let Some(align) = 1u32.checked_shl(alignment.into()) else { return false; };
+    let name = env.mem.cstr_at_utf8(name).unwrap().to_owned();
+    let types = env.mem.cstr_at_utf8(types).unwrap().to_owned();
+    let host = env.objc.borrow_mut::<ClassHostObject>(class);
+    let Some(offset) = host.instance_size.checked_next_multiple_of(align) else { return false; };
+    let Some(end) = offset.checked_add(size) else { return false; };
+    let ivar = IVar::dynamic(&mut env.mem, &name, types, offset, alignment.into(), size);
+    host.ivars.insert(name, ivar);
+    host.instance_size = end;
+    true
+}
+
+#[test]
+fn root_without_initialize_needs_no_dispatch() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let blank = ClassTemplate { name: "PlainRoot", superclass: None, class_methods: &[], instance_methods: &[] };
+    let meta = ClassHostObject::from_template(&blank, true, nil, &env.objc);
+    let meta = env.objc.alloc_static_object(nil, Box::new(meta), &mut env.mem);
+    let root = ClassHostObject::from_template(&blank, false, nil, &env.objc);
+    let root = env.objc.alloc_static_object(meta, Box::new(root), &mut env.mem);
+    super::messages::maybe_initialize_class(env, root);
+    assert!(env.objc.borrow::<ClassHostObject>(root).is_initialized == InitializationStatus::Initialized);
+    assert!(!env.objc.initializer_threads.contains_key(&root));
+}
+
+#[test]
+fn dynamic_class_pair_registration_and_fields() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let parent = env.objc.get_known_class("NSObject", &mut env.mem);
+    let name = env.mem.alloc_and_write_cstr(b"DynamicRecord").cast_const();
+    let key = env.mem.alloc_and_write_cstr(b"score").cast_const();
+    let ty = env.mem.alloc_and_write_cstr(b"i").cast_const();
+    let cls = objc_allocateClassPair(env, parent, name, 0);
+    assert_ne!(cls, nil);
+    assert!(!env.objc.classes.contains_key("DynamicRecord"));
+    assert_eq!(objc_allocateClassPair(env, parent, name, 0), nil);
+    assert!(class_addIvar(env, cls, key, 4, 3, ty));
+    assert!(!class_addIvar(env, cls, key, 4, 3, ty));
+    assert_eq!(class_getInstanceSize(env, cls), 12);
+    objc_registerClassPair(env, cls);
+    assert_eq!(objc_getClass(env, name), cls);
+    assert!(!class_addIvar(env, cls, name, 4, 2, ty));
+    let name2 = env.mem.alloc_and_write_cstr(b"DerivedRecord").cast_const();
+    let child = objc_allocateClassPair(env, cls, name2, 0);
+    assert!(!class_addIvar(env, child, key, 4, 2, ty));
+    assert_eq!(class_getInstanceVariable(env, cls, key), class_getInstanceVariable(env, child, key));
+}
+
 pub(super) fn objc_getClass(env: &mut Environment, name: ConstPtr<u8>) -> id {
     let name_str = env.mem.cstr_at_utf8(name).unwrap();
     env.objc

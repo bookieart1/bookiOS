@@ -129,12 +129,13 @@ pub fn maybe_initialize_class(env: &mut Environment, receiver: id) {
         maybe_initialize_class(env, superclass);
     }
 
+    // Initializing a superclass may have reentered this subclass.
+    let is_initialized = env.objc.borrow::<super::ClassHostObject>(receiver).is_initialized;
+    if is_initialized == InitializationStatus::Initialized {
+        return;
+    }
+
     if is_initialized == InitializationStatus::Initializing {
-        env.objc
-            .initializer_threads
-            .get_mut(&receiver)
-            .unwrap()
-            .waiters += 1;
         let ThreadInitializer {
             mutex, cond, tid, ..
         } = *env.objc.initializer_threads.get(&receiver).unwrap();
@@ -145,6 +146,11 @@ pub fn maybe_initialize_class(env: &mut Environment, receiver: id) {
             return;
         }
 
+        env.objc
+            .initializer_threads
+            .get_mut(&receiver)
+            .unwrap()
+            .waiters += 1;
         // We are waiting for another thread to initialize, wait for it to
         // broadcast that it has finished.
         pthread_mutex_lock(env, mutex);
@@ -176,6 +182,13 @@ pub fn maybe_initialize_class(env: &mut Environment, receiver: id) {
             env.objc.try_get_class_name(receiver),
             env.current_thread
         );
+        // Guest root classes need not inherit NSObject or implement
+        // +initialize. Preserve inherited initializers for subclasses.
+        if !env.objc.object_has_method_named(&env.mem, receiver, "initialize") {
+            env.objc.borrow_mut::<super::ClassHostObject>(receiver).is_initialized =
+                InitializationStatus::Initialized;
+            return;
+        }
         let regs = *env.cpu.regs();
 
         let mutex = env.mem.alloc(guest_size_of::<pthread_mutex_t>()).cast();
@@ -536,6 +549,20 @@ Type mismatch when sending message {} to {:?}!
         // interfere with pass-through of stack arguments.
         IMP::Guest(guest_imp) => {
             guest_imp.call_without_pushing_stack_frame(env);
+            // A guest copyWithZone: can call +allocWithZone: directly, bypassing
+            // NSObject +alloc. Only check after a verified pool has parked an object.
+            if env.objc.pooled_allocator == Some(selector) && super2.is_none()
+                && message_type_info.is_none()
+            {
+                let obj = id::from_bits(env.cpu.regs()[0]);
+                if env.objc.pool_checkout(obj, receiver, &mut env.mem, env.current_thread)
+                    && env.options.display_trace {
+                    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                        log!("guest zone checkout obj={obj:?} class={}", env.objc.get_class_name(receiver));
+                    }
+                }
+            }
             env.diagnostic_end(diagnostic_call, false);
         }
     }
@@ -547,6 +574,22 @@ Type mismatch when sending message {} to {:?}!
 #[inline(never)]
 fn trace_dispatch(env: &mut Environment, receiver: id, selector: SEL, internal: bool) {
         let sel = selector.as_str(&env.mem);
+        // Stack addresses differ across host coroutines. Compare only messages
+        // observed on the same guest thread, and report high water marks.
+        thread_local! {
+            static DEPTH: std::cell::RefCell<std::collections::HashMap<usize,(usize,usize)>> =
+                std::cell::RefCell::new(std::collections::HashMap::new());
+        }
+        let here = std::ptr::addr_of!(internal) as usize;
+        DEPTH.with(|depth| {
+            let mut m = depth.borrow_mut();
+            let (base, peak) = m.entry(env.current_thread).or_insert((here,0));
+            let used = base.saturating_sub(here);
+            if used > *peak + 131072 {
+                *peak = used;
+                log!("host-depth thread={} bytes={} selector={} caller={:#x}", env.current_thread,used,sel,env.cpu.regs()[14]);
+            }
+        });
         // Skip the Windows UI observer for common collection, value and
         // text messages. This only gates logging, never method dispatch.
         if !matches!(sel, "pointerValue" | "unsignedIntValue" | "objectAtIndex:" | "count" | "objectForKey:" | "addObject:" |

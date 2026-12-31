@@ -909,6 +909,27 @@ mod tests {
     }
 
     #[test]
+    fn scan_integer_overwrites_previous_value_at_end_of_input() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let out = env.mem.alloc_and_write(64_i32);
+        for (input, spec, expected) in [
+            ("0", "%i", 0), ("-0", "%i", 0), ("09", "%1i", 0),
+            ("073", "%i", 59), ("0x10", "%i", 16), ("480", "%i", 480),
+        ] {
+            env.mem.write(out, 64_i32);
+            let source = env.mem.alloc_and_write_cstr(input.as_bytes());
+            let format = env.mem.alloc_and_write_cstr(spec.as_bytes());
+            env.cpu.regs_mut()[0] = out.to_bits();
+            let args = VaList::for_test(0, ConstVoidPtr::from_bits(0));
+            assert_eq!(sscanf_common(&mut env, source.cast_const(), format.cast_const(), args), 1);
+            assert_eq!(env.mem.read(out), expected);
+            env.mem.free(source.cast());
+            env.mem.free(format.cast());
+        }
+        env.mem.free(out.cast());
+    }
+
+    #[test]
     fn dev_245_sscanf_ll_writes_guest_64_bit_integer() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let source = env.mem.alloc_and_write_cstr(b"-4294967297");

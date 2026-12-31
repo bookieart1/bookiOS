@@ -29,7 +29,6 @@ pub mod ui_tab_bar_controller;
 
 #[derive(Default)]
 pub(crate) struct UIViewControllerHostObject {
-    #[cfg(windows)]
     launch_checked: bool,
     decoded_view_pending: bool,
     pub(super) navigation_inset: bool,
@@ -65,8 +64,11 @@ impl HostObject for UIViewControllerHostObject {}
 
 // A controller that first appeared in portrait is no longer launching on
 // later attachments either. Consume the opportunity before calling guest code.
-#[cfg(windows)]
 pub(crate) fn claim_first_mount(env: &mut Environment, controller: id) -> bool {
+    if !env.objc.get_host_object(controller)
+        .is_some_and(|obj| obj.as_any().is::<UIViewControllerHostObject>()) {
+        return false;
+    }
     let host = env.objc.borrow_mut::<UIViewControllerHostObject>(controller);
     !std::mem::replace(&mut host.launch_checked, true)
 }
@@ -576,6 +578,17 @@ pub const CLASSES: ClassExports = objc_classes! {
     if presented == movie {
         () = msg![env; this dismissModalViewControllerAnimated:true];
     }
+}
+
+// The window owns launch geometry. Overrides can call these base hooks
+// without triggering a second transform or another round of notifications.
+- (())willRotateToInterfaceOrientation:(UIInterfaceOrientation)_target duration:(f64)_duration {
+}
+
+- (())willAnimateRotationToInterfaceOrientation:(UIInterfaceOrientation)_target duration:(f64)_duration {
+}
+
+- (())didRotateFromInterfaceOrientation:(UIInterfaceOrientation)_previous {
 }
 
 - (bool)shouldAutorotateToInterfaceOrientation:(UIInterfaceOrientation)interface_orientation {

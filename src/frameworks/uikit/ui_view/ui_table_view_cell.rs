@@ -65,7 +65,7 @@ impl Default for UITableViewCellHostObject {
 
 fn init_common(env: &mut crate::Environment, this: id, reuse_identifier: id) -> id {
     let reuse_identifier: id = msg![env; reuse_identifier copy];
-    let content_view: id = msg_class![env; UIView new];
+    let content_view: id = msg_class![env; UITableViewCellContentView new];
     let text_label: id = msg_class![env; UILabel new];
     let detail_text_label: id = msg_class![env; UILabel new];
     // UILabel defaults to white here. The cell owns the row background.
@@ -158,6 +158,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
 
+@implementation UITableViewCellContentView: UIView
+@end
+
 @implementation UITableViewCell: UIView
 
 + (id)allocWithZone:(NSZonePtr)_zone {
@@ -180,7 +183,34 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)initWithCoder:(id)coder {
     let this: id = msg_super![env; this initWithCoder:coder];
-    init_common(env, this, nil)
+    let decode = |env: &mut crate::Environment, name: &'static str| -> id {
+        let key = crate::frameworks::foundation::ns_string::get_static_str(env, name);
+        msg![env; coder decodeObjectForKey:key]
+    };
+    let identifier = decode(env, "UIReuseIdentifier");
+    let content = decode(env, "UIContentView");
+    if content == nil {
+        return init_common(env, this, identifier);
+    }
+    // UIView may already have mounted this subtree from UISubviews.
+    // Preserve its outlets and do not cover it with an empty second view.
+    retain(env, content);
+    let parent: id = msg![env; content superview];
+    if parent == nil {
+        () = msg![env; this addSubview:content];
+    }
+    let identifier: id = msg![env; identifier copy];
+    let label = decode(env, "UITextLabel");
+    let detail = decode(env, "UIDetailTextLabel");
+    let image = decode(env, "UIImageView");
+    for child in [label, detail, image] { retain(env, child); }
+    let host = env.objc.borrow_mut::<UITableViewCellHostObject>(this);
+    host.content_view = content;
+    host.reuse_identifier = identifier;
+    host.text_label = label;
+    host.detail_text_label = detail;
+    host.image_view = image;
+    this
 }
 
 - (())dealloc {

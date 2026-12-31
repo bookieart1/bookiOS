@@ -20,6 +20,7 @@ pub const EIO: i32 = 5;
 pub const E2BIG: i32 = 7;
 pub const ENXIO: i32 = 6;
 pub const EBADF: i32 = 9;
+pub const ENOTTY: i32 = 25;
 pub const ECHILD: i32 = 10;
 pub const EDEADLK: i32 = 11;
 pub const ENOMEM: i32 = 12;
@@ -125,6 +126,7 @@ fn strerror(env: &mut Environment, err_num: i32) -> ConstPtr<u8> {
             E2BIG => "Argument list too long",
             ENXIO => "Device not configured",
             EBADF => "Bad file descriptor",
+            ENOTTY => "Inappropriate ioctl for device",
             ECHILD => "No child processes",
             EDEADLK => "Resource deadlock avoided",
             ENOMEM => "Cannot allocate memory",

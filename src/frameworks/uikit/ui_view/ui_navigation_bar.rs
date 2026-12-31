@@ -145,6 +145,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg_super![env; this initWithCoder:coder]
 }
 
+// A navigation bar owns its drawing method. A guest replacing it via
+// class_getInstanceMethod must not change UIView drawing for the entire app.
+// The standard appearance is supplied by the bar layer in style_managed_bar.
+- (())drawRect:(CGRect)_rect {
+    msg_super![env; this drawRect:_rect]
+}
+
 - (id)delegate {
     env.objc.borrow::<UINavigationBarHostObject>(this).delegate
 }
@@ -286,6 +293,9 @@ fn phase28_standalone_bar_observes_top_and_releases_replaced_title() {
     let bar: id = msg_class![env; UINavigationBar alloc];
     let frame = CGRect { origin: CGPoint::default(), size: CGSize { width:320.0, height:44.0 } };
     let bar: id = msg![env; bar initWithFrame:frame];
+    let sel = env.objc.lookup_selector("drawRect:").unwrap();
+    assert!(env.objc.object_has_uninherited_method(&env.mem, bar, sel));
+    assert!(!super::has_custom_drawing(env, bar));
     let first: id = msg_class![env; UINavigationItem new];
     let second: id = msg_class![env; UINavigationItem new];
     let title: id = msg_class![env; UIView new];

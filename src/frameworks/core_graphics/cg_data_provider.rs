@@ -252,6 +252,7 @@ fn CGDataProviderCreateWithFilename(
     env: &mut Environment,
     filename: ConstPtr<u8>,
 ) -> CGDataProviderRef {
+    if filename.is_null() { return id::null(); }
     log_dbg!(
         "CGDataProviderCreateWithFilename('{:?}')",
         env.mem.cstr_at_utf8(filename)
@@ -292,6 +293,7 @@ fn CGDataProviderCreateWithCFData(env: &mut Environment, data: CFDataRef) -> CGD
 #[test]
 fn cg_data_provider_missing_data_returns_null() {
     let mut env = Environment::new_fake_for_test();
+    assert!(CGDataProviderCreateWithFilename(&mut env, ConstPtr::null()).is_null());
     assert!(CGDataProviderCreateWithCFData(&mut env, id::null()).is_null());
 }
 

@@ -126,7 +126,7 @@ impl State {
     }
 
     pub(crate) fn is_fd_open(&mut self, fd: FileDescriptor) -> bool {
-        self.files.get(fd_to_file_idx(fd)).is_some()
+        fd >= NORMAL_FILENO_BASE && self.file_for_fd(fd).is_some()
     }
 }
 

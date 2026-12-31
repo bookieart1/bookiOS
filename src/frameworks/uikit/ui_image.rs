@@ -235,6 +235,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (CGSize)size {
     let image = env.objc.borrow::<UIImageHostObject>(this).cg_image;
+    if image == nil { return CGSize::default(); }
     let (width, height) = cg_image::borrow_image(&env.objc, image).dimensions();
     CGSize {
         width: width as _,
@@ -257,6 +258,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     let context = UIGraphicsGetCurrentContext(env);
     let image = env.objc.borrow::<UIImageHostObject>(this).cg_image;
+    if image == nil || context == nil { return; }
     if let Some(rendered) = stretch_for_size(env, this, rect.size) {
         draw_ui_image(env, context, rect, rendered);
         CGImageRelease(env, rendered);
@@ -279,6 +281,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
     let image = env.objc.borrow::<UIImageHostObject>(this).cg_image;
+    if image == nil { return; }
     let rect = CGRect {
         origin: point,
         size: CGSize {
@@ -296,6 +299,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
     let image = env.objc.borrow::<UIImageHostObject>(this).cg_image;
+    if image == nil { return; }
     let tile_width = CGImageGetWidth(env, image) as CGFloat;
     let tile_height = CGImageGetHeight(env, image) as CGFloat;
     if tile_width <= 0.0

@@ -142,6 +142,7 @@ pub struct UIViewHostObject {
     pub(super) gesture_recognizers: Vec<id>,
     /// Whether `layoutSubviews` should be called before the next frame.
     pub(super) needs_layout: bool,
+    laying_out_drawable: bool,
     accessibility_element: bool,
     accessibility_traits: u64,
     autoresizes_subviews: bool,
@@ -170,6 +171,7 @@ impl Default for UIViewHostObject {
             exclusive_touch: false,
             gesture_recognizers: Vec::new(),
             needs_layout: true,
+            laying_out_drawable: false,
             accessibility_element: false,
             accessibility_traits: 0,
             autoresizes_subviews: true,
@@ -561,7 +563,15 @@ fn has_custom_drawing(env: &mut Environment, this: id) -> bool {
     let base = env.objc.get_known_class("UIView", &mut env.mem);
     ["drawRect:", "drawLayer:inContext:"].iter().any(|name| {
         let sel = env.objc.lookup_selector(name).unwrap();
-        env.objc.class_overrides_method_of_superclass(class, sel, base)
+        if !env.objc.class_overrides_method_of_superclass(class, sel, base) {
+            return false;
+        }
+        // The built-in navigation bar draws via layer contents. Only allocate
+        // a drawing backing store when a guest supplies its own implementation.
+        if *name == "drawRect:" {
+            return !env.objc.resolves_to_host_method_on(class, sel, "UINavigationBar");
+        }
+        true
     })
 }
 
@@ -611,6 +621,27 @@ fn resize_axis(start: CGFloat, length: CGFloat, old: CGFloat, new: CGFloat, mask
     (start + share(0), (length + share(1)).max(0.0))
 }
 
+// During launch the controller may start in portrait with its GL child
+// already sized for the incoming landscape bounds. Applying the whole
+// rotation delta again would make a 480x320 drawable 640x160.
+fn already_fits_rotation(old: CGSize, new: CGSize, frame: CGRect, mask: u32) -> bool {
+    mask == 18 && frame.origin == CGPoint::default() && old.width > 0.0
+        && old.height > old.width && frame.size.width == old.height
+        && frame.size.height == old.width && (new.width - old.height).abs() < 0.01
+        && (new.height - old.width).abs() < 0.01
+}
+
+#[test]
+fn only_skip_full_size_flexible_landscape_surfaces() {
+    let old = CGSize { width: 320., height: 480. };
+    let new = CGSize { width: 480., height: 320.00003 };
+    let frame = CGRect { origin: CGPoint::default(), size: CGSize { width: 480., height: 320. } };
+    assert!(already_fits_rotation(old, new, frame, 18));
+    assert!(!already_fits_rotation(old, new, CGRect { size: old, ..frame }, 18));
+    assert!(!already_fits_rotation(old, new, frame, 2));
+    assert!(!already_fits_rotation(old, old, frame, 18));
+}
+
 fn resize_children(env: &mut Environment, this: id, old: CGSize, new: CGSize) {
     let parent = env.objc.borrow::<UIViewHostObject>(this);
     if old == new || !parent.autoresizes_subviews || parent.subviews.is_empty() {
@@ -627,6 +658,16 @@ fn resize_children(env: &mut Environment, this: id, old: CGSize, new: CGSize) {
             let transform: CGAffineTransform = msg![env; layer affineTransform];
             if transform.is_identity() {
                 let frame: CGRect = msg![env; layer frame];
+                if already_fits_rotation(old, new, frame, mask)
+                    && !env.framework_state.uikit.ui_view.ui_window.first_game_present
+                    && !env.framework_state.uikit.ui_view.ui_window.launch_layout_closed
+                    && env.objc.borrow::<UIViewHostObject>(this).subviews.as_slice() == [child]
+                    && env.objc.try_get_class_name(crate::objc::ObjC::read_isa(layer, &env.mem)) == Some("CAEAGLLayer")
+                {
+                    if env.options.display_trace { log!("preserved existing rotated drawable {child:?}"); }
+                    release(env, child);
+                    continue;
+                }
                 let (x, width) = resize_axis(frame.origin.x, frame.size.width, old.width, new.width, mask);
                 let (y, height) = resize_axis(frame.origin.y, frame.size.height, old.height, new.height, mask >> 3);
                 let next = CGRect { origin: CGPoint { x, y }, size: CGSize { width, height } };
@@ -1308,8 +1349,19 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())layoutIfNeeded {
     let host_obj = env.objc.borrow_mut::<UIViewHostObject>(this);
+    if host_obj.laying_out_drawable { return; }
     if std::mem::take(&mut host_obj.needs_layout) {
+        let layer = host_obj.layer;
+        let drawable = layer != nil && env.objc.try_get_class_name(crate::objc::ObjC::read_isa(layer, &env.mem)) == Some("CAEAGLLayer");
+        if drawable {
+            env.objc.borrow_mut::<UIViewHostObject>(this).laying_out_drawable = true;
+        }
+        if drawable && env.options.display_trace { log!("Drawable layout begin {:?}", this); }
         () = msg![env; this layoutSubviews];
+        if drawable && env.options.display_trace { log!("Drawable layout end {:?}", this); }
+        if drawable {
+            env.objc.borrow_mut::<UIViewHostObject>(this).laying_out_drawable = false;
+        }
     }
     let subviews = env.objc.borrow::<UIViewHostObject>(this).subviews.clone();
     // Laying out one could remove another.
@@ -1390,7 +1442,15 @@ pub const CLASSES: ClassExports = objc_classes! {
         let this_layer = this_obj.layer;
         () = msg![env; this_layer addSublayer:subview_layer];
     }
-    () = msg![env; this setNeedsLayout];
+    // A drawable can install an overlay while creating its framebuffer.
+    // The current pass already walks new children. Do not enqueue a second
+    // framebuffer recreation for that insertion alone. Geometry changes and
+    // explicit setNeedsLayout requests still schedule a new pass.
+    if !env.objc.borrow::<UIViewHostObject>(this).laying_out_drawable {
+        () = msg![env; this setNeedsLayout];
+    } else if env.options.display_trace {
+        log!("Drawable overlay joined current layout {:?}", this);
+    }
     () = msg![env; view setNeedsLayout];
     if changed {
         notify_move(env, view);
@@ -1580,6 +1640,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         exclusive_touch: _,
         gesture_recognizers,
         needs_layout: _,
+        laying_out_drawable: _,
         accessibility_element: _,
         accessibility_traits: _,
         autoresizes_subviews: _,
@@ -1869,7 +1930,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 // UIResponder implementation
 // From the Apple UIView docs regarding [UIResponder nextResponder]:
 // "UIView implements this method and returns the UIViewController object that
-//  manages it (if it has one) or its superview (if it doesnâ€™t)."
+//  manages it (if it has one) or its superview (if it doesnÃ¢â‚¬â„¢t)."
 - (id)nextResponder {
     let host_object = env.objc.borrow::<UIViewHostObject>(this);
     if host_object.view_controller != nil {
@@ -2562,6 +2623,36 @@ fn phase263_insert_above_missing_child_and_reorder() {
     let expected: id = msg![env; parent layer];
     assert_eq!(actual, expected);
     release(env, other);
+    release(env, child);
+    release(env, parent);
+    release(env, pool);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+    env.mem.free(stack);
+}
+
+#[test]
+fn phase32_drawable_overlay_preserves_explicit_invalidation() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let parent: id = msg_class![env; UIView new];
+    let child: id = msg_class![env; UIView new];
+    let state = env.objc.borrow_mut::<UIViewHostObject>(parent);
+    state.laying_out_drawable = true;
+    state.needs_layout = false;
+    () = msg![env; parent addSubview:child];
+    assert!(!env.objc.borrow::<UIViewHostObject>(parent).needs_layout);
+    assert!(env.objc.borrow::<UIViewHostObject>(child).needs_layout);
+    () = msg![env; parent setNeedsLayout];
+    () = msg![env; parent layoutIfNeeded];
+    assert!(env.objc.borrow::<UIViewHostObject>(parent).needs_layout);
+    env.objc.borrow_mut::<UIViewHostObject>(parent).laying_out_drawable = false;
+    () = msg![env; parent layoutIfNeeded];
+    assert!(!env.objc.borrow::<UIViewHostObject>(parent).needs_layout);
+    assert!(!env.objc.borrow::<UIViewHostObject>(child).needs_layout);
+    () = msg![env; parent addSubview:child];
+    assert!(env.objc.borrow::<UIViewHostObject>(parent).needs_layout);
     release(env, child);
     release(env, parent);
     release(env, pool);

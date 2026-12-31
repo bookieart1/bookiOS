@@ -151,6 +151,20 @@ pub enum DeviceOrientation {
     LandscapeLeft,
     LandscapeRight,
 }
+fn launch_layout_ready(direction: DeviceOrientation, (w, h): (u32, u32)) -> bool {
+    w != 0 && h != 0 && (w == h || (w > h) == matches!(direction,
+        DeviceOrientation::LandscapeLeft | DeviceOrientation::LandscapeRight))
+}
+
+#[test]
+fn launch_art_waits_for_correct_drawable_shape_only() {
+    use DeviceOrientation::*;
+    assert!(!launch_layout_ready(LandscapeLeft, (393, 852)));
+    assert!(launch_layout_ready(LandscapeRight, (852, 393)));
+    assert!(launch_layout_ready(Portrait, (393, 852)));
+    assert!(!launch_layout_ready(Portrait, (0, 0)));
+}
+
 fn launch_art_direction(
     first: Option<DeviceOrientation>,
     current: DeviceOrientation,
@@ -359,8 +373,8 @@ fn window_pacing_tracks_completed_intervals() {
     assert_eq!(p.count, 0);
 }
 
-/// Update the SDL orientation mask and ask the iOS scene to rotate.
-fn set_sdl2_orientation(orientation: DeviceOrientation) {
+/// Set the supported mask before SDL constructs the window controller.
+fn set_orientation_mask(orientation: DeviceOrientation) {
     // Despite the name, this hint works on Android too.
     sdl2::hint::set(
         "SDL_IOS_ORIENTATIONS",
@@ -373,7 +387,16 @@ fn set_sdl2_orientation(orientation: DeviceOrientation) {
             DeviceOrientation::LandscapeRight => "LandscapeLeft",
         },
     );
+}
+
+fn set_sdl2_orientation(orientation: DeviceOrientation) {
+    set_orientation_mask(orientation);
     #[cfg(target_os = "ios")]
+    request_scene_orientation(orientation);
+}
+
+#[cfg(target_os = "ios")]
+fn request_scene_orientation(orientation: DeviceOrientation) {
     unsafe {
         let Some(request) = HOST_ORIENTATION.get() else {
             log!("Host orientation bridge is unavailable; leaving scene orientation unchanged");
@@ -741,6 +764,10 @@ pub struct Window {
     fullscreen: bool,
     scale_hack: NonZeroU32,
     internal_gl_ins: Option<Box<dyn GLESContext>>,
+    #[cfg(target_os = "ios")]
+    compositor_context: usize,
+    #[cfg(target_os = "ios")]
+    compositor_visible: bool,
     internal_drawable: Option<u32>,
     display_budget: u8,
     pacing: FramePacing,
@@ -755,6 +782,7 @@ pub struct Window {
     trace_next_swap: bool,
     display_ids: display_probe::DisplayIds,
     splash_image: Option<Image>,
+    pending_launch_layout: bool,
     startup_art: Option<DeviceOrientation>,
     device_family: DeviceFamily,
     /// The emulated screen's size in portrait, if it's not the device family's
@@ -922,7 +950,7 @@ impl Window {
 
         let mut window = if Self::rotatable_fullscreen() {
             // Without this, SDL will force fullscreen mode to be portrait.
-            set_sdl2_orientation(device_orientation);
+            set_orientation_mask(device_orientation);
             let screen_size = video_ctx.display_bounds(0).unwrap().size();
             let (width, height) = rotate_fullscreen_size(device_orientation, screen_size);
             let window = video_ctx
@@ -931,6 +959,10 @@ impl Window {
                 .opengl()
                 .build()
                 .unwrap();
+            // The picker has relinquished its window. UIKit needs SDL's
+            // visible root for the synchronous scene geometry request.
+            #[cfg(target_os = "ios")]
+            request_scene_orientation(device_orientation);
             window
         } else if fullscreen {
             let (width, height) = video_ctx.display_bounds(0).unwrap().size();
@@ -1008,6 +1040,10 @@ impl Window {
             fullscreen,
             scale_hack,
             internal_gl_ins: None,
+            #[cfg(target_os = "ios")]
+            compositor_context: 0,
+            #[cfg(target_os = "ios")]
+            compositor_visible: false,
             internal_drawable: None,
             display_budget: if options.display_trace { 48 } else { 0 },
             pacing: FramePacing::default(),
@@ -1022,6 +1058,7 @@ impl Window {
             trace_next_swap: false,
             display_ids: Default::default(),
             splash_image: launch_image,
+            pending_launch_layout: false,
             startup_art: options.stable_launch_art.then_some(device_orientation),
             device_family,
             screen_size: None,
@@ -1075,6 +1112,10 @@ impl Window {
             }
         };
         window.internal_drawable = drawable;
+        #[cfg(target_os = "ios")]
+        {
+            window.compositor_context = unsafe { sdl2_sys::SDL_GL_GetCurrentContext() as usize };
+        }
         window.internal_gl_ins = Some(gl_ins);
         window.note_display("created", None);
 
@@ -1103,6 +1144,17 @@ impl Window {
         #[cfg(windows)]
         crate::marks::update(self.window.raw());
         self.note_display("poll", None);
+        if self.pending_launch_layout
+            && launch_layout_ready(self.device_orientation, self.window.drawable_size())
+        {
+            let previous = unsafe { sdl2_sys::SDL_GL_GetCurrentContext() };
+            self.display_splash();
+            unsafe {
+                if !previous.is_null() && sdl2_sys::SDL_GL_GetCurrentContext() != previous {
+                    assert_eq!(sdl2_sys::SDL_GL_MakeCurrent(self.window.raw(), previous), 0);
+                }
+            }
+        }
 
         #[cfg(target_os = "ios")]
         unsafe {
@@ -2322,7 +2374,38 @@ impl Window {
             }
         }
 
+        // UIKit attaches a new, still blank SDL view on context creation.
+        // A UIKit frame may already have replaced the launch artwork.
+        // Only restore the live, window-owned compositor view, never a
+        // transient guest view. Continue to let actual swaps replace it.
+        #[cfg(target_os = "ios")]
+        let prior = if self.compositor_visible && self.internal_gl_ins.is_some() {
+            unsafe {
+                let window = self.get_sys_wm_info_ios()._window as HostObjcId;
+                let compositor = self.compositor_context as HostObjcId;
+                Some((window, display_probe::native_views(compositor, window)))
+            }
+        } else {
+            None
+        };
         let gl_ctx = self.window.gl_create_context()?;
+        #[cfg(target_os = "ios")]
+        if let Some((window, before)) = prior {
+            unsafe {
+                let current = sdl2_sys::SDL_GL_GetCurrentContext() as HostObjcId;
+                let after = display_probe::native_views(current, window);
+                if display_probe::displaced_art(before, after) {
+                    let restored = display_probe::restore_art_view(before.0);
+                    if !gl_ctx.is_current() {
+                        self.window.gl_make_current(&gl_ctx)?;
+                    }
+                    if self.launch_trace_budget != 0 {
+                        let visible = display_probe::native_views(current, window).1;
+                        echo!("launch-view restored={} prior_visible={}", restored, visible == before.0);
+                    }
+                }
+            }
+        }
 
         Ok(GLContext {
             handle: gl_ctx,
@@ -2369,6 +2452,14 @@ impl Window {
         #[cfg(windows)]
         if crate::phase1::automated() { log!("p25 splash hosted begin"); }
         assert!(self.splash_image.is_some());
+        // iOS may still report the old drawable immediately after a rotation.
+        // Never publish sideways art into that surface or delay a guest frame.
+        self.pending_launch_layout = cfg!(target_os = "ios")
+            && !launch_layout_ready(self.device_orientation, self.window.drawable_size());
+        if self.pending_launch_layout {
+            self.trace_launch_swap("layout-pending");
+            return;
+        }
 
         // A newly allocated or resized back buffer has no guest content.
         // Publish only the completed artwork, including on rotation.
@@ -2466,6 +2557,7 @@ impl Window {
         // Rotation may redraw the splash only until the first completed frame.
         // Drop the pixels too, so a later rotation cannot cover a running game.
         self.startup_art = None;
+        self.pending_launch_layout = false;
         self.splash_image = None;
     }
 
@@ -2514,6 +2606,13 @@ impl Window {
             self.trace_surface("before");
         }
         self.window.gl_swap_window();
+        #[cfg(target_os = "ios")]
+        {
+            self.compositor_visible = display_probe::compositor_presented(
+                self.compositor_context,
+                unsafe { sdl2_sys::SDL_GL_GetCurrentContext() as usize },
+            );
+        }
         if sample {
             self.trace_surface("after");
             if unsafe { sdl2_sys::SDL_IsTextInputActive() as i32 } != 0 {

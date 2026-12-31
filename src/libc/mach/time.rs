@@ -46,7 +46,24 @@ pub fn mach_absolute_time(env: &mut Environment) -> u64 {
         .unwrap()
 }
 
+fn mach_wait_until(env: &mut Environment, deadline: u64) -> kern_return_t {
+    // Same 1:1 nanoseconds and origin as mach_absolute_time. Yield only
+    // this guest thread. A deadline in the past requires no context switch.
+    let remaining = deadline.saturating_sub(mach_absolute_time(env));
+    if remaining != 0 {
+        env.sleep(std::time::Duration::from_nanos(remaining));
+    }
+    KERN_SUCCESS
+}
+
+#[test]
+fn expired_deadline_returns_without_scheduling() {
+    let env = &mut Environment::new_fake_for_test();
+    assert_eq!(mach_wait_until(env, 0), KERN_SUCCESS);
+}
+
 pub const FUNCTIONS: FunctionExports = &[
+    export_c_func!(mach_wait_until(_)),
     export_c_func!(mach_timebase_info(_)),
     export_c_func!(mach_absolute_time()),
 ];

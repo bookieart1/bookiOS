@@ -31,7 +31,7 @@ mod dev_233_tests {
 use crate::frameworks::core_graphics::{CGFloat, CGPoint};
 use crate::frameworks::foundation::{NSInteger, NSTimeInterval, NSUInteger};
 use crate::objc::{
-    id, impl_HostObject_with_superclass, msg, msg_send, msg_super, nil, objc_classes, Class,
+    id, impl_HostObject_with_superclass, msg, msg_class, msg_send, msg_super, nil, objc_classes, Class,
     ClassExports, HostObject, NSZonePtr, SEL,
 };
 use crate::Environment;
@@ -44,6 +44,20 @@ pub const UIGestureRecognizerStateEnded: UIGestureRecognizerState = 3;
 pub const UIGestureRecognizerStateCancelled: UIGestureRecognizerState = 4;
 pub const UIGestureRecognizerStateFailed: UIGestureRecognizerState = 5;
 
+struct Press {
+    duration: NSTimeInterval,
+    distance: CGFloat,
+    tracking: Option<(id, CGPoint)>,
+    generation: u32,
+}
+
+impl Press {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.tracking = None;
+    }
+}
+
 #[derive(Default)]
 struct UIGestureRecognizerHostObject {
     /// Target-action targets are non-retaining, as in UIKit.
@@ -52,6 +66,8 @@ struct UIGestureRecognizerHostObject {
     view: id,
     /// UIKit's gesture-recognizer delegate property is assign/non-retaining.
     delegate: id,
+    press: Option<Press>,
+
     state: UIGestureRecognizerState,
     enabled: bool,
     cancels_touches_in_view: bool,
@@ -196,9 +212,11 @@ fn send_actions(env: &mut Environment, recognizer: id) {
 }
 
 pub(super) fn set_view(env: &mut Environment, recognizer: id, view: id) {
-    env.objc
-        .borrow_mut::<UIGestureRecognizerHostObject>(recognizer)
-        .view = view;
+    let host = env.objc.borrow_mut::<UIGestureRecognizerHostObject>(recognizer);
+    if host.view != view {
+        if let Some(press) = &mut host.press { press.invalidate(); }
+        host.view = view;
+    }
 }
 
 /// Match the hit view and ancestor walk used by process_touches.
@@ -260,6 +278,39 @@ fn process_recognizers_for_view(
             .borrow::<UIGestureRecognizerHostObject>(recognizer)
             .enabled;
         if !enabled {
+            continue;
+        }
+        if env.objc.borrow::<UIGestureRecognizerHostObject>(recognizer).press.is_some() {
+            let Some(touch) = event_touch_for_view(env, event, view, delivered_phase) else { continue; };
+            let location = touch_location(env, touch);
+            let host = env.objc.borrow_mut::<UIGestureRecognizerHostObject>(recognizer);
+            let press = host.press.as_mut().unwrap();
+            if delivered_phase == UITouchPhaseBegan {
+                if press.tracking.is_some() { continue; }
+                press.invalidate();
+                press.tracking = Some((touch, location));
+                host.state = UIGestureRecognizerStatePossible;
+                let (generation, delay) = (press.generation, press.duration);
+                let token: id = msg_class![env; NSNumber numberWithUnsignedInt:generation];
+                let sel = env.objc.register_host_selector("_touchHLE_pressDeadline:".into(), &mut env.mem);
+                () = msg![env; recognizer performSelector:sel withObject:token afterDelay:delay];
+            } else if let Some((tracked, origin)) = press.tracking {
+                if tracked != touch { continue; }
+                let active = matches!(host.state, UIGestureRecognizerStateBegan | UIGestureRecognizerStateChanged);
+                if delivered_phase == UITouchPhaseEnded {
+                    press.invalidate();
+                    host.state = if active { UIGestureRecognizerStateEnded } else { UIGestureRecognizerStateFailed };
+                    if active { send_actions(env, recognizer); }
+                } else if delivered_phase == UITouchPhaseMoved {
+                    if active {
+                        host.state = UIGestureRecognizerStateChanged;
+                        send_actions(env, recognizer);
+                    } else if (origin.x-location.x).hypot(origin.y-location.y) > press.distance {
+                        host.state = UIGestureRecognizerStateFailed;
+                        press.invalidate();
+                    }
+                }
+            }
             continue;
         }
         let class: Class = msg![env; recognizer class];
@@ -525,6 +576,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host = env.objc.borrow_mut::<UIGestureRecognizerHostObject>(this);
     host.enabled = enabled;
     if !enabled {
+        if let Some(press) = &mut host.press { press.invalidate(); }
         host.state = UIGestureRecognizerStatePossible;
     }
 }
@@ -607,6 +659,39 @@ pub const CLASSES: ClassExports = objc_classes! {
     msg_super![env; this dealloc]
 }
 
+@end
+
+@implementation UILongPressGestureRecognizer: UIGestureRecognizer
++ (id)allocWithZone:(NSZonePtr)_zone {
+    env.objc.alloc_object(this, Box::new(UIGestureRecognizerHostObject {
+        enabled: true,
+        cancels_touches_in_view: true,
+        press: Some(Press { duration: 0.5, distance: 10.0, tracking: None, generation: 0 }),
+        ..Default::default()
+    }), &mut env.mem)
+}
+- (NSTimeInterval)minimumPressDuration {
+    env.objc.borrow::<UIGestureRecognizerHostObject>(this).press.as_ref().unwrap().duration
+}
+- (())setMinimumPressDuration:(NSTimeInterval)value {
+    env.objc.borrow_mut::<UIGestureRecognizerHostObject>(this).press.as_mut().unwrap().duration = value.max(0.0);
+}
+- (CGFloat)allowableMovement {
+    env.objc.borrow::<UIGestureRecognizerHostObject>(this).press.as_ref().unwrap().distance
+}
+- (())setAllowableMovement:(CGFloat)value {
+    env.objc.borrow_mut::<UIGestureRecognizerHostObject>(this).press.as_mut().unwrap().distance = value.max(0.0);
+}
+- (())_touchHLE_pressDeadline:(id)token {
+    let generation: u32 = msg![env; token unsignedIntValue];
+    let host = env.objc.borrow_mut::<UIGestureRecognizerHostObject>(this);
+    let press = host.press.as_ref().unwrap();
+    if host.enabled && host.view != nil && press.generation == generation && press.tracking.is_some()
+        && host.state == UIGestureRecognizerStatePossible {
+        host.state = UIGestureRecognizerStateBegan;
+        send_actions(env, this);
+    }
+}
 @end
 
 @implementation UITapGestureRecognizer: UIGestureRecognizer

@@ -180,12 +180,14 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
 
 #[derive(Default)]
 pub struct State {
+    predefined_sets: std::collections::HashMap<i32, crate::objc::id>,
     ns_assertion_handler: ns_assertion_handler::State,
     ns_bundle: ns_bundle::State,
     ns_calendar: ns_calendar::State,
     ns_date: ns_date::State,
     ns_exception: ns_exception::State,
     ns_file_manager: ns_file_manager::State,
+    decoding_files: std::collections::HashSet<(usize, String)>,
     ns_http_cookie_storage: ns_http_cookie_storage::State,
     ns_key_value_observing: ns_key_value_observing::State,
     ns_locale: ns_locale::State,
@@ -204,6 +206,8 @@ pub struct State {
 
 #[derive(Default)]
 pub struct ThreadLocalState {
+    finalizer_depth: usize,
+    pending_finalizers: Vec<crate::objc::id>,
     ns_autorelease_pool: ns_autorelease_pool::ThreadLocalState,
     ns_run_loop: ns_run_loop::ThreadLocalState,
 }

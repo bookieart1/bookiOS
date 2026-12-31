@@ -60,7 +60,9 @@ fn phase1_present_times_keep_gaps_and_capture_cost_separate() {
 }
 
 struct Pilot {
+    scripted: bool,
     tablet: bool,
+    tutorial_route: bool,
     world_choice: bool,
     device_notice: bool,
     opening: bool,
@@ -70,6 +72,7 @@ struct Pilot {
     review_index: usize,
     briefing: Option<usize>,
     quit_sent: bool,
+    adaptive: bool,
     start: Instant,
     end: u64,
     next: u64,
@@ -103,6 +106,13 @@ fn plan(text: &str) -> Result<(u64, VecDeque<(u64, char, f32, f32)>), String> {
                 down = true;
                 'D'
             }
+            // Two moves at the same timestamp while both fingers are held
+            // represent a single event with a coordinate for each finger.
+            Some("M") if second && t == last => match queue.back() {
+                Some((_, 'M', _, _)) => 'Q',
+                Some((_, 'Q', _, _)) => return Err("extra finger".into()),
+                _ => 'M',
+            },
             Some("M") if down => 'M',
             Some("U") if down => {
                 down = false;
@@ -131,7 +141,7 @@ fn plan(text: &str) -> Result<(u64, VecDeque<(u64, char, f32, f32)>), String> {
         };
         let x = fields.next().ok_or("x")?.parse::<f32>().map_err(|_| "x")?;
         let y = fields.next().ok_or("y")?.parse::<f32>().map_err(|_| "y")?;
-        if (second && !matches!(op, 'B' | 'M'))
+        if (second && !matches!(op, 'B' | 'M' | 'Q'))
             || fields.next().is_some()
             || (op == 'L' && (x > 200.0 || y > 200.0))
             || t < last
@@ -226,6 +236,10 @@ pub fn start(path: &Path, text: &str) -> Result<(), String> {
     let probe = ["keepLandscape","pathcopy","rottrace","pvrtcrgb","frameAudit","depth24","depthBase","audioFlow","homeReturn","legacySceneTrial","materialTrial","queueTrial"].into_iter().find(|key| text.starts_with(&format!("{key};")));
     LAUNCH_PROBE.with(|p|p.set(probe.unwrap_or("")));
     let text = if let Some(k)=probe { &text[k.len()+1..] } else { text };
+    // Explicitly opt into unused load reserve. Existing observations with
+    // intentional post-action recording must keep their full duration.
+    let reserve = !live && probe == Some("homeReturn") && text.starts_with("reserve;");
+    let text = if reserve { &text[8..] } else { text };
     let (counter, text) = if let Some(t) = text.strip_prefix("nilplus;") {
         (1, t)
     } else if let Some(t) = text.strip_prefix("nilminus;") {
@@ -418,6 +432,7 @@ pub fn start(path: &Path, text: &str) -> Result<(), String> {
             | "98D50F11A2DA82C4A3E66FBA4B53FF8924B2F634E6114AC0F393A9F5BB6A5FB9"
             | "99C1BA5EE4EBA5DD444A322FA46F420AEB23B96924DD6A0D4E1CC44834CD07C1"
             | "BD84B2E8D7DBFE5219DFA62FE9149A12731DFEF672160BAF236C6AB47CE7900F"
+            | "C641E6C72B9F26A9AF932EECB0A9FBF761EA142950E07A35C9DD74F1E144F383"
             | "CA6D99615B0BDC05E792F13BE1E20B2EE837D85165A609F7A28A40F9C427C995"
             | "D915FA0E0F4A7E4B6D27DFFADD4E0ECA8617A8E27BBC184B737F49EFD647C5F5"
             | "82F91AC121FD281BA9F152B88788C2B696BF4DB18A7F11AAD85FAB4272F06D57"
@@ -454,8 +469,45 @@ pub fn start(path: &Path, text: &str) -> Result<(), String> {
             | "8B8162978D46713B060E6869B1A1C7A441C2666A07D57FE399C727E88FB2BEA1"
             | "2AFD5FB0E92EF5A8717AF26B0C60D076DB03BD98CCF0DAF973A3FFE083FB3B47"
             | "95EFA683A3792AC9484BBBB63AFE579C346BC3A18AA0A21E53F7D40817EB35BE"
+            | "9F765A509E0EDE36DE96781648DFB6D563326AD113A5C6C886D7A1BB2E99BBD2"
+            | "82EECCC856E235791500CEF235737331C93B5283D047A6FED2C90C21F6D8F931"
+            | "AE691C7053A9B06E19C731F21D5A49E96D48B302D4215534822023298EADCCD7"
+            | "C615B01C2DB3E8C4C5F6BF38BE68DAC7654FABF4B9491594A48DE39C447B53E3"
+            | "3F20291D912F2371316325668566617D9B946A4EB4F0ABE6044437A610AB3880"
+            | "7ABC30AC4CB56D7069D456C6BE84DEABFE2A6B8F9969BB35635C95C66B7236F5"
+            | "F5501891513CA2934130C639707A149456977C7F1B4D1D10B7ABEF1DDE7904F7"
+            | "F48B04EE4B0C2349D2898190E16BD29BB6DFA6E6FD43AD11496AE3432574EE1D"
+            | "D9B5A46F0C84C1A2F929015327FAAFAF4F3E409096641D5F31372405594E9D69"
+            | "E59F0D5A794DED4E47304DEC5AA3C3D410FE0D8E1CA94401C1B3666E4AAE486E"
+            | "4EC95D7B9A91A852FB622F396E6919D16D30D9A9514E8A8DA325014314E6E63C"
+            | "2132566AD38F435A8F6739F2B87CA8FA700F4A909630E48A9ABEDA44311C4BC2"
+            | "70EAF68FB66CCCBCD716AB54A5CBF55A3698D8891938E45CD04A3DA38F2F5814"
+            | "4C179C74FD58177183BA0888A47D4F92733A5569AC51A7AF9A8352FA78459B87"
+            | "583B24005F311ADD5AB2EC02755B58906B35D4E08EF3772225D4F46BC1CD8CF1"
+            | "602F263EB5C23CE6F4E07B86EED985984D3F40B047AC1193A00EAB19C32579A7"
+            | "2E4C8EDD41B15D6F827E7822491C6E4997C25AFCB9D8425E6A4EA3425319DC73"
+            | "30798763814F624C5B7F903AE977E0F814FBFB6780630C12F02B02A6EB3BA077"
+            | "F03C8531A0BF4C0823503B94335218B06302630196D1F36E2E73F57848F76CD3"
+            | "795CAA4D0B757B29A95D306F5B84C7CE23E57851642D4C2C3F056637C1603CA3"
+            | "B54C1AABC68F68D5E589E4068ABF47CA452E5A25003F6BA86515D50FA169B8D0"
+            | "7BAD7E9C930900665C88B7666ED6CD37F753CC899B8CF323CECF511AA19C9878"
+            | "D20842A4B3C08F9663C788785BBBEEE7E7094BA36F8BC9C663E463B9A30B5ACC"
             | "2B369A209AFA2C1E767EF9A53A3BC321760E98938312A797969E6489E75EFC71"
             | "7AF379616501F252EAD894F4895D45C0E1539D779F16C310B0B1F42D6385B9C7"
+            | "87B8E0E246CAA4784F24688D34A9C55B7D1DB4539EEA5EFBE6945A7BC3BE0502"
+            | "18E10E442106285671D6735DF0F2F4B21CF637FC5D560A5AFCCEA13BABB81AFF"
+            | "48FB70B458F0548185DA66FC27A5168500FE53033B54C9E95E3BE373C0112527"
+            | "E83FC628B233D44595D49F43623A7C669DC6F62CC7EB61AB128FF896524E9D95"
+            | "8CECE85E86A8DF49E7D2901B1F5965C1A6CDFFEF027FA4DDE87C8BBA94571D02"
+            | "DD0873C80E46A8D21E17E32971684EBC16946322DF27797C6CC138200F5E345E"
+            | "C8E20CC4716E3D870CF841CA630B465A7D4527D088E49BC56E6AADAB47856865"
+            | "D0653028DDDB3B4FDAC2D3A73062CD0CFD814CE12318231C64B461D1A738F4EB"
+            | "81AB2C06CD1BE081CF6EC3BE153FCF4C20D7F60F16AD7EE439B49B1E15DADB90"
+            | "FCF4533FDDA519A3A4D607D54A493B3DF1AF19AD3D7D828899E94A1E383ACC29"
+            | "A3DA2BF08C0AC22EC758ADB94DAF89736440F7CEBAC06B2DA56B0287BC0E59C0"
+            | "1AD0688FAE69F08BBEF0558875BD1B569C084AB1A406FC5F0F4852FEBDA9FD31"
+            | "22473DC6FD412A5820FFB92B72A734819CC9E0849BC79D5B690A2A624C29464E"
+            | "3A95BF914A64849FAFCDA99C7A74BA19125BFAEAB41EA775F163D26A0680C374"
             | "92A2D40CB239688BA92865FC622161B804101C3917377A0565F6CDDFD9DEF164"
             | "CC2E5225AFC6A85EDA2BF78A705E87A16DA62F405A4548C592C117E13BDCA0D4"
             | "7AF0647D0A7606C10ABE493C79D7DFFC6DC71CFFC83AA887C1826EBFAD53C599"
@@ -562,6 +614,21 @@ pub fn start(path: &Path, text: &str) -> Result<(), String> {
             File::create_new(dest).and_then(|mut f| f.write_all(&bytes)).map_err(|e| e.to_string())?;
             writeln!(log, "FIXTURE {name} {sha}").unwrap();
         }
+    } else if seed && digest == "004F7E314102D338167E17FD9199E87FEBF21C56C96150FB8F225A8046775681" {
+        let dir = Path::new("Saves");
+        let name = "com.miniclip.Fragger/Documents/config.dat";
+        let sha = "5184b646234c6f49cf9ec027cfb1a8c0fea954a81ffe22cf9f4a77d352079db4";
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap()
+            .join("Phase28/reload-fixture").join(&digest).join(name);
+        let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
+        if format!("{:x}", Sha256::digest(&bytes)) != sha {
+            return Err("changed test configuration".into());
+        }
+        std::fs::create_dir(dir).map_err(|e| e.to_string())?;
+        let dest = dir.join(name);
+        std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
+        File::create_new(dest).and_then(|mut f| f.write_all(&bytes)).map_err(|e| e.to_string())?;
+        writeln!(log, "FIXTURE {name} {sha}").unwrap();
     } else if seed && digest == "9DB47C2E838137E7E2CA13DEA07A7DE1DD5733D312EA04C623A24F463468121E" {
         let dir = Path::new("Saves");
         let name = "com.xmgstudio.cannoncadets/Documents/playerPlanets.plist";
@@ -641,7 +708,7 @@ pub fn start(path: &Path, text: &str) -> Result<(), String> {
     let clock = Instant::now();
     // Long scripted comparisons also need evidence when the guest stops
     // presenting. Keep full boundary capture limited to the live probes.
-    if !live && end >= 60000 {
+    if !live && (end >= 60000 || probe == Some("homeReturn")) {
         load_trace::start(clock, end);
     } else if live && load_trace::selected(&digest) {
         if digest.starts_with("58EF443F") { load_trace::ARMED.store(true, std::sync::atomic::Ordering::Relaxed); }
@@ -650,8 +717,10 @@ pub fn start(path: &Path, text: &str) -> Result<(), String> {
     if live || watch { crate::marks::start(clock,&digest,live,end).map_err(|e|e.to_string())?; }
     STATE.with(|s| {
         s.replace(Some(Pilot {
+            scripted: !live,
             tablet: digest == "A13DED20BF73AFD6D6017F8A1CA62F167CA329EDCF4CF00E47F7E502CF865D04",
             device_notice: digest == "F026F62B0820BFDCBC5CDD75B41C347CE2F04819D0A0EBCED677408F583B8492",
+            tutorial_route: digest == "8CECE85E86A8DF49E7D2901B1F5965C1A6CDFFEF027FA4DDE87C8BBA94571D02",
             world_choice: digest == "0596A04245A563A26DD1CD919AB3159846061382F2E7B96054E5572911D43833",
             opening: end == 9000,
             edge: (digest == "EDC693D185B5C39A607666743F42EF36BCD98CC14400CFA7501D252C96AADF99").then_some((0,false)),
@@ -660,6 +729,7 @@ pub fn start(path: &Path, text: &str) -> Result<(), String> {
             review_index: 0,
             briefing: (digest == "298BC155633D48DD2CE1E5B38BF4B12F4A2758D71460B6BC504253A55582036B").then_some(0),
             quit_sent: false,
+            adaptive: reserve || !live && queue.iter().any(|e| e.1 == 'G' && e.2 >= 10.0),
             start: clock,
             end,
             next: 0,
@@ -768,11 +838,36 @@ fn pause_menu(title: &str, message: &str, buttons: &[String]) -> bool {
 
 // A specific, requested test of in-game return to menu. Do not reply to
 // unrelated prompts or select a network option.
+fn tutorial_offer(title: &str, message: &str, buttons: &[String]) -> bool {
+    title == "TUTORIAL"
+        && message == "This is the first time you've played Scribblenauts Remix, would you like to play the tutorial now? If you decline, the tutorial can always be accessed from the main menu."
+        && buttons == ["No thanks!", "Play Tutorial!"]
+}
+
+#[test]
+fn tutorial_offer_requires_both_choices_in_order() {
+    let body = "This is the first time you've played Scribblenauts Remix, would you like to play the tutorial now? If you decline, the tutorial can always be accessed from the main menu.";
+    let mut buttons = ["No thanks!".into(), "Play Tutorial!".into()];
+    assert!(tutorial_offer("TUTORIAL", body, &buttons));
+    assert!(!tutorial_offer("TUTORIAL", "Continue online?", &buttons));
+    buttons.swap(0, 1);
+    assert!(!tutorial_offer("TUTORIAL", body, &buttons));
+}
+
 pub fn replay_menu(title: &str, message: &str, buttons: &[String]) -> bool {
     STATE.with(|s| {
         let mut state = s.borrow_mut();
         let Some(p) = state.as_mut() else { return false };
         let now = p.start.elapsed().as_millis() as u64;
+        // Explicit package-bound second-button tutorial action in a test only.
+        if p.scripted && p.tutorial_route && !p.quit_sent
+            && matches!(p.queue.front(), Some((until, 'A', x, y)) if now <= *until && *x == 1.0 && *y == 0.0)
+            && tutorial_offer(title, message, buttons)
+        {
+            p.queue.pop_front();
+            writeln!(p.log, "ALERT {now} tutorial").unwrap();
+            return true;
+        }
         if !matches!(p.queue.front(), Some((until, 'P', x, y)) if now <= *until && *x == 0.0 && *y == 0.0)
             || p.quit_sent || !pause_menu(title, message, buttons)
         {
@@ -786,6 +881,9 @@ pub fn replay_menu(title: &str, message: &str, buttons: &[String]) -> bool {
 
 #[test]
 fn phase10_bounded_second_contact() {
+    let (_,q) = plan("2000;1,D,30,30;2,B,10,20;3,M,20,30;3,M,10,40;4,F,10,40;5,U,20,30").unwrap();
+    assert_eq!(q[3], (3,'Q',10.,40.));
+    assert!(plan("2000;1,D,30,30;2,B,10,20;3,M,20,30;3,M,10,40;3,M,50,50;4,F,10,40;5,U,20,30").is_err());
     assert!(plan("2000;1,D,30,30;2,B,10,20;3,M,20,30;4,F,10,20;5,U,20,30").is_ok());
     assert!(replay_finger('B') != replay_finger('D'));
     assert!(replay_finger('B') == replay_finger('F'));
@@ -804,6 +902,41 @@ fn phase10_only_explicit_pause_menu() {
     assert!(!pause_menu("PAUSED", "Confirm?", &choices));
     choices.swap(1, 2);
     assert!(!pause_menu("PAUSED", "", &choices));
+}
+
+// A modal host dialog would prevent the scripted deadline from being polled.
+pub fn blocked_by_prompt() -> bool {
+    STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let Some(p) = state.as_mut() else { return false };
+        if !p.scripted { return false; }
+        writeln!(p.log, "BLOCKED {} unexpected-prompt", p.start.elapsed().as_millis()).unwrap();
+        p.end = 0;
+        true
+    })
+}
+
+// Scripted Windows tests may stop polling input during startup or exit.
+// At the regular guest boundary, keep five seconds for outstanding work,
+// then report a failed route instead of waiting for the outer process limit.
+pub fn stalled_script(pc: u32, lr: u32, tid: usize) -> bool {
+    STATE.with(|state| {
+        let Ok(mut slot) = state.try_borrow_mut() else { return false };
+        let Some(p) = slot.as_mut() else { return false };
+        if !p.scripted || p.end == 0 || p.start.elapsed().as_millis() < p.end as u128 + 5000 {
+            return false;
+        }
+        let _ = writeln!(p.log, "STALLED tid={tid} pc={pc:#x} lr={lr:#x} pending={} quit={}", p.queue.len(), p.quit_sent);
+        QUANTA.with(|q| {
+            let q = q.borrow();
+            let mut hot: Vec<_> = q.iter().collect();
+            hot.sort_unstable_by_key(|(_, hits)| std::cmp::Reverse(**hits));
+            for (addr,hits) in hot.into_iter().take(6) {
+                let _ = writeln!(p.log, "HOT {addr:#x} {hits}");
+            }
+        });
+        true
+    })
 }
 
 pub fn poll(input: Option<Event>, size: (u32, u32)) -> Option<Event> {
@@ -840,7 +973,7 @@ fn poll_at(input: Option<Event>, size: (u32, u32), test_time: Option<u64>) -> Op
             p.quit_sent = true;
             // Only the planned end of a completed route can exercise Home.
             // Missed landmarks, late inputs and real window closes stay Quit.
-            if probe("homeReturn") && p.queue.is_empty() {
+            if p.end != 0 && probe("homeReturn") && p.queue.is_empty() {
                 writeln!(p.log, "HOME {now}").unwrap();
                 return Some(Event::HomeButton);
             }
@@ -856,6 +989,27 @@ fn poll_at(input: Option<Event>, size: (u32, u32), test_time: Option<u64>) -> Op
             return None;
         }
         if now < at || matches!(op, 'A' | 'P') {
+            return None;
+        }
+        // A synchronous load can block delivery of finger-up. Preserve
+        // the gesture and delay all later inputs together. Allow isolated
+        // short taps and landmark routes only. Never extend the cap.
+        if probe("homeReturn") && retime_tap_after_load(&mut p.queue, now, p.end) {
+            writeln!(p.log, "RETIME {now} {at}").unwrap();
+            return None;
+        }
+        if (p.adaptive || p.queue.get(1).is_some_and(|e| e.1 == 'U' && e.0 - at <= 250))
+            && op == 'D' && now.saturating_sub(at) > 250 && now.saturating_sub(at) <= 6000
+            && now + (p.queue.back().unwrap().0 - at) + 1500 < p.end
+            && probe("homeReturn") && p.queue.get(1).is_some_and(|e| matches!(e.1, 'M' | 'U'))
+        {
+            for e in &mut p.queue { e.0 += now - at + 300; }
+            writeln!(p.log, "RETIME {now} {at}").unwrap();
+            return None;
+        }
+        if now.saturating_sub(at) > 250 && ((p.adaptive && recover_release(&mut p.queue, now, p.end))
+            || (probe("homeReturn") && recover_menu_tap(&mut p.queue, now, p.end))) {
+            writeln!(p.log, "RESCHEDULE {now} {at}").unwrap();
             return None;
         }
         if now.saturating_sub(at) > 250 {
@@ -875,6 +1029,9 @@ fn poll_at(input: Option<Event>, size: (u32, u32), test_time: Option<u64>) -> Op
             (x,y)
         };
         p.queue.pop_front();
+        // Keep the original load allowance until the last input actually
+        // goes out. Shorten only the observation tail, never the route.
+        if p.adaptive && p.queue.is_empty() { p.end = p.end.min(now + 1500); }
         writeln!(p.log, "SEND {now} {op} {x} {y} {at}").unwrap();
         if op == 'L' {
             // Bounded normalized stick positions use the ordinary tilt model.
@@ -883,7 +1040,16 @@ fn poll_at(input: Option<Event>, size: (u32, u32), test_time: Option<u64>) -> Op
             return None;
         }
         let finger = if crate::marks::visible() && !matches!(op, 'B' | 'F') { FingerId::Touch(-11) } else {replay_finger(op)};
-        let m = HashMap::from([(finger, (x, y))]);
+        let mut m = HashMap::from([(finger, (x, y))]);
+        if op == 'M' {
+            if let Some(&(when,'Q',sx,sy)) = p.queue.front() {
+                assert_eq!(when, at);
+                p.queue.pop_front();
+                let point = if p.tablet { (sx * 768.0 / 320.0, sy * 1024.0 / 480.0) } else { (sx,sy) };
+                m.insert(replay_finger('B'), point);
+                writeln!(p.log, "SEND {now} M {} {} {at} second",point.0,point.1).unwrap();
+            }
+        }
         Some(match op {
             'D' | 'B' => Event::TouchesDown(m),
             'M' => Event::TouchesMove(m),
@@ -1065,10 +1231,19 @@ pub unsafe fn capture(g: &mut dyn GLES, (x, y, w, h): (u32, u32, u32, u32)) {
                 rgb.extend_from_slice(&rgba[k..k + 3]);
             }
         }
+        // An explicitly requested terminal screen cancels obsolete moves.
+        // A menu loss is an observation, never evidence of a wave clear.
+        if p.adaptive && matches!(p.queue.back(), Some((_, 'G', code, _)) if *code == 42.0)
+            && landmark(&rgb, 42) {
+            writeln!(p.log, "LOSS {now} pending={}", p.queue.len()).unwrap();
+            p.queue.clear();
+            p.end = p.end.min(now + 500);
+        }
         if let Some(&(at,'G',code,_)) = p.queue.front() {
             if now >= at && landmark(&rgb, code as usize) && now + (p.queue.back().unwrap().0 - at) < p.end {
                 p.queue.pop_front();
                 for event in &mut p.queue { event.0 += now-at; }
+                if p.adaptive && p.queue.is_empty() { p.end = p.end.min(now + 1500); }
                 writeln!(p.log, "GATE {now} {at} {}",p.count).unwrap();
             }
         }
@@ -1087,9 +1262,117 @@ pub unsafe fn capture(g: &mut dyn GLES, (x, y, w, h): (u32, u32, u32, u32)) {
 // the panel switches pages. Only an explicit G in the bound replay arms it.
 // Test-only checkpoints tied to a known package and a specific menu or
 // transition. Zero retains the original lesson-panel behavior.
+// A blocking menu transition can return after finger-up was due.
+// Absorb a loading pause only before an untouched sequence of simple
+// taps. Preserve their spacing and the original hard stop. No fast-forward.
+// Shift complete one-finger gestures as a unit after synchronous loading.
+// Never restart a contact already in progress or shift keyboard/tilt input.
+fn retime_tap_after_load(q: &mut VecDeque<(u64,char,f32,f32)>, now: u64, end: u64) -> bool {
+    let Some(&(at,'D',_,_)) = q.front() else { return false };
+    let delay = now.saturating_sub(at);
+    if !(251..=20000).contains(&delay)
+        || q.back().unwrap().0 + delay + 300 + 1100 >= end { return false; }
+    let mut active = None;
+    let mut released = None;
+    for &(t, op, _, _) in q.iter() {
+        match op {
+            'D' if active.is_none() && released.is_none_or(|r| t >= r + 500) => active = Some(t),
+            'M' if active.is_some() => (),
+            'U' if active.is_some_and(|start| t <= start + 20000) => {
+                active = None;
+                released = Some(t);
+            }
+            _ => return false,
+        }
+    }
+    if active.is_some() { return false; }
+    for event in q { event.0 += delay + 300; }
+    true
+}
+
+#[test]
+fn loading_pause_preserves_the_rest_of_a_tap_route() {
+    let (_, mut q) = plan("32000;4000,D,10,20;4160,U,10,20;8000,D,50,20;8160,U,50,20").unwrap();
+    let original = q.clone();
+    assert!(!retime_tap_after_load(&mut q,15000,20000));
+    assert_eq!(q,original);
+    assert!(retime_tap_after_load(&mut q,15000,32000));
+    assert_eq!((q[0].0,q[1].0,q[2].0,q[3].0),(15300,15460,19300,19460));
+    q.pop_front();
+    assert!(!retime_tap_after_load(&mut q,23000,32000));
+    let (_,mut drag) = plan("32000;4000,D,10,20;4100,M,11,21;4200,U,11,21").unwrap();
+    assert!(retime_tap_after_load(&mut drag,15000,32000));
+    assert_eq!((drag[0].0,drag[1].0,drag[2].0),(15300,15400,15500));
+    drag.pop_front();
+    assert!(!retime_tap_after_load(&mut drag,16000,32000));
+    let (_,mut hold) = plan("41000;18000,D,45,430;23000,U,45,430;25000,D,290,26;25160,U,290,26").unwrap();
+    assert!(retime_tap_after_load(&mut hold,23733,41000));
+    assert_eq!((hold[0].0,hold[1].0,hold[2].0),(24033,29033,31033));
+    hold.pop_front();
+    assert!(!retime_tap_after_load(&mut hold,26000,41000));
+    let (_,mut scores) = plan("23900;17800,D,136,345;17900,M,140,240;18010,U,142,151;20700,D,24,27;20860,U,24,27").unwrap();
+    assert!(retime_tap_after_load(&mut scores,18676,23900));
+    assert_eq!((scores[0].0,scores[4].0),(18976,22036));
+}
+
+// Only re-time a release followed by a separate tap.
+fn recover_menu_tap(q: &mut VecDeque<(u64, char, f32, f32)>, now: u64, end: u64) -> bool {
+    let Some(&(at, 'U', _, _)) = q.front() else { return false };
+    let Some(&(next, 'D', _, _)) = q.get(1) else { return false };
+    let delay = now.saturating_sub(at);
+    if next < at + 500 || delay > 3000 || q.back().unwrap().0 + delay + 700 >= end
+        || q.iter().any(|e| !matches!(e.1, 'U' | 'D' | 'G')) {
+        return false;
+    }
+    for event in q { event.0 += delay; }
+    true
+}
+
+#[test]
+fn delayed_menu_release_leaves_observation_time() {
+    let mut q = VecDeque::from([(8110,'U',1.,2.), (11500,'D',1.,2.), (11660,'U',1.,2.)]);
+    assert!(!recover_menu_tap(&mut q,8642,12500));
+    assert!(recover_menu_tap(&mut q,8642,15000));
+    assert_eq!((q[0].0,q[1].0,q[2].0),(8642,12032,12192));
+    q[1].1 = 'M';
+    assert!(!recover_menu_tap(&mut q,9200,15000));
+    let mut gated = VecDeque::from([(4660,'U',1.,2.), (29200,'D',1.,2.),
+        (29360,'U',1.,2.), (29500,'G',36.,0.)]);
+    assert!(recover_menu_tap(&mut gated,5223,69000));
+    assert_eq!(gated[3], (30063,'G',36.,0.));
+}
+
+fn recover_release(queue: &mut VecDeque<(u64, char, f32, f32)>, now: u64, end: u64) -> bool {
+    let Some(&(at, 'U', _, _)) = queue.front() else { return false };
+    if !matches!(queue.get(1), Some((_, 'G', _, _))) { return false; }
+    let delay = now.saturating_sub(at);
+    if queue.back().unwrap().0.saturating_add(delay) >= end { return false; }
+    for event in queue { event.0 += delay; }
+    true
+}
+
+#[test]
+fn synchronous_touch_load_preserves_intervals_and_deadline() {
+    let mut q = VecDeque::from([(100, 'U', 1., 2.), (200, 'G', 14., 0.), (500, 'D', 5., 2.)]);
+    assert!(!recover_release(&mut q, 5000, 5100));
+    assert!(recover_release(&mut q, 5000, 6000));
+    assert_eq!((q[0].0, q[1].0, q[2].0), (5000, 5100, 5400));
+    q.pop_front();
+    assert!(!recover_release(&mut q, 5500, 6000));
+}
+
 fn bound_landmark(digest: &str, code: f32, reserved: f32) -> bool {
     if code.fract() != 0.0 || reserved != 0.0 { return false; }
     match code as usize {
+        37..=42 => digest == "BE0F4CC430A0340D8AFE60F37C52DAC4FB81384EF6E2316D97067535FA2CCCAD",
+        36 => digest == "F48B04EE4B0C2349D2898190E16BD29BB6DFA6E6FD43AD11496AE3432574EE1D",
+        35 => digest == "95C069C7208CD8194ABE129A921D499644DA79A47224AAEB22C22CDC44B8DF55",
+        28..=29 => digest == "7AF379616501F252EAD894F4895D45C0E1539D779F16C310B0B1F42D6385B9C7",
+        30..=34 => digest == "8CECE85E86A8DF49E7D2901B1F5965C1A6CDFFEF027FA4DDE87C8BBA94571D02",
+        25..=27 => digest == "FCF4533FDDA519A3A4D607D54A493B3DF1AF19AD3D7D828899E94A1E383ACC29",
+        21..=24 => digest == "004F7E314102D338167E17FD9199E87FEBF21C56C96150FB8F225A8046775681",
+        14..=20 => digest == "A3DA2BF08C0AC22EC758ADB94DAF89736440F7CEBAC06B2DA56B0287BC0E59C0",
+        10..=13 => digest == "DD0873C80E46A8D21E17E32971684EBC16946322DF27797C6CC138200F5E345E",
         0 => digest == "78251EE707AD2593516ED4080428957FDB3D6958BE3A1B85498AB3092C0993D2",
         8 | 9 => digest == "AD41A2C6AF3EB3001A0BC0DDECEEEF37CE2799343B654F2C89321F65E5A7816A",
         1 | 2 | 7 => digest == "FAADA76DE44830390A9B10604AED2CDC9A97BD06EE6045306DAAC50CC6A66C41",
@@ -1107,7 +1390,137 @@ const LANDMARKS: [[i32; 48]; 6] = [
     [45, 33, 34, 38, 31, 36, 19, 4, 8, 19, 35, 65, 43, 27, 27, 4, 3, 7, 28, 32, 18, 16, 25, 4, 15, 43, 40, 37, 36, 53, 30, 40, 72, 69, 72, 55, 50, 73, 44, 69, 56, 53, 50, 50, 40, 59, 36, 46],
 ];
 
+// Scripted capture cues from 075731. RGB means in a 4 x 3 grid.
+// These control only test input timing, never emulated behavior.
+const SCENES: [[i32; 36]; 4] = [[121, 131, 89, 43, 100, 120, 63, 138, 172, 116, 137, 122, 64, 118, 138, 79, 124, 99, 60, 150, 180, 42, 163, 202, 48, 171, 217, 53, 170, 218, 49, 171, 216, 49, 169, 205],
+    [51, 161, 197, 67, 162, 191, 64, 166, 201, 59, 161, 184, 82, 161, 184, 97, 168, 196, 88, 170, 201, 68, 161, 194, 66, 165, 203, 89, 169, 203, 80, 167, 200, 70, 163, 192],
+    [105, 109, 104, 81, 80, 76, 114, 115, 110, 125, 126, 121, 115, 123, 103, 109, 107, 101, 104, 104, 101, 113, 113, 111, 102, 97, 95, 100, 100, 100, 97, 97, 97, 103, 103, 103],
+    [105, 101, 92, 98, 80, 69, 160, 115, 111, 117, 97, 102, 98, 97, 95, 85, 73, 64, 159, 114, 114, 115, 95, 123, 119, 116, 102, 102, 131, 131, 163, 115, 113, 118, 98, 121]];
+
+// Sampled from supervised run 083926, ordered from Play to aircraft confirmation.
+const FLIGHT_MENU: [[i32; 36]; 6] = [[94, 136, 179, 107, 142, 178, 82, 100, 117, 81, 94, 104, 121, 160, 200, 137, 169, 202, 131, 142, 149, 134, 134, 125, 118, 159, 201, 132, 166, 202, 133, 153, 177, 124, 152, 166], [97, 138, 179, 111, 145, 180, 75, 91, 107, 96, 107, 112, 120, 159, 200, 133, 166, 200, 132, 141, 146, 142, 142, 132, 115, 157, 199, 131, 166, 201, 135, 153, 174, 120, 145, 163], [95, 153, 211, 116, 166, 217, 118, 166, 214, 113, 156, 187, 99, 155, 211, 134, 177, 219, 152, 184, 216, 110, 158, 208, 107, 157, 210, 122, 166, 210, 122, 164, 207, 89, 145, 203], [82, 127, 172, 90, 129, 170, 74, 95, 119, 54, 78, 122, 94, 141, 188, 100, 143, 187, 96, 128, 199, 98, 126, 200, 113, 155, 199, 129, 164, 201, 134, 153, 175, 124, 151, 164], [108, 145, 166, 92, 122, 154, 90, 123, 154, 90, 125, 160, 73, 102, 134, 74, 98, 122, 78, 103, 128, 76, 105, 134, 91, 123, 158, 78, 107, 136, 79, 107, 134, 72, 105, 138], [79, 124, 170, 88, 128, 167, 131, 164, 198, 115, 158, 201, 98, 133, 159, 138, 147, 112, 134, 166, 199, 119, 158, 198, 104, 149, 194, 111, 153, 194, 133, 167, 202, 114, 156, 199]];
+
+fn matches_scene(rgb: &[u8], target: &[i32; 36]) -> bool {
+    within_scene_distance(rgb, target, 6 * 36)
+}
+
+fn within_scene_distance(rgb: &[u8], target: &[i32; 36], limit: i32) -> bool {
+    if rgb.len() != 160 * 120 * 3 { return false; }
+    let mut sums = [0i32; 36];
+    for (i, pixel) in rgb.chunks_exact(3).enumerate() {
+        let offset = (i / 6400 * 4 + (i % 160) / 40) * 3;
+        for c in 0..3 { sums[offset+c] += i32::from(pixel[c]); }
+    }
+    sums.iter().zip(target).map(|(sum, expected)| (sum / 1600 - expected).abs()).sum::<i32>() < limit
+}
+
+#[test]
+fn phase32_distinguish_menu_picker_instructions_and_play() {
+    for (i, scene) in SCENES.iter().enumerate() {
+        let mut rgb = vec![];
+        for n in 0..19200 {
+            let offset = (n / 6400 * 4 + (n % 160) / 40) * 3;
+            rgb.extend(scene[offset..offset+3].iter().map(|&v| v as u8));
+        }
+        for j in 0..4 { assert_eq!(landmark(&rgb, 10+j), i == j); }
+        assert!(!bound_landmark("unrelated", (10+i) as f32, 0.0));
+        assert!(!landmark(&rgb[..42], 10+i));
+    }
+}
+
+// Captured Play, campaign and loading screens. The final checkpoint
+// accepts only newly drawn content after the loading transition.
+const CAMPAIGN_MENU: [[i32; 36]; 3] = [[35, 72, 108, 180, 145, 87, 181, 140, 76, 52, 76, 101, 8, 73, 123, 143, 137, 74, 159, 143, 67, 7, 53, 97, 38, 60, 95, 131, 112, 59, 155, 134, 65, 34, 53, 83], [57, 70, 88, 106, 127, 148, 97, 98, 109, 58, 67, 80, 59, 72, 91, 69, 74, 77, 117, 129, 130, 70, 74, 79, 72, 71, 70, 72, 86, 103, 69, 82, 99, 47, 58, 75], [56, 68, 85, 108, 97, 72, 101, 89, 67, 48, 57, 70, 59, 72, 90, 62, 70, 68, 75, 82, 81, 52, 65, 83, 43, 54, 70, 47, 57, 61, 54, 66, 69, 47, 58, 75]];
+// Input timing only. Calibrated on 052129 and 115934, cross-checked
+// against 120234 and 114958. Adjacent yellow panels differ by just 22.
+const ROUTE_SCREENS: [[i32;36];7] = [
+    [58, 58, 58, 76, 76, 76, 122, 101, 78, 67, 67, 67, 65, 65, 65, 117, 117, 117, 127, 127, 126, 88, 88, 88, 61, 61, 61, 76, 76, 76, 146, 146, 146, 67, 67, 67],
+    [11, 11, 11, 26, 26, 26, 41, 41, 41, 10, 10, 10, 27, 27, 27, 69, 69, 69, 74, 74, 74, 16, 16, 16, 11, 11, 11, 42, 42, 42, 51, 51, 51, 11, 11, 11],
+    [174, 216, 221, 180, 221, 225, 175, 217, 222, 180, 221, 225, 182, 188, 103, 196, 195, 78, 192, 191, 77, 168, 186, 76, 147, 153, 118, 161, 152, 107, 139, 147, 41, 120, 136, 41],
+    [174, 216, 221, 180, 221, 225, 175, 217, 222, 180, 221, 225, 178, 184, 102, 194, 193, 77, 193, 192, 78, 166, 184, 75, 147, 153, 118, 161, 152, 107, 139, 147, 41, 120, 136, 41],
+    [166, 204, 184, 178, 218, 222, 176, 218, 223, 178, 215, 217, 174, 179, 171, 122, 155, 39, 147, 161, 87, 123, 148, 56, 171, 175, 175, 174, 175, 168, 163, 166, 144, 140, 147, 108],
+    [181, 206, 207, 177, 205, 206, 181, 206, 207, 173, 206, 209, 168, 178, 66, 200, 200, 79, 202, 201, 81, 184, 195, 108, 130, 150, 103, 157, 149, 114, 154, 147, 114, 161, 165, 160],
+    [181, 206, 207, 177, 205, 206, 181, 206, 207, 173, 206, 209, 158, 170, 71, 191, 193, 90, 189, 190, 90, 181, 193, 122, 130, 150, 104, 159, 153, 121, 157, 151, 121, 161, 165, 160]
+];
+
+#[test]
+fn route_screens_distinguish_similar_prompts_and_reject_black() {
+    for (i, screen) in ROUTE_SCREENS.iter().enumerate() {
+        let mut rgb = Vec::new();
+        for n in 0..19200 {
+            let j = (n / 6400 * 4 + n % 160 / 40) * 3;
+            rgb.extend(screen[j..j+3].iter().map(|v| *v as u8));
+        }
+        for k in 0..7 {
+            assert_eq!(landmark(&rgb, 28+k), i == k);
+        }
+        assert!(!bound_landmark("unknown", (28+i) as f32, 0.0));
+        assert!(!landmark(&vec![0;57600],28+i));
+    }
+}
+
+// Windows replay landmarks only. Home, mode, map, controls, field, game over.
+const WAVE_STAGES: [[i32;36];6] = [
+    [114, 148, 188, 82, 103, 159, 107, 119, 139, 103, 108, 126, 40, 104, 140, 61, 120, 147, 125, 75, 48, 92, 78, 57, 35, 93, 100, 24, 82, 125, 63, 84, 81, 72, 109, 100],
+    [88, 104, 150, 84, 103, 126, 79, 112, 156, 60, 85, 149, 40, 109, 125, 89, 103, 94, 42, 93, 106, 33, 91, 111, 34, 90, 135, 22, 82, 113, 46, 73, 71, 16, 73, 106],
+    [93, 104, 150, 83, 95, 125, 96, 106, 138, 66, 85, 138, 60, 107, 128, 75, 78, 63, 58, 65, 49, 54, 79, 59, 47, 91, 124, 30, 77, 102, 27, 80, 100, 6, 79, 117],
+    [41, 121, 165, 23, 116, 156, 29, 110, 140, 19, 101, 146, 5, 62, 93, 48, 104, 179, 35, 89, 178, 9, 61, 98, 5, 18, 42, 10, 33, 58, 10, 36, 62, 5, 18, 43],
+    [25, 110, 152, 8, 109, 156, 8, 106, 153, 5, 101, 156, 3, 57, 80, 19, 64, 86, 1, 56, 81, 20, 55, 77, 12, 17, 42, 11, 35, 64, 12, 43, 68, 48, 48, 61],
+    [26, 104, 142, 38, 91, 98, 34, 90, 103, 20, 90, 129, 7, 49, 68, 31, 47, 45, 35, 57, 48, 24, 54, 57, 1, 15, 40, 34, 36, 48, 29, 58, 68, 1, 14, 38],
+];
+
+#[test]
+fn wave_replay_distinguishes_menus_play_and_loss() {
+    for (i,scene) in WAVE_STAGES.iter().enumerate() {
+        let mut rgb = vec![];
+        for pos in 0..19200 {
+            let k = (pos / 6400 * 4 + pos % 160 / 40)*3;
+            rgb.extend(scene[k..k+3].iter().map(|&v|v as u8));
+        }
+        for code in 37..=42 { assert_eq!(landmark(&rgb,code),code==37+i); }
+    }
+}
+
 fn landmark(rgb: &[u8], code: usize) -> bool {
+    if (37..=42).contains(&code) { return within_scene_distance(rgb,&WAVE_STAGES[code-37],130); }
+    if code == 36 {
+        // Wait for the animated New Game menu. Tap after the rows settle.
+        return rgb.len() == 57600 && within_scene_distance(rgb, &[
+            68,102,112,102,154,164,92,141,152,61,94,106,
+            85,134,150,127,188,197,112,171,179,73,121,139,
+            77,117,131,103,166,185,97,158,176,76,115,129], 60);
+    }
+    if code == 35 {
+        // 125808 frames 109–110 still say Loading, frame 111 says Touch to start.
+        return within_scene_distance(rgb, &[175,214,224,169,203,211,169,202,210,171,210,219,
+            226,183,150,137,182,160,182,180,156,175,156,135,
+            239,187,153,174,186,188,191,187,181,248,192,155], 16);
+    }
+    if (28..=34).contains(&code) {
+        return within_scene_distance(rgb, &ROUTE_SCREENS[code-28],
+            [216,216,14,14,60,55,55][code-28]);
+    }
+    const COUNTRYSIDE: [[i32;36];3] = [[59, 53, 78, 83, 84, 81, 109, 69, 71, 60, 58, 96, 85, 112, 76, 53, 69, 128, 28, 71, 138, 78, 93, 129, 92, 69, 98, 59, 55, 86, 21, 29, 78, 30, 47, 80], [19, 25, 103, 71, 48, 125, 102, 67, 119, 36, 49, 118, 17, 20, 181, 100, 120, 112, 109, 139, 132, 49, 51, 155, 6, 16, 122, 64, 35, 106, 63, 34, 106, 11, 25, 143], [44, 108, 110, 92, 134, 152, 102, 125, 163, 59, 93, 103, 62, 133, 80, 94, 118, 66, 84, 112, 73, 82, 96, 64, 69, 144, 33, 47, 174, 39, 40, 156, 31, 90, 113, 29]];
+    if (25..=27).contains(&code) { return matches_scene(rgb, &COUNTRYSIDE[code-25]); }
+    if (21..=22).contains(&code) { return matches_scene(rgb, &CAMPAIGN_MENU[code-21]); }
+    if code == 24 {
+        return rgb.len() == 57600 && rgb.chunks_exact(3).take(160 * 80)
+            .filter(|p| p[2] > 180 && p[1] > 140 && p[2].saturating_sub(p[0]) > 35).count() > 5500;
+    }
+    if code == 23 {
+        return rgb.len() == 57600
+            && rgb.chunks_exact(3).filter(|p| p.iter().any(|&v| v > 80)).count() > 4500
+            && !CAMPAIGN_MENU.iter().any(|scene| matches_scene(rgb, scene));
+    }
+    // A new scene after loading must be visible and distinct from
+    // the known menus. This only permits input, never proves gameplay.
+    if code == 20 {
+        return rgb.len() == 57600
+            && rgb.chunks_exact(3).filter(|p| p.iter().any(|&v| v > 60)).count() > 4500
+            && !FLIGHT_MENU.iter().any(|scene| matches_scene(rgb, scene));
+    }
+    if (14..=19).contains(&code) { return matches_scene(rgb, &FLIGHT_MENU[code-14]); }
+    if (10..=13).contains(&code) { return matches_scene(rgb, &SCENES[code-10]); }
     if code == 0 { return lesson_panel(rgb); }
     if code == 7 {
         if rgb.len() != 160 * 120 * 3 { return false; }
@@ -1194,15 +1607,17 @@ fn phase1_reject_invalid_replay() {
 #[test]
 fn phase5_nested_polls_emit_only_one_script_quit() {
     // Exit callbacks can reenter the run loop. Keep real host events flowing.
-    for (i, command) in ["1000", "1000;100,D,1,2;200,U,1,2", "1000;100,D,1,2;200,U,1,2", "1000", "1000;100,D,1,2;200,U,1,2"].iter().enumerate() {
+    for (i, command) in ["1000", "1000;100,D,1,2;200,U,1,2", "1000;100,D,1,2;200,U,1,2", "1000", "1000;100,D,1,2;200,U,1,2", "1000"].iter().enumerate() {
         LAUNCH_PROBE.with(|p|p.set(if i==0 { "" } else { "homeReturn" }));
         let path = std::env::temp_dir().join(format!("idared-p5-{}-{i}.log", std::process::id()));
         let log = File::create_new(&path).unwrap();
         let frames = log.try_clone().unwrap();
         let (end, queue) = plan(command).unwrap();
-        let age = [1100, 500, 120, 1100, 1100][i];
+        let age = [1100, 500, 120, 1100, 1100, 5][i];
         STATE.with(|s| *s.borrow_mut() = Some(Pilot {
+            scripted: true,
             tablet: false,
+            tutorial_route: false,
             world_choice: false,
             device_notice: false,
             opening: false,
@@ -1212,10 +1627,17 @@ fn phase5_nested_polls_emit_only_one_script_quit() {
             review_index: 0,
             briefing: None,
             quit_sent: false,
+            adaptive: false,
             start: Instant::now(),
             end, queue, log, frames, next: 0, layer_samples: 0, count: 0,
             presents: PresentTimes::default(),
         }));
+        if i == 5 {
+            STATE.with(|s| s.borrow_mut().as_mut().unwrap().scripted = false);
+            assert!(!blocked_by_prompt());
+            STATE.with(|s| s.borrow_mut().as_mut().unwrap().scripted = true);
+            assert!(blocked_by_prompt());
+        }
         let first = poll_at(None, (1, 1), Some(age));
         let second = poll_at(None, (320, 480), Some(age));
         let real = poll(Some(Event::Quit), (320, 480));
@@ -1231,8 +1653,8 @@ fn phase5_nested_polls_emit_only_one_script_quit() {
         }
         assert!(second.is_none(), "nested synthetic quit or input: {text}");
         assert!(matches!(real, Some(Event::Quit)));
-        assert_eq!(text.lines().count(), if i==3 { 2 } else { 1 });
-        assert!(text.starts_with(["END", "LATE", "SIZE", "END", "END"][i]));
+        assert_eq!(text.lines().count(), if i==3 || i==5 { 2 } else { 1 });
+        assert!(text.starts_with(["END", "LATE", "SIZE", "END", "END", "BLOCKED"][i]));
     }
 }
 
@@ -1347,6 +1769,7 @@ fn report_gap(log: &mut File, now: u64) {
 
 fn interrupt(p:&mut Pilot, now:u64){
     if !crate::marks::takeover(){return}
+    p.scripted = false;
     // Finish only releases belonging to contacts already held at takeover.
     let mut release=VecDeque::new();
     for &(t,op,x,y) in &p.queue {
@@ -1408,7 +1831,9 @@ fn phase28_no_external_url_handoff_in_automated_runs() {
     let frames = log.try_clone().unwrap();
     let (end, queue) = plan("1000").unwrap();
         STATE.with(|s| *s.borrow_mut() = Some(Pilot {
+            scripted: true,
             tablet: false,
+            tutorial_route: false,
             world_choice: false,
             device_notice: false,
             opening: false,
@@ -1418,6 +1843,7 @@ fn phase28_no_external_url_handoff_in_automated_runs() {
             review_index: 0,
             briefing: None,
             quit_sent: false,
+            adaptive: false,
             start: Instant::now(),
             end, queue, log, frames, next: 0, layer_samples: 0, count: 0,
             presents: PresentTimes::default(),
@@ -2057,6 +2483,7 @@ pub(crate) fn try_materials(bytes:&mut [u8]) {
     if ART_TRIAL.with(|x|x.get()) && unity_art::adapt(bytes) { ART28.with(|x|x.set(true)); }
 }
 pub fn art28() -> bool {ART28.with(|v| v.get())}
+
 pub unsafe fn art_upload(g:&mut dyn GLES, w:i32,h:i32,fmt:u32,bytes:&[u8]) {
     let mut tex=0;
     g.GetIntegerv(gl::TEXTURE_BINDING_2D,&mut tex);

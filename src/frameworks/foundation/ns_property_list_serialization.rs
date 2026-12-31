@@ -152,9 +152,7 @@ pub(super) fn deserialize_plist_from_file(
     deserialize_plist_from_file_with_mutability(env, path, array_expected, NSPropertyListImmutable)
 }
 
-/// Internal-only variant used by bounded framework compatibility profiles.
-/// Public `NSDictionary`/`NSArray` file loading continues to call the wrapper
-/// above and therefore retains its existing immutable nested-container route.
+/// File loaders preserve the requested root class. See the legacy save case below.
 pub(super) fn deserialize_plist_from_file_with_mutability(
     env: &mut Environment,
     path: &GuestPath,
@@ -167,6 +165,14 @@ pub(super) fn deserialize_plist_from_file_with_mutability(
         return nil;
     };
 
+    // Some legacy games edit records inside binary Documents saves even
+    // when loading the outer dictionary via NSDictionary. Limit this
+    // compatibility behavior to fresh file graphs. Keep the root immutable
+    // and do not change resources, preference snapshots or explicit parsing.
+    let editable_records = mut_options == NSPropertyListImmutable
+        && !array_expected && bytes.starts_with(b"bplist00")
+        && crate::fs::resolve_path(path, Some(env.fs.working_directory()))
+            .starts_with(&crate::fs::resolve_path(&env.fs.home_directory().join("Documents"), None));
     let root = match Value::from_reader(Cursor::new(bytes)) {
         Ok(root) => root,
         Err(err) => {
@@ -187,7 +193,8 @@ pub(super) fn deserialize_plist_from_file_with_mutability(
     // Note: The top-most container mutability may change
     // depending on the caller.
     // (see `NSMutableArray` and `NSMutableDictionary` implementations)
-    deserialize_plist(env, &root, mut_options)
+    let children = if editable_records { NSPropertyListMutableContainers } else { mut_options };
+    deserialize_container(env, &root, mut_options, children)
 }
 
 /// Produce an independent immutable property-list graph without changing the
@@ -278,11 +285,20 @@ fn deserialize_plist(
     value: &Value,
     mut_options: NSPropertyListMutabilityOptions,
 ) -> id {
+    deserialize_container(env, value, mut_options, mut_options)
+}
+
+fn deserialize_container(
+    env: &mut Environment,
+    value: &Value,
+    mut_options: NSPropertyListMutabilityOptions,
+    children: NSPropertyListMutabilityOptions,
+) -> id {
     match value {
         Value::Array(array) => {
             let array = array
                 .iter()
-                .map(|value| deserialize_plist(env, value, mut_options))
+                .map(|value| deserialize_plist(env, value, children))
                 .collect();
             match mut_options {
                 NSPropertyListImmutable => ns_array::from_vec(env, array),
@@ -298,7 +314,7 @@ fn deserialize_plist(
                 .map(|(key, value)| {
                     (
                         ns_string::from_rust_string(env, key.clone()),
-                        deserialize_plist(env, value, mut_options),
+                        deserialize_plist(env, value, children),
                     )
                 })
                 .collect();
@@ -766,6 +782,28 @@ mod tests {
             let child: id = msg![env; frozen objectForKey:key];
             let mutable: bool = msg![env; child isKindOfClass:dictionary];
             assert!(!mutable);
+        }
+        let xml = br#"<plist version="1.0"><dict><key>value</key><array><dict><key>value</key><string>old</string></dict></array></dict></plist>"#;
+        let graph = Value::from_reader_xml(Cursor::new(xml)).unwrap();
+        let mut binary = Vec::new();
+        graph.to_writer_binary(&mut binary).unwrap();
+        env.fs.create_dir_all(GuestPath::new("/Documents")).unwrap();
+        for (file, editable) in [("/Documents/save.plist", true), ("/fixture.plist", false)] {
+            let path = GuestPath::new(file);
+            env.fs.write(path, &binary).unwrap();
+            let root = deserialize_plist_from_file(env, path, false);
+            let mutable: bool = msg![env; root isKindOfClass:dictionary];
+            assert!(!mutable);
+            let list: id = msg![env; root objectForKey:key];
+            let record: id = msg![env; list objectAtIndex:0u32];
+            let mutable: bool = msg![env; record isKindOfClass:dictionary];
+            assert_eq!(mutable, editable);
+            if editable {
+                () = msg![env; record setObject:marked forKey:key];
+                let read: id = msg![env; record objectForKey:key];
+                assert_eq!(read, marked);
+            }
+            release(env, root);
         }
         release(env, pool);
         env.mem.free(stack);

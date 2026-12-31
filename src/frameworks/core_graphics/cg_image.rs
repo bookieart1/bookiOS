@@ -192,6 +192,35 @@ fn CGImageCreate(
     );
     assert!(decode.is_null()); // TODO
     assert_eq!(CGColorSpaceGetModel(env, colorspace), kCGColorSpaceModelRGB);
+    if bits_per_component == 5 && bits_per_pixel == 16 {
+        let order = bitmap_info & kCGBitmapByteOrderMask;
+        let alpha = bitmap_info & kCGBitmapAlphaInfoMask;
+        log_dbg!("RGB555 order {order:#x}, alpha {alpha}");
+        assert!(matches!(order, kCGImageByteOrder16Little | kCGImageByteOrder16Big | kCGImageByteOrderDefault));
+        assert!(matches!(alpha, kCGImageAlphaNoneSkipFirst | kCGImageAlphaNoneSkipLast | kCGImageAlphaNone));
+        let src = cg_data_provider::borrow_bytes(env, provider);
+        let stride = bytes_per_row as usize;
+        let row_size = width as usize * 2;
+        assert!(stride >= row_size && src.len() >= stride * height as usize);
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height as usize {
+            for pair in src[y*stride..y*stride+row_size].chunks_exact(2) {
+                let pair = [pair[0], pair[1]];
+                let mut word = if order == kCGImageByteOrder16Little {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                };
+                if alpha == kCGImageAlphaNoneSkipLast { word >>= 1; }
+                for shift in [10, 5, 0] {
+                    let channel = ((word >> shift) & 31) as u8;
+                    rgba.push((channel << 3) | (channel >> 2));
+                }
+                rgba.push(255);
+            }
+        }
+        return from_image(env, Image::from_pixel_vec(rgba, (width, height)));
+    }
     assert_eq!(bits_per_component, 8);
     assert_eq!(bits_per_pixel, 32);
     assert_eq!(width as u64 * 4, bytes_per_row as u64);
@@ -243,6 +272,13 @@ fn premultiply_straight_rgba(pixels: &mut [u8]) {
     }
 }
 
+fn CGImageCreateCopy(env: &mut Environment, image: CGImageRef) -> CGImageRef {
+    if image.is_null() { return nil; }
+    let source = env.objc.borrow::<CGImageHostObject>(image);
+    let (copy, kind) = (source.image.clone(), source.kind);
+    make_image(env, copy, kind)
+}
+
 fn CGImageCreateCopyWithColorSpace(
     env: &mut Environment,
     image: CGImageRef,
@@ -253,10 +289,7 @@ fn CGImageCreateCopyWithColorSpace(
         CGColorSpaceGetModel(env, image_color_space),
         CGColorSpaceGetModel(env, color_space)
     );
-    // If color space matches, we could just create a copy.
-    let source = env.objc.borrow::<CGImageHostObject>(image);
-    let (copy, kind) = (source.image.clone(), source.kind);
-    make_image(env, copy, kind)
+    CGImageCreateCopy(env, image)
 }
 
 fn CGImageCreateWithPNGDataProvider(
@@ -266,6 +299,7 @@ fn CGImageCreateWithPNGDataProvider(
     _should_interpolate: bool, // TODO
     _intent: i32,              // TODO (should be CGColorRenderingIntent)
 ) -> CGImageRef {
+    if source.is_null() { return nil; }
     assert!(decode.is_null()); // TODO
 
     let bytes = cg_data_provider::borrow_bytes(env, source);
@@ -284,6 +318,7 @@ fn CGImageCreateWithJPEGDataProvider(
     _should_interpolate: bool, // TODO
     _intent: i32,              // TODO (should be CGColorRenderingIntent)
 ) -> CGImageRef {
+    if source.is_null() { return nil; }
     assert!(decode.is_null());
 
     let bytes = cg_data_provider::borrow_bytes(env, source);
@@ -412,6 +447,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGImageRelease(_)),
     export_c_func!(CGImageRetain(_)),
     export_c_func!(CGImageCreate(_, _, _, _, _, _, _, _, _, _, _)),
+    export_c_func!(CGImageCreateCopy(_)),
     export_c_func!(CGImageCreateCopyWithColorSpace(_, _)),
     export_c_func!(CGImageCreateWithPNGDataProvider(_, _, _, _)),
     export_c_func!(CGImageCreateWithJPEGDataProvider(_, _, _, _)),

@@ -18,6 +18,7 @@ use crate::Environment;
 
 const NSLocaleCountryCode: &str = "NSLocaleCountryCode";
 const NSLocaleLanguageCode: &str = "NSLocaleLanguageCode";
+const NSLocaleVariantCode: &str = "NSLocaleVariantCode";
 const NSLocaleIdentifier: &str = "NSLocaleIdentifier";
 
 pub const CONSTANTS: ConstantExports = &[
@@ -29,6 +30,7 @@ pub const CONSTANTS: ConstantExports = &[
         "_NSLocaleLanguageCode",
         HostConstant::NSString(NSLocaleLanguageCode),
     ),
+    ("_NSLocaleVariantCode", HostConstant::NSString(NSLocaleVariantCode)),
     (
         "_NSLocaleIdentifier",
         HostConstant::NSString(NSLocaleIdentifier),
@@ -239,6 +241,8 @@ pub const CLASSES: ClassExports = objc_classes! {
             let &NSLocaleHostObject { language_code, .. } = env.objc.borrow(this);
             language_code
         },
+        // The emulated locale currently holds language and region only.
+        NSLocaleVariantCode => nil,
         _ => unimplemented!()
     }
 }

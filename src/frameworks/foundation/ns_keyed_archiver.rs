@@ -124,6 +124,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())encodeInt32:(i32)val forKey:(id)key {
+    #[cfg(windows)]
+    if env.options.display_trace {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            log!("archive32 integer lr={:#x}", env.cpu.regs()[14]);
+        }
+    }
     () = msg![env; this encodeInt:val forKey:key];
 }
 

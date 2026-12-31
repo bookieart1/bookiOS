@@ -51,6 +51,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     todo_objc_setter!(this, delegate);
 }
 
+- (bool)setPreferredHardwareSampleRate:(f64)rate error:(MutPtr<id>)_error {
+    audio_session::set_sample_rate(env, rate)
+}
+
+- (f64)currentHardwareSampleRate {
+    audio_session::sample_rate(env)
+}
+
+- (f64)preferredHardwareSampleRate {
+    audio_session::sample_rate(env)
+}
+
 - (id)category {
     let code = audio_session::category(env);
     let name = CATEGORIES.iter().find(|(_, value)| *value == code)

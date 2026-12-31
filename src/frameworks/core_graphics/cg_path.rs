@@ -339,6 +339,11 @@ fn CGPathContainsPoint(
     point: CGPoint,
     even_odd: bool,
 ) -> bool {
+    // Optional hit regions can be absent. Keep invalid non-null handles
+    // distinguishable from an absent or empty region.
+    if path.is_null() {
+        return false;
+    }
     let transform = if m.is_null() {
         super::cg_affine_transform::CGAffineTransformIdentity
     } else {
@@ -660,6 +665,9 @@ mod tests {
         let path = CGPathCreateMutable(env);
         let inside = CGPoint { x: 3.0, y: 3.0 };
         let m = ConstPtr::null();
+        for even_odd in [false, true] {
+            assert!(!CGPathContainsPoint(env, CGMutablePathRef::null(), m, inside, even_odd));
+        }
         assert!(!CGPathContainsPoint(env, path, m, inside, false));
         for inset in [0.0, 2.0] {
             let side = 10.0 - 2.0 * inset;

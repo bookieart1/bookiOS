@@ -113,6 +113,21 @@ pub fn CGColorSpaceCreateWithName(env: &mut Environment, name: CFStringRef) -> C
     )
 }
 
+// The compositor stores generic RGB samples. Preserve RGB ownership
+// and component count here. Colorimetric transforms remain unsupported.
+fn CGColorSpaceCreateCalibratedRGB(
+    env: &mut Environment,
+    white: crate::mem::ConstPtr<f32>,
+    _black: crate::mem::ConstPtr<f32>,
+    _gamma: crate::mem::ConstPtr<f32>,
+    _matrix: crate::mem::ConstPtr<f32>,
+) -> CGColorSpaceRef {
+    if white.is_null() {
+        return crate::objc::nil;
+    }
+    CGColorSpaceCreateDeviceRGB(env)
+}
+
 pub fn CGColorSpaceCreateDeviceRGB(env: &mut Environment) -> CGColorSpaceRef {
     // TODO: figure out what characteristics kCGColorSpaceDeviceRGB actually has
     //       on an iPhone
@@ -190,6 +205,7 @@ pub const CONSTANTS: ConstantExports = &[
 
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGColorSpaceCreateWithName(_)),
+    export_c_func!(CGColorSpaceCreateCalibratedRGB(_, _, _, _)),
     export_c_func!(CGColorSpaceCreateDeviceRGB()),
     export_c_func!(CGColorSpaceCreateDeviceGray()),
     export_c_func!(CGColorSpaceRetain(_)),

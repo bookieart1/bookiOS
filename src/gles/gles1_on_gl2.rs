@@ -2352,6 +2352,13 @@ impl GLES for GLES1OnGL2<'_> {
     ) {
         assert!(target == gl21::TEXTURE_2D);
         assert!(level >= 0);
+        // Desktop GL accepts BGRA input but requires RGBA storage, like
+        // the iOS native path. Keep input byte order intact.
+        let internalformat = if format == gl21::BGRA && internalformat as GLenum == gl21::BGRA {
+            gl21::RGBA as GLint
+        } else {
+            internalformat
+        };
         assert!(
             internalformat as GLenum == gl21::ALPHA
                 || internalformat as GLenum == gl21::RGB

@@ -11,7 +11,7 @@ use crate::dyld::HostFunction;
 use crate::frameworks::audio_toolbox::audio_file::{
     self, guest_audio_file_read_from_vec, kAudioFilePropertyDataFormat,
     kAudioFilePropertyPacketSizeUpperBound, kAudioFileReadPermission, AudioFileClose,
-    AudioFileGetProperty, AudioFileID, AudioFileOpenURL, AudioFileReadPackets,
+    AudioFileGetProperty, AudioFileID, open_for_playback, AudioFileReadPackets,
 };
 use crate::frameworks::audio_toolbox::audio_queue::{
     kAudioQueueParam_Volume, AudioQueueAllocateBuffer, AudioQueueBufferRef, AudioQueueDispose,
@@ -55,6 +55,17 @@ struct AVAudioPlayerHostObject {
     loops_remaining: NSInteger,
 }
 impl HostObject for AVAudioPlayerHostObject {}
+
+// The first few playback events distinguish separate cues from an explicit
+// rewind of the same player. Never log file paths or samples.
+fn trace_player(env: &mut Environment, player: id, action: &str, seconds: f64) {
+    if !env.options.display_trace || env.framework_state.avfoundation.player_events >= 24 { return; }
+    env.framework_state.avfoundation.player_events += 1;
+    let state = env.objc.borrow::<AVAudioPlayerHostObject>(player);
+    log!("player-event t={:.1} player={player:?} action={action} requested={seconds:.4} playing={} prepared={} drained={}",
+        crate::performance_process_elapsed_ms(), state.is_playing,
+        state.audio_queue_buffers.is_some(), state.drained);
+}
 
 fn player_drained(env: &mut Environment, data: MutVoidPtr, queue: AudioQueueRef) {
     let player: id = data.cast();
@@ -156,7 +167,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // Check for errors. Return nil and write them to error if there are
     let tmp_afi_ptr: MutPtr<AudioFileID> = env.mem.alloc(guest_size_of::<AudioFileID>()).cast();
-    let status = AudioFileOpenURL(env, url, kAudioFileReadPermission, 0, tmp_afi_ptr) as NSInteger;
+    let status = open_for_playback(env, url, kAudioFileReadPermission, 0, tmp_afi_ptr) as NSInteger;
     if status == 0 {
         let audio_file_id = env.mem.read(tmp_afi_ptr);
         env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).audio_file_id = Some(audio_file_id);
@@ -352,6 +363,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (bool)play {
+    trace_player(env, this, "play", 0.0);
     #[cfg(any(windows, target_os = "ios"))]
     {
         use crate::audio::openal::meter::{record, Stage};
@@ -375,6 +387,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())pause {
+    trace_player(env, this, "pause", 0.0);
     env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).is_playing = false;
     if let Some(aq_ref) = env.objc.borrow::<AVAudioPlayerHostObject>(this).audio_queue {
         AudioQueuePause(env, aq_ref);
@@ -445,27 +458,64 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (NSTimeInterval)currentTime {
     let host_object = env.objc.borrow::<AVAudioPlayerHostObject>(this);
-    let current_time = if let Some(audio_desc) = host_object.audio_desc {
-        let current_frame = (host_object.current_packet as f64) * (audio_desc.frames_per_packet as f64);
-        current_frame / audio_desc.sample_rate
+    // current_packet is the read-ahead cursor, often several buffers ahead.
+    let start = host_object.set_current_time;
+    let loops = host_object.num_of_loops;
+    let (Some(desc), Some(queue), Some(file)) =
+        (host_object.audio_desc, host_object.audio_queue, host_object.audio_file_id)
+        else { return start; };
+    if host_object.drained || desc.sample_rate <= 0.0 { return start; }
+    let frames = super::super::audio_toolbox::audio_queue::played_frames(env, queue).unwrap_or(0);
+    let length = audio_file::State::get(&mut env.framework_state).audio_files
+        .get(&file).unwrap().audio_file.estimated_duration() * desc.sample_rate;
+    let position = start * desc.sample_rate + frames as f64;
+    if length > 0.0 && loops != 0 && (loops < 0 || position < length * (loops as f64 + 1.0)) {
+        (position % length) / desc.sample_rate
+    } else if length > 0.0 {
+        position.min(length) / desc.sample_rate
     } else {
-        0.0
-    };
-    log_dbg!("[(AVAudioPlayer *) {:?} currentTime] -> {:?}", this, current_time);
-    current_time
+        position / desc.sample_rate
+    }
 }
 - (())setCurrentTime:(NSTimeInterval)currentTime {
-    // TODO: Support setting current time before having an audio description
+    let currentTime = if currentTime.is_finite() && currentTime >= 0.0 { currentTime } else { 0.0 };
+    if env.objc.borrow::<AVAudioPlayerHostObject>(this).audio_queue_buffers.is_some() {
+        trace_player(env, this, "seek", currentTime);
+    }
+    let old = env.objc.borrow::<AVAudioPlayerHostObject>(this);
+    if old.audio_queue_buffers.is_some() && !old.drained {
+        // Changing just the packet index leaves the old prefetch audible
+        // until it runs out and can then replay the beginning a second time.
+        let playing = old.is_playing;
+        let untouched = !playing && old.set_current_time == currentTime;
+        let queue = old.audio_queue;
+        // A game may prepare, pause and seek to the same starting point.
+        // Keep BOTH the prefetched samples and their advanced read cursor.
+        // A paused queue that previously started must still be rewound.
+        if untouched && queue.is_some_and(|q|
+            super::super::audio_toolbox::audio_queue::played_frames(env, q).is_none()
+        ) {
+            return;
+        }
+        () = msg![env; this stop];
+        env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).set_current_time = currentTime;
+        if playing {
+            let _: bool = msg![env; this play];
+        }
+        return;
+    }
     let host_object = env.objc.borrow_mut::<AVAudioPlayerHostObject>(this);
     host_object.set_current_time = currentTime;
     if let (Some(audio_desc), Some(audio_file_id)) = (host_object.audio_desc, host_object.audio_file_id) {
-        let total_packets = audio_file::State::get(&mut env.framework_state).audio_files.get(&audio_file_id).unwrap().audio_file.packet_count();
-        let total_frames = total_packets * audio_desc.frames_per_packet as u64;
+        let duration = audio_file::State::get(&mut env.framework_state).audio_files.get(&audio_file_id).unwrap().audio_file.estimated_duration();
         let new_current_frame = audio_desc.sample_rate * currentTime;
-        if new_current_frame < 0.0 || new_current_frame > total_frames as f64 {
+        if currentTime > duration || audio_desc.frames_per_packet == 0 {
             host_object.current_packet = 0;
+            host_object.set_current_time = 0.0;
         } else {
             host_object.current_packet = (new_current_frame / (audio_desc.frames_per_packet as f64)) as i64;
+            host_object.set_current_time = host_object.current_packet as f64
+                * audio_desc.frames_per_packet as f64 / audio_desc.sample_rate;
         }
     }
     log_dbg!("[(AVAudioPlayer *) {:?} setCurrentTime: {}]", this, currentTime);
@@ -627,6 +677,59 @@ pub(super) const TEST_CLASSES: ClassExports = objc_classes! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prepared_rewind_does_not_repeat_the_opening_after_prefetch() {
+        use crate::frameworks::audio_toolbox::audio_queue::handle_with_callback;
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        env.bundle.set_fake_identity_for_test();
+        env.install_device_free_audio_for_test();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let mut wav = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(&mut wav, hound::WavSpec {
+            channels: 1, sample_rate: 44100, bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        }).unwrap();
+        for i in 0..44100 * 4 {
+            writer.write_sample(if i < 22050 { 8192i16 } else { -8192i16 }).unwrap();
+        }
+        writer.finalize().unwrap();
+        let bytes = wav.into_inner();
+        let length = bytes.len() as u32;
+        let raw = env.mem.alloc(length);
+        env.mem.bytes_at_mut(raw.cast(), length).copy_from_slice(&bytes);
+        let data: id = msg_class![env; NSData dataWithBytesNoCopy:raw length:length];
+        let player: id = msg_class![env; AVAudioPlayer alloc];
+        let error: MutPtr<id> = Ptr::null();
+        let player: id = msg![env; player initWithData:data error:error];
+        let ready: bool = msg![env; player prepareToPlay];
+        assert!(ready);
+        () = msg![env; player pause];
+        () = msg![env; player setCurrentTime:0.0f64];
+        let queue = env.objc.borrow::<AVAudioPlayerHostObject>(player).audio_queue.unwrap();
+        let started: bool = msg![env; player play];
+        assert!(started);
+        let mut samples = vec![0.0; 44100];
+        for block in 0..5 {
+            env.openal_manager.mix_for_test(&mut samples);
+            let expected = if block == 0 { 1.0 } else { -1.0 };
+            assert!(samples[100..44000].iter().all(|s| s * expected > 0.01), "block {block}");
+            handle_with_callback(env, queue, |env, _, data, q, buffer| {
+                _touchHLE_AVAudioPlayerOutputBufferHelper(env, data, q, buffer);
+            });
+        }
+        () = msg![env; player pause];
+        () = msg![env; player setCurrentTime:0.0f64];
+        let restarted: bool = msg![env; player play];
+        assert!(restarted);
+        env.openal_manager.mix_for_test(&mut samples);
+        assert!(samples[100..44000].iter().all(|s| *s > 0.01));
+        () = msg![env; player stop];
+        release(env, player);
+        release(env, pool);
+        env.mem.free(stack.cast());
+    }
     use super::*;
 
     #[cfg(windows)]
@@ -742,6 +845,8 @@ mod tests {
         assert!(queue.is_some());
         let again: bool = msg![env; player prepareToPlay];
         assert!(again);
+        let before_output: f64 = msg![env; player currentTime];
+        assert_eq!(before_output, 0.0);
         assert_eq!(env.objc.borrow::<AVAudioPlayerHostObject>(player).audio_queue, queue);
         let playing: bool = msg![env; player isPlaying];
         assert!(!playing);
@@ -751,6 +856,8 @@ mod tests {
         let started: bool = msg![env; player play];
         assert!(started);
         env.openal_manager.mix_for_test(&mut samples[..8]);
+        let halfway: f64 = msg![env; player currentTime];
+        assert!((halfway - 2.0 / 22050.0).abs() < 1e-8);
         let repeated: bool = msg![env; player play];
         assert!(repeated);
         env.openal_manager.mix_for_test(&mut samples[8..]);
@@ -859,6 +966,46 @@ mod tests {
             });
         }
         assert!(refills >= 4);
+        // Let the mixer finish the second block *inside* the callback for
+        // the first. A late refill must not replay the already heard block.
+        () = msg![env; player stop];
+        let started: bool = msg![env; player play];
+        assert!(started);
+        let queue = env.objc.borrow::<AVAudioPlayerHostObject>(player).audio_queue.unwrap();
+        // One stereo frame into block two makes the first recyclable.
+        let mut first = [0.0; 18];
+        env.openal_manager.mix_for_test(&mut first);
+        assert_eq!(&first[..16], &quieter[..16]);
+        assert_eq!(&first[16..], &quieter[..2]);
+        let mut calls = 0;
+        handle_with_callback(env, queue, |env, _, data, q, buffer| {
+            calls += 1;
+            let mut last = [0.0; 20];
+            env.openal_manager.mix_for_test(&mut last);
+            assert_eq!(&last[..14], &quieter[2..16]);
+            assert_eq!(&last[14..], &[0.0; 6]);
+            _touchHLE_AVAudioPlayerOutputBufferHelper(env, data, q, buffer);
+        });
+        assert_eq!(calls, 1);
+        let mut fresh = [0.0; 36];
+        env.openal_manager.mix_for_test(&mut fresh);
+        // Two new blocks (one prefetched, one from this callback).
+        assert_eq!(&fresh[..16], &quieter[..16]);
+        assert_eq!(&fresh[16..32], &quieter[..16]);
+        assert_eq!(&fresh[32..], &[0.0; 4], "consumed audio replayed after a late refill");
+        () = msg![env; player stop];
+        () = msg![env; player setNumberOfLoops:0i32];
+        let ready: bool = msg![env; player prepareToPlay];
+        assert!(ready);
+        () = msg![env; player setCurrentTime:half];
+        let started: bool = msg![env; player play];
+        assert!(started);
+        let mut seek_output = [0.0; 4];
+        env.openal_manager.mix_for_test(&mut seek_output);
+        assert!(seek_output[0] < -0.1, "old prefetch after seek");
+        () = msg![env; player setCurrentTime:0.0f64];
+        env.openal_manager.mix_for_test(&mut seek_output);
+        assert!(seek_output[0] > 0.1, "live seek did not replace stale audio");
         () = msg![env; player stop];
         let url: id = msg![env; player url];
         assert_eq!(url, nil);

@@ -61,8 +61,28 @@ pub(super) struct DictionaryHostObject {
     /// where the keys have the same hash value.
     pub(super) map: HashMap<Hash, Vec<(id, id)>>,
     pub(super) count: NSUInteger,
+    // Only raw entries lack an ownership claim. Remember by stored key:
+    // the guest can change the vector length or free it before removal.
+    borrowed_keys: std::collections::HashSet<id>,
 }
 impl HostObject for DictionaryHostObject {}
+// Some legacy guests use a mutable dictionary to index their own empty
+// {count, capacity, pointers} structures. Never send them ObjC messages.
+// Reject freed blocks, arbitrary nil-isa data, and registered objects.
+fn empty_pointer_vector(env: &Environment, value: id) -> bool {
+    let addr = value.to_bits();
+    if addr == 0 || env.objc.get_host_object(value).is_some()
+        || !matches!(env.mem.live_heap_size(addr), Some(12..=16)) { return false; }
+    let words = value.cast::<u32>();
+    if env.mem.read(words) != 0 { return false; }
+    let capacity = env.mem.read(words + 1);
+    let storage = env.mem.read(words + 2);
+    if capacity == 0 || storage == addr || storage == 0
+        || env.objc.get_host_object(crate::mem::MutPtr::from_bits(storage)).is_some() { return false; }
+    let Some(bytes) = capacity.checked_mul(4) else { return false; };
+    env.mem.live_heap_size(storage).is_some_and(|size| size >= bytes && size - bytes < 16)
+}
+
 impl DictionaryHostObject {
     pub(super) fn lookup(&self, env: &mut Environment, key: id) -> id {
         let hash: Hash = msg![env; key hash];
@@ -84,16 +104,22 @@ impl DictionaryHostObject {
         };
         let hash: Hash = msg![env; key hash];
 
-        let value = retain(env, value);
+        let borrowed = copy_key && empty_pointer_vector(env, value);
+        let value = if borrowed {
+            if env.options.display_trace { log!("Dictionary storing guest-owned pointer vector {:?}", value); }
+            value
+        } else { retain(env, value) };
 
         let Some(collisions) = self.map.get_mut(&hash) else {
+            if borrowed { self.borrowed_keys.insert(key); }
             self.map.insert(hash, vec![(key, value)]);
             self.count += 1;
             return;
         };
         for &mut (candidate_key, ref mut existing_value) in collisions.iter_mut() {
             if candidate_key == key || msg![env; candidate_key isEqual:key] {
-                release(env, *existing_value);
+                if !self.borrowed_keys.remove(&candidate_key) { release(env, *existing_value); }
+                if borrowed { self.borrowed_keys.insert(candidate_key); }
                 *existing_value = value;
                 // The existing key stays in the bucket. Balance the incoming
                 // copy/retain even when both keys refer to the same object.
@@ -101,6 +127,7 @@ impl DictionaryHostObject {
                 return;
             }
         }
+        if borrowed { self.borrowed_keys.insert(key); }
         collisions.push((key, value));
         self.count += 1;
     }
@@ -116,7 +143,7 @@ impl DictionaryHostObject {
         };
         let (existing_key, value) = collisions[idx];
         release(env, existing_key);
-        release(env, value);
+        if !self.borrowed_keys.remove(&existing_key) { release(env, value); }
         collisions.remove(idx);
         self.count -= 1;
     }
@@ -124,7 +151,7 @@ impl DictionaryHostObject {
         for collisions in self.map.values() {
             for &(key, value) in collisions {
                 release(env, key);
-                release(env, value);
+                if !self.borrowed_keys.contains(&key) { release(env, value); }
             }
         }
     }
@@ -347,18 +374,8 @@ fn init_with_dictionary_common(env: &mut Environment, this: id, other_dict: id) 
         *env.objc.borrow_mut(this) = <DictionaryHostObject as Default>::default();
         return this;
     }
-    let other_host_object: DictionaryHostObject = std::mem::take(env.objc.borrow_mut(other_dict));
-
-    let mut host_object = <DictionaryHostObject as Default>::default();
-
-    for key in other_host_object.iter_keys() {
-        let object = other_host_object.lookup(env, key);
-        host_object.insert(env, key, object, /* copy_key: */ true);
-    }
-
-    *env.objc.borrow_mut(this) = host_object;
-    *env.objc.borrow_mut(other_dict) = other_host_object;
-    this
+    // Guest subclasses need not use DictionaryHostObject storage.
+    init_dictionary_copying_items(env, this, other_dict, false)
 }
 
 // Snapshot the source before dispatching copy. A guest's copyWithZone:
@@ -724,6 +741,32 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, immutable_values)
 }
 
+// Match the existing nonlocalized description for scalar values. Apply
+// indentation across nested multiline descriptions, including arrays.
+- (id)descriptionWithLocale:(id)locale {
+    msg![env; this descriptionWithLocale:locale indent:0u32]
+}
+
+- (id)descriptionWithLocale:(id)_locale indent:(NSUInteger)level {
+    let keys: id = msg![env; this allKeys];
+    let count: NSUInteger = msg![env; keys count];
+    let indent = "    ".repeat(level.min(64) as usize);
+    let padding = format!("{indent}    ");
+    let mut out = String::from("{\n");
+    for i in 0..count {
+        let key: id = msg![env; keys objectAtIndex:i];
+        let value: id = msg![env; this objectForKey:key];
+        let k: id = msg![env; key description];
+        let v: id = msg![env; value description];
+        let value = to_rust_string(env, v).replace('\n', &format!("\n{padding}"));
+        out.push_str(&format!("{padding}{} = {value};\n", to_rust_string(env, k)));
+    }
+    out.push_str(&indent);
+    out.push('}');
+    let result = from_rust_string(env, out);
+    autorelease(env, result)
+}
+
 - (id)descriptionInStringsFileFormat {
     let string_class: Class = msg_class![env; NSString class];
     let number_class: Class = msg_class![env; NSNumber class];
@@ -874,6 +917,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 // NSDictionary(NSFileAttributes) category
 // TODO: implement categories properly
+- (bool)fileIsAppendOnly {
+    let key = get_static_str(env, "NSFileAppendOnly");
+    let flag: id = msg![env; this objectForKey:key];
+    flag != nil && msg![env; flag boolValue]
+}
 - (id)fileCreationDate {
     let creation_date_key = get_static_str(env, NSFileCreationDate);
     msg![env; this objectForKey:creation_date_key]
@@ -955,6 +1003,22 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 // These probably comes from some category related to plists.
+// Real subclasses can have guest-owned storage on either side of the merge.
+- (())addEntriesFromDictionary:(id)other {
+    if other == nil || other == this {
+        return;
+    }
+    let keys: id = msg![env; other keyEnumerator];
+    loop {
+        let key: id = msg![env; keys nextObject];
+        if key == nil {
+            break;
+        }
+        let value: id = msg![env; other objectForKey:key];
+        () = msg![env; this setObject:value forKey:key];
+    }
+}
+
 - (id)initWithContentsOfFile:(id)path { // NSString*
     release(env, this);
     if path == nil {
@@ -1272,17 +1336,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     () = msg![env; this addEntriesFromDictionary:other];
 }
 
-- (())addEntriesFromDictionary:(id)other { // NSDictionary *
-    if other == nil  {
-        return
-    }
-    let host_obj: DictionaryHostObject = std::mem::take(env.objc.borrow_mut(other));
-    for (k, v) in host_obj.map.values().flatten() {
-        () = msg![env; this setObject:(*v) forKey:(*k)];
-    }
-    *env.objc.borrow_mut(other) = host_obj;
-}
-
 - (id)description {
     build_description(env, this)
 }
@@ -1583,6 +1636,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phase32_dictionary_guest_vector_ownership() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let key = get_static_str(env, "vector");
+        let raw = env.mem.calloc(12).cast::<u32>();
+        let data = env.mem.alloc(40);
+        assert!(!empty_pointer_vector(env, raw.cast()));
+        env.mem.write(raw + 1, 10u32);
+        env.mem.write(raw + 2, data.to_bits());
+        assert!(empty_pointer_vector(env, raw.cast()));
+        let mut dict = DictionaryHostObject::default();
+        dict.insert(env, key, raw.cast(), true);
+        assert_eq!(dict.lookup(env, key), raw.cast());
+        env.mem.write(raw, 1u32);
+        dict.remove(env, key);
+        env.mem.write(raw, 0u32);
+        dict.insert(env, key, raw.cast(), true);
+        let obj: id = msg_class![env; NSMutableString new];
+        dict.insert(env, key, obj, true);
+        assert_eq!(env.objc.get_refcount(obj).get(), 2);
+        dict.insert(env, key, raw.cast(), true);
+        assert_eq!(env.objc.get_refcount(obj).get(), 1);
+        release(env, obj);
+        env.mem.free(data);
+        assert!(!empty_pointer_vector(env, raw.cast()));
+        env.mem.free(raw.cast());
+        dict.release(env);
+    }
+
+    #[test]
     fn phase28_dictionary_copy_options_preserve_depth_ownership_and_mutability() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let pool: id = msg_class![env; NSAutoreleasePool new];
@@ -1622,6 +1704,26 @@ mod tests {
         release(env, pool);
         assert_eq!(env.objc.get_refcount(value).get(), 1);
         release(env, value);
+    }
+
+    #[test]
+    fn merge_dictionary_overwrites_and_preserves_source() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let env = &mut env;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let target: id = msg_class![env; NSMutableDictionary dictionary];
+        let key = get_static_str(env, "score");
+        let value = get_static_str(env, "high");
+        let source: id = msg_class![env; NSDictionary dictionaryWithObject:value forKey:key];
+        () = msg![env; target setObject:key forKey:key];
+        () = msg![env; target addEntriesFromDictionary:source];
+        () = msg![env; target addEntriesFromDictionary:target];
+        () = msg![env; target addEntriesFromDictionary:nil];
+        for dict in [target, source] {
+            let actual: id = msg![env; dict objectForKey:key];
+            assert_eq!(actual, value);
+        }
+        release(env, pool);
     }
 
     #[test]
@@ -1772,6 +1874,22 @@ mod tests {
         let remaining: id = msg![env; dictionary objectForKey:two];
         assert_eq!(removed, nil);
         assert_eq!(remaining, value);
+    }
+
+    #[test]
+    fn dictionary_description_honors_indent_on_mutable_and_immutable() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let key = get_static_str(env, "name");
+        let value = get_static_str(env, "test");
+        let dict = dict_from_keys_and_objects(env, &[(key, value)]);
+        let copy: id = msg![env; dict mutableCopy];
+        for d in [dict, copy] {
+            let plain: id = msg![env; d descriptionWithLocale:nil];
+            let nested: id = msg![env; d descriptionWithLocale:nil indent:1u32];
+            assert_eq!(to_rust_string(env, plain), "{\n    name = test;\n}");
+            assert_eq!(to_rust_string(env, nested), "{\n        name = test;\n    }");
+            release(env, d);
+        }
     }
 
     #[test]

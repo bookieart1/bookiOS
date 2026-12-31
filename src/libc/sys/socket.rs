@@ -268,8 +268,14 @@ fn socket(env: &mut Environment, domain: i32, type_: i32, protocol: i32) -> File
 }
 
 fn ioctl(env: &mut Environment, fd: i32, request: u32, _args: DotDotDot) -> i32 {
-    assert!(is_socket(env, fd));
-    log!("TODO: ioctl({} (socket), {:#x?}, ...) => -1", fd, request);
+    // Console probes on stdout/stderr do not refer to guest sockets.
+    let error = if (0..=2).contains(&fd) || env.libc_state.posix_io.is_fd_open(fd) {
+        crate::libc::errno::ENOTTY
+    } else {
+        EBADF
+    };
+    set_errno(env, error);
+    log_dbg!("unsupported ioctl({fd}, {request:#x})");
     -1
 }
 
@@ -759,7 +765,7 @@ fn select(
     if n_fds == 0 {
         // Apparently, this is a portable way of using select() as usleep()
         // https://stackoverflow.com/questions/3125645/why-use-select-instead-of-sleep
-        // ¯\_(ツ)_/¯
+        // Â¯\_(ãƒ„)_/Â¯
         assert!(read_fds.is_null());
         assert!(write_fds.is_null());
         assert!(error_fds.is_null());

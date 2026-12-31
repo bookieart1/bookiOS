@@ -440,6 +440,14 @@ fn CGRectDivide(
     edge: u32,
 ) {
     let mut part = CGRectStandardize(env, rect);
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static EVENTS: AtomicUsize = AtomicUsize::new(0);
+        if EVENTS.fetch_add(1, Ordering::Relaxed) < 16 {
+            echo!("divide32 lr={:#x} rect={rect:?} amount={amount} edge={edge}", env.cpu.regs()[14]);
+        }
+    }
     let mut rest = part;
     if part != CGRectNull {
         match edge {
@@ -540,15 +548,21 @@ fn CGRectStandardize(_env: &mut Environment, mut rect: CGRect) -> CGRect {
     rect
 }
 
+#[test]
+fn integral_encloses_reversed_fractional_bounds() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let input = CGRect { origin: CGPoint { x: 9.25, y: 9.0 }, size: CGSize { width: -18.0, height: -18.0 } };
+    let expected = CGRect { origin: CGPoint { x: -9.0, y: -9.0 }, size: CGSize { width: 19.0, height: 18.0 } };
+    assert_eq!(CGRectIntegral(env, input), expected);
+    assert_eq!(CGRectIntegral(env, expected), expected);
+    assert_eq!(CGRectIntegral(env, CGRectNull), CGRectNull);
+}
+
 pub(super) fn CGRectIntegral(_env: &mut Environment, rect: CGRect) -> CGRect {
     if rect == CGRectNull {
         return rect;
     }
-    assert!(
-        rect.size.width >= 0.0 && rect.size.height >= 0.0,
-        "unexpected {}",
-        rect
-    );
+    let rect = CGRectStandardize(_env, rect);
     let new_x = rect.origin.x.floor();
     let new_y = rect.origin.y.floor();
     let new_width = (rect.origin.x + rect.size.width).ceil() - new_x;

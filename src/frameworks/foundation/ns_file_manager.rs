@@ -145,9 +145,19 @@ fn NSSearchPathForDirectoriesInDomains(
             .map(|suffix| format!("~{suffix}"))
             .unwrap_or(absolute)
     };
-    let dir = ns_string::from_rust_string(env, path);
-    let dir_list = ns_array::from_vec(env, vec![dir]);
-    autorelease(env, dir_list)
+    // The finite set of sandbox directories is fixed for the guest lifetime.
+    // Some clients release both borrowed results. Cache the immutable pair
+    // together so neither reference can become stale at pool drain.
+    if let Some(&list) = env.framework_state.foundation.ns_file_manager.search_paths.get(&path) {
+        return list;
+    }
+    let dir = ns_string::fixed_sandbox_path(env, path.clone());
+    let class = env.objc.get_known_class("_touchHLE_NSArray", &mut env.mem);
+    let mut result = ns_array::ArrayHostObject::default();
+    result.array.push(dir);
+    let list = env.objc.alloc_static_object(class, Box::new(result), &mut env.mem);
+    env.framework_state.foundation.ns_file_manager.search_paths.insert(path, list);
+    list
 }
 
 fn NSHomeDirectory(env: &mut Environment) -> id {
@@ -194,6 +204,7 @@ mod file_attribute_constant_tests {
 #[derive(Default)]
 pub struct State {
     default_manager: Option<id>,
+    search_paths: std::collections::HashMap<String, id>,
 }
 
 type NSDirectoryEnumerationOptions = NSUInteger;
@@ -1003,6 +1014,23 @@ mod tests {
         assert_ne!(url, nil);
         let remote: bool = msg![env; manager isUbiquitousItemAtURL:url];
         assert!(!remote);
+    }
+
+    #[test]
+    fn sandbox_search_results_survive_borrowed_releases_and_pool_drain() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let paths = NSSearchPathForDirectoriesInDomains(env, NSDocumentDirectory, 1, true);
+        let path: id = msg![env; paths objectAtIndex:0u32];
+        () = msg![env; paths release];
+        () = msg![env; path release];
+        () = msg![env; pool drain];
+        let again = NSSearchPathForDirectoriesInDomains(env, NSDocumentDirectory, 1, true);
+        assert_eq!(paths, again);
+        let value: id = msg![env; again objectAtIndex:0u32];
+        assert_eq!(path, value);
+        assert!(ns_string::to_rust_string(env, value).ends_with("/Documents"));
+        assert_ne!(again, NSSearchPathForDirectoriesInDomains(env, NSDocumentDirectory, 1, false));
     }
 
     #[test]

@@ -80,6 +80,115 @@ const CONSTANTS: ConstantExports = &[
     ),
 ];
 
+// Read metadata only. Never instantiate classes named by an archive or claim
+// that a persistent store was opened. Validate references before allocating.
+struct ModelEntry<'a> {
+    name: &'a str,
+    class: &'a str,
+    properties: Vec<(&'a str, Option<u32>, bool, Option<&'a plist::Value>)>,
+}
+
+fn compiled_entries(root: &plist::Value) -> Option<Vec<ModelEntry<'_>>> {
+    let fields = root.as_dictionary()?;
+    let objects = fields.get("$objects")?.as_array()?;
+    let lookup = |v: &plist::Value| {
+        let index = usize::try_from(v.as_uid()?.get()).ok()?;
+        if index == 0 { return None; } // Keyed archive's null object.
+        objects.get(index)
+    };
+    let class = |d: &plist::Dictionary| lookup(d.get("$class")?)?.as_dictionary()?.get("$classname")?.as_string();
+    let values = |v: &plist::Value| lookup(v)?.as_dictionary()?.get("NS.objects")?.as_array();
+    let model = lookup(fields.get("$top")?.as_dictionary()?.get("root")?)?.as_dictionary()?;
+    if class(model)? != "NSManagedObjectModel" { return None; }
+    let mut entries = Vec::new();
+    let mut remaining = objects.len();
+    for item in values(model.get("NSEntities")?)? {
+        remaining = remaining.checked_sub(1)?;
+        let entity = lookup(item)?.as_dictionary()?;
+        if class(entity)? != "NSEntityDescription" { return None; }
+        let name = lookup(entity.get("NSEntityName")?)?.as_string()?;
+        let managed = lookup(entity.get("NSClassNameForEntity")?)?.as_string()?;
+        let mut properties = Vec::new();
+        for item in values(entity.get("NSProperties")?)? {
+            remaining = remaining.checked_sub(1)?;
+            let prop = lookup(item)?.as_dictionary()?;
+            let key = lookup(prop.get("NSPropertyName")?)?.as_string()?;
+            let kind = match class(prop)? {
+                "NSAttributeDescription" => Some(u32::try_from(prop.get("NSAttributeType")?.as_unsigned_integer()?).ok()?),
+                "NSRelationshipDescription" => None,
+                _ => return None,
+            };
+            let default = match prop.get("NSDefaultValue") {
+                Some(v) if v.as_uid()?.get() != 0 => Some(lookup(v)?),
+                _ => None,
+            };
+            properties.push((key, kind, prop.get("NSIsOptional").and_then(plist::Value::as_boolean).unwrap_or(false), default));
+        }
+        entries.push(ModelEntry { name, class: managed, properties });
+    }
+    Some(entries)
+}
+
+fn read_model(env: &mut Environment, url: id) -> Option<plist::Value> {
+    use crate::frameworks::foundation::ns_url;
+    let local: bool = msg![env; url isFileURL];
+    if !local { return None; }
+    let path = ns_url::to_rust_path(env, url);
+    let load = |p: &crate::fs::GuestPath| {
+        let size = env.fs.size(p).ok()?;
+        if !(1..=16777216).contains(&size) { return None; }
+        plist::Value::from_reader(std::io::Cursor::new(env.fs.read(p).ok()?)).ok()
+    };
+    if !env.fs.is_dir(&path) { return load(&path); }
+    let info = load(&path.join("VersionInfo.plist"))?;
+    let name = info.as_dictionary()?.get("NSManagedObjectModel_CurrentVersionName")?.as_string()?;
+    load(&path.join(model_filename(name)?))
+}
+
+fn model_filename(name: &str) -> Option<String> {
+    if matches!(name, "" | "." | "..") || name.contains(['/', '\\', '\0']) { return None; }
+    Some(format!("{name}.mom"))
+}
+
+fn materialize_entities(env: &mut Environment, entries: Vec<ModelEntry<'_>>) -> id {
+    use crate::frameworks::foundation::ns_array;
+    let mut entities = Vec::new();
+    for entry in entries {
+        let entity: id = msg_class![env; NSEntityDescription new];
+        let state = Entity {
+            name: ns_string::from_rust_string(env, entry.name.to_owned()),
+            class_name: ns_string::from_rust_string(env, entry.class.to_owned()),
+            properties: nil,
+        };
+        *env.objc.borrow_mut::<Entity>(entity) = state;
+        let mut properties = Vec::new();
+        for (key, kind, optional, default) in entry.properties {
+            let prop: id = if kind.is_some() { msg_class![env; NSAttributeDescription new] }
+                else { msg_class![env; NSRelationshipDescription new] };
+            let default_value = match default {
+                Some(plist::Value::String(s)) => ns_string::from_rust_string(env, s.clone()),
+                Some(v) => {
+                    let n: id = if let Some(b) = v.as_boolean() { msg_class![env; NSNumber numberWithBool:b] }
+                        else if let Some(i) = v.as_signed_integer() { msg_class![env; NSNumber numberWithLongLong:i] }
+                        else if let Some(x) = v.as_real() { msg_class![env; NSNumber numberWithDouble:x] }
+                        else { nil };
+                    retain(env, n);
+                    n
+                }
+                None => nil,
+            };
+            let name = ns_string::from_rust_string(env, key.to_owned());
+            *env.objc.borrow_mut::<Property>(prop) = Property { name, default_value, optional,
+                attribute_type: kind.unwrap_or_default(), ..Default::default() };
+            properties.push(prop);
+        }
+        let array = ns_array::from_vec(env, properties);
+        env.objc.borrow_mut::<Entity>(entity).properties = array;
+        entities.push(entity);
+    }
+    ns_array::from_vec(env, entities)
+}
+
 const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -123,6 +232,18 @@ const CLASSES: ClassExports = objc_classes! {
 @implementation NSManagedObjectModel: NSObject
 + (id)allocWithZone:(NSZonePtr)_zone {
     env.objc.alloc_object(this, Box::<Model>::default(), &mut env.mem)
+}
+- (id)initWithContentsOfURL:(id)url {
+    let archive = read_model(env, url);
+    let Some(entries) = archive.as_ref().and_then(compiled_entries) else {
+        log!("Unavailable or unsupported compiled Core Data model");
+        release(env, this);
+        return nil;
+    };
+    log!("Core Data model metadata: {} entities", entries.len());
+    let array = materialize_entities(env, entries);
+    env.objc.borrow_mut::<Model>(this).entities = array;
+    this
 }
 - (())setEntities:(id)entities {
     set_copy(env, this, entities, |env, obj| &mut env.objc.borrow_mut::<Model>(obj).entities);
@@ -204,6 +325,9 @@ const CLASSES: ClassExports = objc_classes! {
 }
 @end
 
+@implementation NSRelationshipDescription: NSPropertyDescription
+@end
+
 @implementation NSAttributeDescription: NSPropertyDescription
 - (())setAttributeType:(u32)value { env.objc.borrow_mut::<Property>(this).attribute_type = value; }
 - (u32)attributeType { env.objc.borrow::<Property>(this).attribute_type }
@@ -217,6 +341,44 @@ const CLASSES: ClassExports = objc_classes! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn core_data_model_version_is_a_single_component() {
+        assert_eq!(super::model_filename("Model 2").as_deref(), Some("Model 2.mom"));
+        for name in ["", ".", "..", "../Model", "a\\b", "x\0y"] {
+            assert!(super::model_filename(name).is_none());
+        }
+    }
+
+    #[test]
+    fn core_data_compiled_model_checks_class_and_reference() {
+        use plist::{Dictionary, Uid, Value};
+        let uid = |n| Value::Uid(Uid::new(n));
+        let dict = |pairs: Vec<(&str, Value)>| Value::Dictionary(
+            pairs.into_iter().map(|(k,v)| (k.to_owned(), v)).collect::<Dictionary>()
+        );
+        let archive = |class: &str, target| dict(vec![
+            ("$top", dict(vec![("root", uid(1))])),
+            ("$objects", Value::Array(vec![
+                "$null".into(),
+                dict(vec![("$class", uid(2)), ("NSEntities", uid(3))]),
+                dict(vec![("$classname", "NSManagedObjectModel".into())]),
+                dict(vec![("NS.objects", Value::Array(vec![uid(4)]))]),
+                dict(vec![("$class", uid(5)), ("NSEntityName", uid(6)),
+                          ("NSClassNameForEntity", uid(target)), ("NSProperties", uid(8))]),
+                dict(vec![("$classname", class.into())]),
+                "Item".into(), "SavedItem".into(),
+                dict(vec![("NS.objects", Value::Array(vec![]))]),
+            ])),
+        ]);
+        let valid = archive("NSEntityDescription", 7);
+        let entries = super::compiled_entries(&valid).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].name, entries[0].class), ("Item", "SavedItem"));
+        for target in [0, 1, 9, u64::MAX] {
+            assert!(super::compiled_entries(&archive("NSEntityDescription", target)).is_none());
+        }
+        assert!(super::compiled_entries(&archive("Other", 7)).is_none());
+    }
     use super::{msg, nil, ns_string};
     use crate::objc::{id, msg_class, release};
     use crate::Environment;

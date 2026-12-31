@@ -373,13 +373,25 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())getValue:(MutVoidPtr)buffer {
-    let bytes = match env.objc.borrow::<NSValueHostObject>(this) {
-        NSValueHostObject::Raw { bytes, .. } => bytes.clone(),
-        _ => unimplemented!("getValue: for specialized NSValue"),
-    };
-    env.mem
-        .bytes_at_mut(buffer.cast(), bytes.len().try_into().unwrap())
-        .copy_from_slice(&bytes);
+    use NSValueHostObject::*;
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 128 {
+            log!("value32 copy lr={:#x}",env.cpu.regs()[14]);
+        }
+    }
+    match env.objc.borrow::<NSValueHostObject>(this) {
+        Raw { bytes, .. } => env.mem
+            .bytes_at_mut(buffer.cast(), bytes.len().try_into().unwrap())
+            .copy_from_slice(bytes),
+        NonretainedObject(v) => env.mem.write(buffer.cast(), *v),
+        CGPoint(v) => env.mem.write(buffer.cast(), *v),
+        CGSize(v) => env.mem.write(buffer.cast(), *v),
+        CGRect(v) => env.mem.write(buffer.cast(), *v),
+        CATransform3D(v) => env.mem.write(buffer.cast(), *v),
+        NSRange(v) => env.mem.write(buffer.cast(), *v),
+    }
 }
 
 - (ConstPtr<u8>)objCType {
@@ -1186,6 +1198,19 @@ mod tests {
         assert_eq!(env.mem.cstr_at(saved), b"{GLPoint=fff}");
         release(env, pool);
         env.mem.free(bytes);
+    }
+
+    #[test]
+    fn specialized_point_copies_two_guest_floats_only() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let point = CGPoint { x: -12.25, y: 27.5 };
+        let value: id = msg_class![env; NSValue valueWithCGPoint:point];
+        let output: MutVoidPtr = env.mem.alloc(12).cast();
+        env.mem.bytes_at_mut(output.cast(), 12).fill(0xa5);
+        () = msg![env; value getValue:output];
+        let actual: CGPoint = env.mem.read(output.cast());
+        assert_eq!(actual, point);
+        assert_eq!(&env.mem.bytes_at(output.cast(), 12)[8..], &[0xa5; 4]);
     }
 
     #[test]

@@ -45,6 +45,8 @@ const MPMovieRepeatModeNone: MPMovieRepeatMode = 0;
 
 // Values might not be correct, but as these are linked symbol constants, it
 // shouldn't matter.
+pub const MPMediaPlaybackIsPreparedToPlayDidChangeNotification: &str =
+    "MPMediaPlaybackIsPreparedToPlayDidChangeNotification";
 pub const MPMoviePlayerPlaybackDidFinishNotification: &str =
     "MPMoviePlayerPlaybackDidFinishNotification";
 /// Apparently an undocumented, private API. Spore Origins uses it.
@@ -56,12 +58,18 @@ pub const MPMoviePlayerLoadStateDidChangeNotification: &str =
     "MPMoviePlayerLoadStateDidChangeNotification";
 pub const MPMoviePlayerDidExitFullscreenNotification: &str =
     "MPMoviePlayerDidExitFullscreenNotification";
+pub const MPMoviePlayerWillExitFullscreenNotification: &str =
+    "MPMoviePlayerWillExitFullscreenNotification";
 // TODO: More notifications?
 const MPMoviePlayerPlaybackDidFinishReasonUserInfoKey: &str =
     "MPMoviePlayerPlaybackDidFinishReasonUserInfoKey";
 
 /// `NSNotificationName` values and other constants.
 pub const CONSTANTS: ConstantExports = &[
+    (
+        "_MPMediaPlaybackIsPreparedToPlayDidChangeNotification",
+        HostConstant::NSString(MPMediaPlaybackIsPreparedToPlayDidChangeNotification),
+    ),
     (
         "_MPMoviePlayerPlaybackDidFinishNotification",
         HostConstant::NSString(MPMoviePlayerPlaybackDidFinishNotification),
@@ -79,6 +87,10 @@ pub const CONSTANTS: ConstantExports = &[
         HostConstant::NSString(MPMoviePlayerLoadStateDidChangeNotification),
     ),
     (
+        "_MPMoviePlayerWillExitFullscreenNotification",
+        HostConstant::NSString(MPMoviePlayerWillExitFullscreenNotification),
+    ),
+    (
         "_MPMoviePlayerDidExitFullscreenNotification",
         HostConstant::NSString(MPMoviePlayerDidExitFullscreenNotification),
     ),
@@ -92,7 +104,9 @@ struct MPMoviePlayerControllerHostObject {
     // NSURL *
     content_url: id,
     movie_source_type: MPMovieSourceType,
+    prepared: bool,
     should_autoplay: bool,
+    requested_inline_start: bool,
     initial_position: Option<NSTimeInterval>,
     playback_position: NSTimeInterval,
     repeat_mode: MPMovieRepeatMode,
@@ -101,7 +115,9 @@ struct MPMoviePlayerControllerHostObject {
     // UIView *, made when first asked for
     background_view: id,
     legacy_controls: bool,
+    fullscreen: bool,
     playback_window: id,
+    finished_controls: id, // one detached legacy overlay snapshot until stop/replay
     previous_key_window: id, // retained during legacy full-screen playback
     modal_owner: id, // weak, cleared by MovieViewController dealloc
 }
@@ -144,14 +160,18 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_object = Box::new(MPMoviePlayerControllerHostObject {
         content_url: nil,
         movie_source_type: MPMovieSourceTypeUnknown,
+        prepared: false,
         should_autoplay: true,
+        requested_inline_start: false,
         initial_position: None,
         playback_position: 0.0,
         repeat_mode: MPMovieRepeatModeNone,
         view: nil,
         background_view: nil,
         legacy_controls: false,
+        fullscreen: false,
         playback_window: nil,
+        finished_controls: nil,
         previous_key_window: nil,
         modal_owner: nil,
     });
@@ -184,7 +204,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         host_obj.view,
         host_obj.background_view,
     );
+    let controls = host_obj.finished_controls;
     close_playback_window(env, this);
+    release(env, controls);
     // Deferred notifications contain borrowed player identities.
     State::get(env).pending_notifications.retain(|&(_, object, _)| object != this);
     release(env, url);
@@ -214,14 +236,19 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setControlStyle:(MPMovieControlStyle)style {
     todo_objc_setter!(this, style);
 }
-- (())setFullscreen:(bool)fullsreen {
-    todo_objc_setter!(this, fullsreen);
+- (())setFullscreen:(bool)fullscreen {
+    env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this).fullscreen = fullscreen;
+}
+- (bool)isFullscreen {
+    env.objc.borrow::<MPMoviePlayerControllerHostObject>(this).fullscreen
 }
 - (bool)shouldAutoplay {
     env.objc.borrow::<MPMoviePlayerControllerHostObject>(this).should_autoplay
 }
 - (())setShouldAutoplay:(bool)autoplay {
-    env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this).should_autoplay = autoplay;
+    let host = env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this);
+    host.should_autoplay = autoplay;
+    host.requested_inline_start = autoplay;
 }
 - (())setInitialPlaybackTime:(NSTimeInterval)initial_time {
     if !initial_time.is_finite() || initial_time < 0.0 { return; }
@@ -318,8 +345,19 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 // MPMediaPlayback implementation
+- (bool)isPreparedToPlay {
+    env.objc.borrow::<MPMoviePlayerControllerHostObject>(this).prepared
+}
+
 - (())prepareToPlay {
-    log!("TODO: [(MPMoviePlayerController*){:?} prepareToPlay]", this);
+    let host = env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this);
+    if host.content_url == nil { return; }
+    if !host.prepared {
+        host.prepared = true;
+        State::get(env).pending_notifications.push_back(
+            (MPMediaPlaybackIsPreparedToPlayDidChangeNotification, this, Instant::now())
+        );
+    }
     // Some games never call play, and wait for the movie to finish.
     if env.objc.borrow::<MPMoviePlayerControllerHostObject>(this).should_autoplay {
         () = msg![env; this play];
@@ -327,6 +365,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())play {
+    if State::get(env).active_player == Some(this) { return; }
     log!("TODO: [(MPMoviePlayerController*){:?} play]", this);
     if let Some(old) = env.framework_state.media_player.movie_player.active_player {
         let _: () = msg![env; old stop];
@@ -380,6 +419,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())stop {
+    let host = env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this);
+    host.prepared = false;
+    host.requested_inline_start = false;
     log!("TODO: [(MPMoviePlayerController*){:?} stop]", this);
     // Stopping an older controller must not tear down a newer active player.
     // Historical clients commonly keep controllers alive across transitions
@@ -389,7 +431,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         .retain(|&(_, object, _)| object != this);
     if State::get(env).active_player == Some(this) {
         State::get(env).active_player = None;
+        let controls = std::mem::replace(&mut env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this).finished_controls, nil);
         close_playback_window(env, this);
+        release(env, controls);
         release(env, this);
     }
 }
@@ -400,6 +444,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)allocWithZone:(NSZonePtr)_zone {
     env.objc.alloc_object(this, Box::<MovieViewController>::default(), &mut env.mem)
+}
+
+// A fullscreen movie can use the presenting orientation. Inheriting the
+// base controller's portrait-only default turns the game underneath it.
+- (bool)shouldAutorotateToInterfaceOrientation:(UIDeviceOrientation)orientation {
+    matches!(orientation, 1..=4)
 }
 
 // Expose the same underlying player to callers and the controller view.
@@ -479,25 +529,63 @@ pub(super) fn handle_players(env: &mut Environment) {
         retain(env, object);
     }
     for (name_str, object) in notifs_to_run {
+
         // A movie presented through a controller has a finite modal
         // lifetime. Tear it down before guest observers start another intro.
         // Inline players and controllers dismissed early are independent.
         if name_str == MPMoviePlayerPlaybackDidFinishNotification &&
             State::get(env).active_player == Some(object) {
+            // Restore focus before callbacks, but keep the old hierarchy
+            // alive while observers remove their unowned skip controls.
+            // A callback may start a new player, even on the same controller.
+            let finishing_window = env.objc.borrow::<MPMoviePlayerControllerHostObject>(object).playback_window;
+            if finishing_window != nil {
+                // Some clients remove controls on a subsequent timer tick.
+                // Keep only the children, never the hidden window itself.
+                let controls: id = msg![env; finishing_window subviews];
+                retain(env, controls);
+                let old = std::mem::replace(&mut env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(object).finished_controls, controls);
+                release(env, old);
+            }
             close_playback_window(env, object);
+            let exiting = std::mem::take(&mut env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(object).fullscreen);
+            if exiting {
+                let name = ns_string::get_static_str(env, MPMoviePlayerWillExitFullscreenNotification);
+                let center: id = msg_class![env; NSNotificationCenter defaultCenter];
+                () = msg![env; center postNotificationName:name object:object];
+            }
+            // An observer may have dismissed and released the controller.
             let owner = env.objc.borrow::<MPMoviePlayerControllerHostObject>(object).modal_owner;
             if owner != nil {
                 let parent: id = msg![env; owner parentViewController];
                 let current: id = msg![env; parent modalViewController];
-                if parent != nil && current == owner {
+                if parent != nil && current == owner
+                    && State::get(env).active_player == Some(object)
+                    && !env.objc.borrow::<MPMoviePlayerControllerHostObject>(object).fullscreen {
                     () = msg![env; parent dismissMoviePlayerViewControllerAnimated];
                 }
+            }
+            if exiting {
+                let name = ns_string::get_static_str(env, MPMoviePlayerDidExitFullscreenNotification);
+                let center: id = msg_class![env; NSNotificationCenter defaultCenter];
+                () = msg![env; center postNotificationName:name object:object];
             }
         }
         let name = ns_string::get_static_str(env, name_str);
         let center: id = msg_class![env; NSNotificationCenter defaultCenter];
         // TODO: should there be some user info attached?
         let _: () = msg![env; center postNotificationName:name object:object];
+        // Inline clients can explicitly opt into autoplay during setup
+        // without calling prepareToPlay. Let preload observers run first.
+        if name_str == MPMoviePlayerContentPreloadDidFinishNotification
+            && State::get(env).active_player.is_none()
+        {
+            let host = env.objc.borrow::<MPMoviePlayerControllerHostObject>(object);
+            if host.requested_inline_start && host.modal_owner == nil && host.view != nil {
+                // The view may be attached later, after the player becomes ready.
+                () = msg![env; object play];
+            }
+        }
         release(env, object);
     }
 }
@@ -505,6 +593,38 @@ pub(super) fn handle_players(env: &mut Environment) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movie_orientation_and_explicit_fullscreen_completion() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let path = ns_string::get_static_str(env, "/intro.mov");
+        let url: id = msg_class![env; NSURL fileURLWithPath:path];
+        let c: id = msg_class![env; MPMoviePlayerViewController alloc];
+        let c: id = msg![env; c initWithContentURL:url];
+        for direction in 0i32..=5 {
+            let supported: bool = msg![env; c shouldAutorotateToInterfaceOrientation:direction];
+            assert_eq!(supported, (1..=4).contains(&direction));
+        }
+        let player: id = msg![env; c moviePlayer];
+        () = msg![env; player play];
+        () = msg![env; player setFullscreen:true];
+        let before: bool = msg![env; player isFullscreen];
+        assert!(before);
+        for entry in &mut State::get(env).pending_notifications {
+            entry.2 = Instant::now();
+        }
+        handle_players(env);
+        let after: bool = msg![env; player isFullscreen];
+        assert!(!after);
+        () = msg![env; player stop];
+        release(env, c);
+        release(env, pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 
     #[test]
     fn legacy_movie_window_owns_controls_and_restores_key_on_finish_or_stop() {
@@ -532,9 +652,17 @@ mod tests {
             let skip: id = msg![env; skip initWithFrame:frame];
             () = msg![env; overlay addSubview:skip];
             if finish {
+                // The window is the client's only owner. Cleanup comes after
+                // the completion callback and the next autorelease drain.
+                release(env, skip);
+                let inner: id = msg_class![env; NSAutoreleasePool new];
                 State::get(env).pending_notifications.front_mut().unwrap().2 = Instant::now();
                 handle_players(env);
+                release(env, inner);
                 assert_eq!(env.framework_state.uikit.ui_view.ui_window.windows.len(), 1);
+                assert!(env.objc.get_host_object(skip).is_some());
+                () = msg![env; skip removeFromSuperview];
+                retain(env, skip);
             }
             () = msg![env; player stop];
             assert_eq!(env.framework_state.uikit.ui_view.ui_window.windows.len(), 1);
@@ -542,6 +670,7 @@ mod tests {
             let parent: id = msg![env; skip superview];
             assert_eq!(parent, nil);
             release(env, skip);
+            assert!(env.objc.get_host_object(skip).is_none());
         }
         () = msg![env; player play];
         let newer: id = msg_class![env; UIWindow alloc];
@@ -555,6 +684,32 @@ mod tests {
         release(env, pool);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);
+    }
+
+    #[test]
+    fn prepare_posts_once_and_does_not_restart_autoplay() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let path = ns_string::get_static_str(env, "/demo.mov");
+        let url: id = msg_class![env; NSURL fileURLWithPath:path];
+        let p: id = msg_class![env; MPMoviePlayerController alloc];
+        let p: id = msg![env; p initWithContentURL:url];
+        let ready: bool = msg![env; p isPreparedToPlay];
+        assert!(!ready);
+        () = msg![env; p prepareToPlay];
+        let ready: bool = msg![env; p isPreparedToPlay];
+        assert!(ready);
+        let pending = State::get(env).pending_notifications.clone();
+        assert_eq!(pending.iter().filter(|n| n.0 == MPMediaPlaybackIsPreparedToPlayDidChangeNotification).count(), 1);
+        () = msg![env; p prepareToPlay];
+        () = msg![env; p play];
+        assert_eq!(State::get(env).pending_notifications, pending);
+        () = msg![env; p stop];
+        assert!(State::get(env).pending_notifications.is_empty());
+        release(env, p);
+        release(env, pool);
     }
 
     #[test]
@@ -598,6 +753,33 @@ mod tests {
         assert!(State::get(env).active_player.is_none());
         release(env, ordinary);
         release(env, parent);
+        release(env, pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
+
+    #[test]
+    fn inline_explicit_autoplay_precedes_attachment_and_respects_opt_out() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let path = ns_string::get_static_str(env, "/intro.mov");
+        let url: id = msg_class![env; NSURL fileURLWithPath:path];
+        for enabled in [false, true] {
+            let player: id = msg_class![env; MPMoviePlayerController alloc];
+            let player: id = msg![env; player initWithContentURL:url];
+            // Headless fixture has no screen to query for applicationFrame.
+            let view: id = msg_class![env; UIView alloc];
+            let frame = CGRect::default();
+            let view: id = msg![env; view initWithFrame:frame];
+            env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(player).view = view;
+            () = msg![env; player setShouldAutoplay:enabled];
+            handle_players(env);
+            assert_eq!(State::get(env).active_player, enabled.then_some(player));
+            () = msg![env; player stop];
+            release(env, player);
+        }
         release(env, pool);
         env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
         env.mem.free(stack);

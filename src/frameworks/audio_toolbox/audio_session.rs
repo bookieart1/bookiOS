@@ -31,6 +31,7 @@ const kAudioSessionProperty_CurrentHardwareOutputVolume: AudioSessionPropertyID 
 const kAudioSessionProperty_PreferredHardwareIOBufferDuration: AudioSessionPropertyID =
     fourcc(b"iobd");
 const kAudioSessionProperty_PreferredHardwareSampleRate: AudioSessionPropertyID = fourcc(b"hwsr");
+const kAudioSessionProperty_OverrideAudioRoute: AudioSessionPropertyID = fourcc(b"ovrd");
 const kAudioSessionProperty_AudioRoute: AudioSessionPropertyID = fourcc(b"rout");
 // This process has no audio-input capture path. Historical Audio Session
 // reports that fact as a UInt32 Boolean rather than treating the property as
@@ -49,6 +50,26 @@ pub struct State {
     current_hardware_output_volume: f32,
     current_hardware_io_buffer_duration: f32,
 }
+pub(crate) fn sample_rate(env: &Environment) -> f64 {
+    env.framework_state.audio_toolbox.audio_session.current_hardware_sample_rate
+}
+
+#[test]
+fn session_rate_rejects_invalid_changes() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    assert!(set_sample_rate(env, 48000.0));
+    for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(!set_sample_rate(env, rate));
+        assert_eq!(sample_rate(env), 48000.0);
+    }
+}
+
+pub(crate) fn set_sample_rate(env: &mut Environment, rate: f64) -> bool {
+    if !rate.is_finite() || rate <= 0.0 { return false; }
+    env.framework_state.audio_toolbox.audio_session.current_hardware_sample_rate = rate;
+    true
+}
+
 pub(crate) fn category(env: &Environment) -> u32 {
     env.framework_state.audio_toolbox.audio_session.audio_session_category
 }
@@ -178,6 +199,7 @@ fn AudioSessionSetProperty(
         kAudioSessionProperty_AudioCategory => guest_size_of::<u32>(),
         kAudioSessionProperty_PreferredHardwareIOBufferDuration => guest_size_of::<f32>(),
         kAudioSessionProperty_PreferredHardwareSampleRate => guest_size_of::<f64>(),
+        kAudioSessionProperty_OverrideAudioRoute |
         kAudioSessionProperty_OverrideCategoryMixWithOthers => guest_size_of::<u32>(),
         _ => unimplemented!("Unimplemented property ID: {}", debug_fourcc(in_ID)),
     };
@@ -185,23 +207,19 @@ fn AudioSessionSetProperty(
         log!("Warning: AudioSessionSetProperty() failed");
         return kAudioSessionBadPropertySizeError;
     }
+    if in_ID == kAudioSessionProperty_OverrideAudioRoute {
+        // The emulated route is already Speaker, also after clearing the override.
+        let route = env.mem.read(in_data.cast::<u32>());
+        return if route == 0 || route == fourcc(b"spkr") { 0 } else { -50 };
+    }
     if in_ID == kAudioSessionProperty_AudioCategory {
         let value = env.mem.read(in_data.cast::<u32>());
         set_category(env, value);
         return 0;
     }
     if in_ID == kAudioSessionProperty_PreferredHardwareSampleRate {
-        env.framework_state
-            .audio_toolbox
-            .audio_session
-            .current_hardware_sample_rate = env.mem.read(in_data.cast::<f64>());
-        log!(
-            "AudioSessionSetProperty current_hardware_sample_rate {}",
-            env.framework_state
-                .audio_toolbox
-                .audio_session
-                .current_hardware_sample_rate
-        );
+        let rate = env.mem.read(in_data.cast::<f64>());
+        return if set_sample_rate(env, rate) { 0 } else { -50 };
     }
 
     let result = 0; // success
@@ -308,6 +326,16 @@ mod tests {
         assert_eq!(AudioSessionGetProperty(env, prop, size, value.cast()), 0);
         assert_eq!(env.mem.read(value), fourcc(b"medi"));
         assert_eq!(env.framework_state.audio_toolbox.audio_session.current_hardware_output_volume, 1.0);
+    }
+
+    #[test]
+    fn phase32_audio_route_override() {
+        let env = &mut Environment::new_fake_for_test();
+        for (v, status) in [(0,0), (fourcc(b"spkr"),0), (1,-50)] {
+            let ptr = env.mem.alloc_and_write(v).cast_const().cast();
+            assert_eq!(AudioSessionSetProperty(env, fourcc(b"ovrd"), 4, ptr), status);
+            assert_eq!(AudioSessionSetProperty(env, fourcc(b"ovrd"), 2, ptr), kAudioSessionBadPropertySizeError);
+        }
     }
 
     #[test]

@@ -548,9 +548,21 @@ impl Seek for GuestFile {
 #[derive(Debug)]
 pub struct Fs {
     root: FsNode,
+    archive_alias: Option<(String, String)>,
     working_directory: GuestPathBuf,
     home_directory: GuestPathBuf,
 }
+const FAKE_UUID: &str = "00000000-0000-0000-0000-000000000000";
+
+fn bundle_component<'a>(alias: &'a Option<(String, String)>, parts: &[&str], i: usize, name: &'a str) -> &'a str {
+    if let Some((original, canonical)) = alias {
+        if i == 4 && name == original && parts.starts_with(&["var", "mobile", "Applications", FAKE_UUID]) {
+            return canonical;
+        }
+    }
+    name
+}
+
 fn host_modified(path: &Path) -> Result<i64, ()> {
     // TODO: account for the current timezone, here it's in GMT
     fs::metadata(path)
@@ -622,12 +634,18 @@ impl Fs {
         bundle_id: &str,
         read_only_mode: bool,
     ) -> (Fs, GuestPathBuf) {
-        const FAKE_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
         let home_directory = APPLICATIONS.join(FAKE_UUID);
         let working_directory = GuestPathBuf::from("/".to_string());
 
         let bundle_guest_path = home_directory.join(&bundle_dir_name);
+        // Preserve both the IPA directory and the canonical path used in saves.
+        let archive_alias = if matches!(&app_bundle, BundleData::Zip { .. }) {
+            let original = format!("{}.app", app_bundle.bundle_name());
+            (original != bundle_dir_name).then(|| (original, bundle_dir_name.clone()))
+        } else {
+            None
+        };
 
         let directories = ["Documents", "Library", "tmp"];
         let host_path_directories = directories.map(|dir| {
@@ -776,6 +794,7 @@ impl Fs {
 
         let fs = Fs {
             root,
+            archive_alias,
             working_directory,
             home_directory,
         };
@@ -787,6 +806,7 @@ impl Fs {
     pub fn new_fake_fs() -> Fs {
         Fs {
             root: FsNode::dir(),
+            archive_alias: None,
             working_directory: GuestPathBuf::from(String::new()),
             home_directory: GuestPathBuf::from(String::new()),
         }
@@ -796,6 +816,7 @@ impl Fs {
     pub fn new_fake_fs_with_writable_host_root(host_path: &Path) -> Fs {
         Fs {
             root: FsNode::from_host_dir(host_path, true),
+            archive_alias: None,
             working_directory: GuestPathBuf::from("/".to_owned()),
             home_directory: GuestPathBuf::from("/".to_owned()),
         }
@@ -862,7 +883,8 @@ impl Fs {
     /// [Self::lookup_node] with a pre-resolved path.
     fn lookup_node_inner(&self, resolved_path_components: &[&str]) -> Option<&FsNode> {
         let mut node = &self.root;
-        for component in resolved_path_components {
+        for (i, &component) in resolved_path_components.iter().enumerate() {
+            let component = bundle_component(&self.archive_alias, resolved_path_components, i, component);
             let FsNode::Directory {
                 children,
                 writeable: _,
@@ -870,7 +892,7 @@ impl Fs {
             else {
                 return None;
             };
-            node = children.get(*component)?
+            node = children.get(component)?
         }
         Some(node)
     }
@@ -938,7 +960,8 @@ impl Fs {
         let (&final_component, parent_components) = components.split_last()?;
 
         let mut parent = &mut self.root;
-        for &component in parent_components {
+        for (i, &component) in parent_components.iter().enumerate() {
+            let component = bundle_component(&self.archive_alias, parent_components, i, component);
             let FsNode::Directory {
                 children,
                 writeable: _,

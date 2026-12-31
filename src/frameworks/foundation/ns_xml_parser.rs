@@ -68,6 +68,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)initWithContentsOfURL:(id)url { // NSURL *
     let data: id = msg_class![env; NSData dataWithContentsOfURL:url];
+    // A URL can be valid but unavailable offline. Keep the parser alive
+    // so the caller can install its delegate and receive the read failure.
+    if url != nil && data == nil {
+        return this;
+    }
     msg![env; this initWithData:data]
 }
 
@@ -120,17 +125,23 @@ pub const CLASSES: ClassExports = objc_classes! {
     };
     release(env, previous_error);
     let data = env.objc.borrow::<NSXMLParserHostObject>(this).data;
-    assert_ne!(data, nil);
-    let bytes: ConstVoidPtr = msg![env; data bytes];
     let length: NSUInteger = msg![env; data length];
-    log_dbg!("Parsing {:?}", env.mem.cstr_at_utf8(bytes.cast()));
-    let bytes: &[u8] = env.mem.bytes_at_mut(bytes.cast().cast_mut(), length);
+    let bytes: &[u8] = if length == 0 {
+        &[]
+    } else {
+        let bytes: ConstVoidPtr = msg![env; data bytes];
+        env.mem.bytes_at(bytes.cast(), length)
+    };
 
     // TODO: support partial parsing of XML
     let mut reader = Reader::from_reader(bytes);
     // TODO: parse and send delegate messages in one pass
     let mut events = Vec::new();
-    let mut parse_failure = None;
+    let mut parse_failure = if length == 0 {
+        Some((0, String::from("Unavailable or empty XML input")))
+    } else {
+        None
+    };
     let mut open_elements = 0u32;
     loop {
         match reader.read_event() {
@@ -554,6 +565,25 @@ mod tests {
             assert_eq!(error == nil, ok);
             release(env, parser);
         }
+        release(env, pool);
+    }
+
+    #[test]
+    fn unavailable_url_reports_failure_at_parse() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(4096);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 4096;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let path = get_static_str(env, "https://offline.invalid/missing.xml");
+        let url: id = msg_class![env; NSURL URLWithString:path];
+        let parser: id = msg_class![env; NSXMLParser alloc];
+        let initialized: id = msg![env; parser initWithContentsOfURL:url];
+        assert_eq!(parser, initialized);
+        () = msg![env; parser setDelegate:nil];
+        let parsed: bool = msg![env; parser parse];
+        let error: id = msg![env; parser parserError];
+        assert!(!parsed && error != nil);
+        release(env, parser);
         release(env, pool);
     }
 

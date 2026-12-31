@@ -41,11 +41,14 @@ AVAudioPlayer :NSObject
 AVAudioSession +sharedInstance
 AVAudioSession -autorelease
 AVAudioSession -category
+AVAudioSession -currentHardwareSampleRate
+AVAudioSession -preferredHardwareSampleRate
 AVAudioSession -release
 AVAudioSession -retain
 AVAudioSession -setActive:error:
 AVAudioSession -setCategory:error:
 AVAudioSession -setDelegate:
+AVAudioSession -setPreferredHardwareSampleRate:error:
 AVAudioSession :NSObject
 AVPlayer +allocWithZone:
 AVPlayer +playerWithPlayerItem:
@@ -379,6 +382,7 @@ GKLocalPlayer -playerID
 GKLocalPlayer :NSObject
 GKMatchmaker +allocWithZone:
 GKMatchmaker +sharedMatchmaker
+GKMatchmaker -cancel
 GKMatchmaker -dealloc
 GKMatchmaker -inviteHandler
 GKMatchmaker -setInviteHandler:
@@ -418,6 +422,8 @@ MPMoviePlayerController -currentPlaybackTime
 MPMoviePlayerController -dealloc
 MPMoviePlayerController -initWithContentURL:
 MPMoviePlayerController -initialPlaybackTime
+MPMoviePlayerController -isFullscreen
+MPMoviePlayerController -isPreparedToPlay
 MPMoviePlayerController -movieSourceType
 MPMoviePlayerController -pause
 MPMoviePlayerController -play
@@ -445,6 +451,7 @@ MPMoviePlayerViewController -dealloc
 MPMoviePlayerViewController -initWithContentURL:
 MPMoviePlayerViewController -loadView
 MPMoviePlayerViewController -moviePlayer
+MPMoviePlayerViewController -shouldAutorotateToInterfaceOrientation:
 MPMoviePlayerViewController -viewDidAppear:
 MPMoviePlayerViewController :UIViewController
 MPMusicPlayerController +applicationMusicPlayer
@@ -772,8 +779,11 @@ NSDictionary -allKeys
 NSDictionary -allKeysForObject:
 NSDictionary -allValues
 NSDictionary -descriptionInStringsFileFormat
+NSDictionary -descriptionWithLocale:
+NSDictionary -descriptionWithLocale:indent:
 NSDictionary -enumerateKeysAndObjectsUsingBlock:
 NSDictionary -fileCreationDate
+NSDictionary -fileIsAppendOnly
 NSDictionary -fileModificationDate
 NSDictionary -fileSize
 NSDictionary -fileType
@@ -1038,6 +1048,7 @@ NSManagedObjectModel +allocWithZone:
 NSManagedObjectModel -dealloc
 NSManagedObjectModel -entities
 NSManagedObjectModel -entitiesForConfiguration:
+NSManagedObjectModel -initWithContentsOfURL:
 NSManagedObjectModel -localizationDictionary
 NSManagedObjectModel -setEntities:
 NSManagedObjectModel -setEntities:forConfiguration:
@@ -1088,6 +1099,7 @@ NSMutableData :NSData
 NSMutableDictionary +allocWithZone:
 NSMutableDictionary +dictionaryWithCapacity:
 NSMutableDictionary +dictionaryWithObject:forKey:
+NSMutableDictionary -addEntriesFromDictionary:
 NSMutableDictionary -initWithContentsOfFile:
 NSMutableDictionary -initWithContentsOfURL:
 NSMutableDictionary -removeObjectsForKeys:
@@ -1440,6 +1452,7 @@ NSRecursiveLock -setName:
 NSRecursiveLock -tryLock
 NSRecursiveLock -unlock
 NSRecursiveLock :NSObject
+NSRelationshipDescription :NSPropertyDescription
 NSRunLoop +currentRunLoop
 NSRunLoop +mainRunLoop
 NSRunLoop -addPort:forMode:
@@ -1546,6 +1559,7 @@ NSString -initWithBytesNoCopy:length:encoding:freeWhenDone:
 NSString -initWithCString:
 NSString -initWithCString:encoding:
 NSString -initWithCString:length:
+NSString -initWithCharactersNoCopy:length:freeWhenDone:
 NSString -initWithData:encoding:
 NSString -initWithUTF8String:
 NSString -intValue
@@ -1573,6 +1587,7 @@ NSString -rangeOfString:options:range:
 NSString -sizeWithFont:
 NSString -sizeWithFont:constrainedToSize:
 NSString -sizeWithFont:constrainedToSize:lineBreakMode:
+NSString -sizeWithFont:forWidth:lineBreakMode:
 NSString -sizeWithFont:minFontSize:actualFontSize:forWidth:lineBreakMode:
 NSString -stringByAddingPercentEscapesUsingEncoding:
 NSString -stringByAppendingFormat:
@@ -1582,6 +1597,7 @@ NSString -stringByAppendingString:
 NSString -stringByDeletingLastPathComponent
 NSString -stringByDeletingPathExtension
 NSString -stringByExpandingTildeInPath
+NSString -stringByPaddingToLength:withString:startingAtIndex:
 NSString -stringByReplacingCharactersInRange:withString:
 NSString -stringByReplacingOccurrencesOfString:withString:
 NSString -stringByReplacingOccurrencesOfString:withString:options:range:
@@ -2227,6 +2243,7 @@ UIImageView -layoutSubviews
 UIImageView -setAnimationDuration:
 UIImageView -setAnimationImages:
 UIImageView -setAnimationRepeatCount:
+UIImageView -setContentMode:
 UIImageView -setHighlighted:
 UIImageView -setHighlightedImage:
 UIImageView -setImage:
@@ -2275,6 +2292,7 @@ UILocalNotification -alertAction
 UILocalNotification -alertBody
 UILocalNotification -alertLaunchImage
 UILocalNotification -applicationIconBadgeNumber
+UILocalNotification -copyWithZone:
 UILocalNotification -dealloc
 UILocalNotification -fireDate
 UILocalNotification -hasAction
@@ -2293,11 +2311,19 @@ UILocalNotification -soundName
 UILocalNotification -timeZone
 UILocalNotification -userInfo
 UILocalNotification :NSObject
+UILongPressGestureRecognizer +allocWithZone:
+UILongPressGestureRecognizer -_touchHLE_pressDeadline:
+UILongPressGestureRecognizer -allowableMovement
+UILongPressGestureRecognizer -minimumPressDuration
+UILongPressGestureRecognizer -setAllowableMovement:
+UILongPressGestureRecognizer -setMinimumPressDuration:
+UILongPressGestureRecognizer :UIGestureRecognizer
 UINavigationBar +allocWithZone:
 UINavigationBar -backItem
 UINavigationBar -barStyle
 UINavigationBar -dealloc
 UINavigationBar -delegate
+UINavigationBar -drawRect:
 UINavigationBar -initWithCoder:
 UINavigationBar -initWithFrame:
 UINavigationBar -isTranslucent
@@ -2654,6 +2680,7 @@ UITableView -isEditing
 UITableView -layoutSubviews
 UITableView -numberOfRowsInSection:
 UITableView -numberOfSections
+UITableView -rectForRowAtIndexPath:
 UITableView -reloadData
 UITableView -rowHeight
 UITableView -scrollToRowAtIndexPath:atScrollPosition:animated:
@@ -2716,6 +2743,7 @@ UITableViewCell -shouldIndentWhileEditing
 UITableViewCell -text
 UITableViewCell -textLabel
 UITableViewCell :UIView
+UITableViewCellContentView :UIView
 UITableViewController +allocWithZone:
 UITableViewController -clearsSelectionOnViewWillAppear
 UITableViewController -initWithStyle:
@@ -2921,6 +2949,7 @@ UIView -window
 UIView :UIResponder
 UIViewController +allocWithZone:
 UIViewController -dealloc
+UIViewController -didRotateFromInterfaceOrientation:
 UIViewController -dismissModalViewControllerAnimated:
 UIViewController -dismissMoviePlayerViewControllerAnimated
 UIViewController -initWithCoder:
@@ -2952,6 +2981,8 @@ UIViewController -viewDidLoad
 UIViewController -viewDidUnload
 UIViewController -viewWillAppear:
 UIViewController -viewWillDisappear:
+UIViewController -willAnimateRotationToInterfaceOrientation:duration:
+UIViewController -willRotateToInterfaceOrientation:duration:
 UIViewController :UIResponder
 UIWebView -dataDetectorTypes
 UIWebView -delegate
@@ -3179,7 +3210,6 @@ _touchHLE_NSMutableCharacterSet -formUnionWithCharacterSet:
 _touchHLE_NSMutableCharacterSet -mutableCopyWithZone:
 _touchHLE_NSMutableCharacterSet :NSMutableCharacterSet
 _touchHLE_NSMutableDictionary +allocWithZone:
-_touchHLE_NSMutableDictionary -addEntriesFromDictionary:
 _touchHLE_NSMutableDictionary -allKeys
 _touchHLE_NSMutableDictionary -allValues
 _touchHLE_NSMutableDictionary -copyWithZone:
@@ -3366,3 +3396,15 @@ _touchHLE_UIView_BlockGroup +alloc
 _touchHLE_UIView_BlockGroup -animationDidStop:finished:
 _touchHLE_UIView_BlockGroup -dealloc
 _touchHLE_UIView_BlockGroup :NSObject
+NSHTTPCookie +allocWithZone:
+NSHTTPCookie +cookieWithProperties:
+NSHTTPCookie -dealloc
+NSHTTPCookie -domain
+NSHTTPCookie -initWithProperties:
+NSHTTPCookie -isSecure
+NSHTTPCookie -isSessionOnly
+NSHTTPCookie -name
+NSHTTPCookie -path
+NSHTTPCookie -properties
+NSHTTPCookie -value
+NSHTTPCookie :NSObject

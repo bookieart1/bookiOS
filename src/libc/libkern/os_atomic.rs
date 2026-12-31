@@ -114,6 +114,24 @@ fn OSAtomicCompareAndSwapPtrBarrier(
     }
 }
 
+// Cooperative guest execution cannot switch threads during the update.
+// Darwin numbers bits from the most significant bit of each byte.
+fn update_bit(env: &mut Environment, n: u32, base: MutPtr<u8>, set: bool) -> bool {
+    let byte = base + n / 8;
+    let mask = 0x80u8 >> (n % 8);
+    let old = env.mem.read(byte);
+    env.mem.write(byte, if set { old | mask } else { old & !mask });
+    old & mask != 0
+}
+
+fn OSAtomicTestAndClearBarrier(env: &mut Environment, n: u32, base: MutPtr<u8>) -> bool {
+    update_bit(env, n, base, false)
+}
+
+fn OSAtomicTestAndSetBarrier(env: &mut Environment, n: u32, base: MutPtr<u8>) -> bool {
+    update_bit(env, n, base, true)
+}
+
 fn OSMemoryBarrier(_env: &mut Environment) {
     // no-op
 }
@@ -151,6 +169,8 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(OSAtomicCompareAndSwap32Barrier(_, _, _)),
     export_c_func!(OSAtomicCompareAndSwapPtr(_, _, _)),
     export_c_func!(OSAtomicCompareAndSwapPtrBarrier(_, _, _)),
+    export_c_func!(OSAtomicTestAndClearBarrier(_, _)),
+    export_c_func!(OSAtomicTestAndSetBarrier(_, _)),
     export_c_func!(OSMemoryBarrier()),
     export_c_func!(OSSpinLockTry(_)),
     export_c_func!(OSSpinLockLock(_)),
@@ -160,6 +180,17 @@ pub const FUNCTIONS: FunctionExports = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_bits_preserve_neighbors_and_return_previous_state() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let value = env.mem.alloc_and_write(0x0101u16);
+        assert!(!OSAtomicTestAndSetBarrier(&mut env, 8, value.cast()));
+        assert_eq!(env.mem.read(value), 0x8101);
+        assert!(OSAtomicTestAndClearBarrier(&mut env, 8, value.cast()));
+        assert!(!OSAtomicTestAndClearBarrier(&mut env, 8, value.cast()));
+        assert_eq!(env.mem.read(value), 0x0101);
+    }
 
     #[test]
     fn atomic_or_returns_and_stores_the_new_value() {

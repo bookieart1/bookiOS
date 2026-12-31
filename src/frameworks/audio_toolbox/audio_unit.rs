@@ -58,12 +58,12 @@ const kAudioUnitScope_Global: AudioUnitScope = 0;
 const kAudioUnitScope_Input: AudioUnitScope = 1;
 const kAudioUnitScope_Output: AudioUnitScope = 2;
 
-const kAudioUnitProperty_ClassInfo: AudioUnitPropertyID = 1;
+const kAudioUnitProperty_ClassInfo: AudioUnitPropertyID = 0;
 const kAudioUnitProperty_SampleRate: AudioUnitPropertyID = 2;
 const kAudioUnitProperty_SetRenderCallback: AudioUnitPropertyID = 23;
 const kAudioUnitProperty_MaximumFramesPerSlice: AudioUnitPropertyID = 14;
 const kAudioUnitProperty_StreamFormat: AudioUnitPropertyID = 8;
-const kAudioUnitProperty_MakeConnection: AudioUnitPropertyID = 9;
+const kAudioUnitProperty_MakeConnection: AudioUnitPropertyID = 1;
 const kAudioUnitProperty_ElementCount: AudioUnitPropertyID = 11;
 
 const kAudioUnitProperty_ShouldAllocateBuffer: AudioUnitPropertyID = 51;
@@ -87,7 +87,7 @@ const INPUT_ELEMENT: AudioUnitElement = 1;
 
 const kAudioUnitRenderAction_PreRender: u32 = 1 << 2;
 const kAudioUnitRenderAction_PostRender: u32 = 1 << 3;
-const kAudioUnitRenderAction_PostRenderError: u32 = 1 << 4;
+const kAudioUnitRenderAction_PostRenderError: u32 = 1 << 8;
 
 #[derive(Copy, Clone, Debug)]
 #[repr(C, packed)]
@@ -202,10 +202,10 @@ fn stream_format_for_element(
         (audio_components::AudioComponentKind::Mixer3D, kAudioUnitScope_Input, element)
             if element < host.input_element_count =>
         {
-            Some(
-                host.mixer_input_stream_formats[element as usize]
-                    .unwrap_or(host.global_stream_format),
-            )
+            let mut mono = host.global_stream_format;
+            mono.channels_per_frame = 1;
+            mono.format_flags = 9;
+            Some(host.mixer_input_stream_formats[element as usize].unwrap_or(mono))
         }
         _ => None,
     }
@@ -273,15 +273,26 @@ fn AudioUnitSetProperty(
             );
         }
         kAudioUnitProperty_SetRenderCallback => {
-            assert_eq!(in_element, OUTPUT_ELEMENT);
-            // Apple's docs set it on the input scope, which is the same.
-            assert!(matches!(
-                in_scope,
-                kAudioUnitScope_Global | kAudioUnitScope_Input
-            ));
-            assert_eq!(in_data_size, guest_size_of::<AURenderCallbackStruct>());
+            if !matches!(in_scope, kAudioUnitScope_Global | kAudioUnitScope_Input)
+                || in_data.is_null()
+                || in_data_size != guest_size_of::<AURenderCallbackStruct>()
+            {
+                return paramErr;
+            }
             let render_callback = env.mem.read(in_data.cast::<AURenderCallbackStruct>());
-            host_object.render_callback = Some(render_callback);
+            let callback =
+                (!render_callback.input_proc.to_ptr().is_null()).then_some(render_callback);
+            if host_object.kind == audio_components::AudioComponentKind::Mixer3D {
+                let Some(slot) = host_object.mixer_callbacks.get_mut(in_element as usize) else {
+                    return paramErr;
+                };
+                *slot = callback;
+                host_object.mixer_fraction[in_element as usize] = 0.0;
+            } else if in_element == OUTPUT_ELEMENT {
+                host_object.render_callback = callback;
+            } else {
+                return paramErr;
+            }
             result = 0;
             log_dbg!("AudioUnitSetProperty({:?}, kAudioUnitProperty_SetRenderCallback, {:?}, {:?}, {:?}, {:?}) -> {:?}", in_unit, in_scope, in_element, render_callback, in_data_size, result);
         }
@@ -294,10 +305,15 @@ fn AudioUnitSetProperty(
                 result = paramErr;
             } else {
                 let count = env.mem.read(in_data.cast::<u32>());
-                if count == 0 {
+                if count == 0 || count > 4096 {
                     result = paramErr;
                 } else {
                     host_object.input_element_count = count;
+                    host_object.mixer_fraction.resize(count as usize, 0.0);
+                    host_object.mixer_callbacks.resize(count as usize, None);
+                    host_object
+                        .mixer_parameters
+                        .resize(count as usize, [0., 0., 1., 0., 1.]);
                     host_object
                         .mixer_input_stream_formats
                         .resize(count as usize, None);
@@ -348,13 +364,10 @@ fn AudioUnitSetProperty(
                     host_object.input_stream_format = Some(stream_format);
                     0
                 }
-                (
-                    audio_components::AudioComponentKind::Mixer3D,
-                    kAudioUnitScope_Input,
-                    element,
-                ) if element < host_object.input_element_count => {
-                    host_object.mixer_input_stream_formats[element as usize] =
-                        Some(stream_format);
+                (audio_components::AudioComponentKind::Mixer3D, kAudioUnitScope_Input, element)
+                    if element < host_object.input_element_count =>
+                {
+                    host_object.mixer_input_stream_formats[element as usize] = Some(stream_format);
                     0
                 }
                 _ => paramErr,
@@ -464,8 +477,7 @@ fn AudioUnitGetProperty(
                 env.mem.read(io_data_size),
                 guest_size_of::<AudioStreamBasicDescription>()
             );
-            let Some(stream_format) =
-                stream_format_for_element(host_object, in_scope, in_element)
+            let Some(stream_format) = stream_format_for_element(host_object, in_scope, in_element)
             else {
                 return paramErr;
             };
@@ -477,8 +489,7 @@ fn AudioUnitGetProperty(
         }
         kAudioUnitProperty_SampleRate => {
             assert_eq!(env.mem.read(io_data_size), guest_size_of::<f64>());
-            let Some(stream_format) =
-                stream_format_for_element(host_object, in_scope, in_element)
+            let Some(stream_format) = stream_format_for_element(host_object, in_scope, in_element)
             else {
                 return paramErr;
             };
@@ -556,6 +567,129 @@ fn AudioOutputUnitStop(env: &mut Environment, ci: AudioUnit) -> OSStatus {
     result
 }
 
+// A rate change affects how many source frames the voice advances.
+// Carry the fractional remainder separately for each mixer input.
+fn voice_frames(frames: u32, rate: f32, fraction: &mut f64) -> u32 {
+    let exact = f64::from(frames) * f64::from(rate) + *fraction;
+    *fraction = exact.fract();
+    exact.floor() as u32
+}
+
+fn stretch_voice(input: &[u8], frames: usize) -> Vec<u8> {
+    let count = input.len() / 4;
+    if count == 0 {
+        return Vec::new();
+    }
+    let sample = |i: usize| f32::from_le_bytes(input[i * 4..i * 4 + 4].try_into().unwrap());
+    let mut result = Vec::with_capacity(frames * 4);
+    for i in 0..frames {
+        let point = i as f64 * count as f64 / frames as f64;
+        let index = point as usize;
+        let left = sample(index);
+        let right = sample((index + 1).min(count - 1));
+        result.extend_from_slice(&(left + (right - left) * point.fract() as f32).to_le_bytes());
+    }
+    result
+}
+
+#[test]
+fn variable_voice_rate_keeps_fractional_progress() {
+    let mut fraction = 0.0;
+    assert_eq!(voice_frames(3, 0.5, &mut fraction), 1);
+    assert_eq!(voice_frames(3, 0.5, &mut fraction), 2);
+    assert_eq!(voice_frames(3, 2.0, &mut fraction), 6);
+    let input = [0.0f32, 1.0].map(f32::to_le_bytes).concat();
+    assert_eq!(stretch_voice(&input, 4), [0.0f32, 0.5, 1.0, 1.0].map(f32::to_le_bytes).concat());
+}
+
+fn mix_mono(stereo: &mut [f32], mono: &[u8], db: f32, degrees: f32) {
+    let gain = 10f32.powf(db.clamp(-120., 20.) / 20.);
+    let pan = degrees.to_radians().sin();
+    for (pair, sample) in stereo.chunks_exact_mut(2).zip(mono.chunks_exact(4)) {
+        let v = f32::from_le_bytes(sample.try_into().unwrap()) * gain;
+        if v.is_finite() {
+            pair[0] += v * (1. - pan.max(0.));
+            pair[1] += v * (1. + pan.min(0.));
+        }
+    }
+}
+
+fn parameter(
+    env: &mut Environment,
+    unit: AudioUnit,
+    id: u32,
+    scope: u32,
+    bus: u32,
+) -> Option<&mut f32> {
+    let host = audio_components::State::get(&mut env.framework_state)
+        .audio_component_instances
+        .get_mut(&unit)?;
+    match (host.kind, scope, id, bus) {
+        (audio_components::AudioComponentKind::Output, 0, 14, 0) => Some(&mut host.volume),
+        (audio_components::AudioComponentKind::Mixer3D, 1, 0 | 3 | 4, _) => host
+            .mixer_parameters
+            .get_mut(bus as usize)?
+            .get_mut(id as usize),
+        _ => None,
+    }
+}
+fn AudioUnitSetParameter(
+    env: &mut Environment,
+    unit: AudioUnit,
+    id: u32,
+    scope: u32,
+    bus: u32,
+    value: f32,
+    offset: u32,
+) -> OSStatus {
+    if !value.is_finite() || offset != 0 {
+        return paramErr;
+    }
+    let Some(slot) = parameter(env, unit, id, scope, bus) else {
+        return paramErr;
+    };
+    if id == 4 && !(0.5..=2.0).contains(&value) {
+        return paramErr;
+    }
+    *slot = value;
+    0
+}
+fn AudioUnitGetParameter(
+    env: &mut Environment,
+    unit: AudioUnit,
+    id: u32,
+    scope: u32,
+    bus: u32,
+    out: MutPtr<f32>,
+) -> OSStatus {
+    if out.is_null() {
+        return paramErr;
+    }
+    let Some(value) = parameter(env, unit, id, scope, bus).copied() else {
+        return paramErr;
+    };
+    env.mem.write(out, value);
+    0
+}
+
+// The guest may wait for a voice to finish before returning to the
+// main loop. Service a due connected mixer on a cooperative yield without
+// re-entering a running handler or dispatching unrelated UIKit events.
+pub(crate) fn service_yielding_mixer(env: &mut Environment) {
+    if env.current_thread != 0 { return; }
+    let units = &audio_components::State::get(&mut env.framework_state).audio_component_instances;
+    if units.values().any(|u| u.is_running_handler) { return; }
+    let due = units.iter().find_map(|(&unit, u)| {
+        let source = units.get(&u.connected_source?)?;
+        (u.started && u.render_callback.is_none()
+            && source.kind == audio_components::AudioComponentKind::Mixer3D
+            && u.last_render_time?.elapsed().as_millis() >= 20).then_some(unit)
+    });
+    if let Some(unit) = due {
+        render_audio_unit(env, unit);
+    }
+}
+
 pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
     if env.bundle.bundle_identifier().starts_with("com.ea.simcity") {
         // If enabled, we have some random crashes inside AURenderCallback ;(
@@ -601,7 +735,8 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
         None
     };
     let effective = callback_snapshot.as_ref().unwrap_or(&output_snapshot);
-    let Some(render_callback) = effective.render_callback else {
+    let mixing = effective.kind == audio_components::AudioComponentKind::Mixer3D;
+    if !mixing && effective.render_callback.is_none() {
         log!(
             "Warning: started AudioUnit {:?} has neither a render callback nor a connected source callback; skipping render",
             audio_unit
@@ -664,7 +799,7 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
     let elapsed_time = now.duration_since(audio_unit_host_object.last_render_time.unwrap());
     #[cfg(windows)]
     if crate::phase1::bounce_audio() && elapsed_time.as_secs_f64() * sample_rate > 2048.0 {
-        crate::phase1::render_stat(2,1);
+        crate::phase1::render_stat(2, 1);
     }
     let number_frames = ((elapsed_time.as_secs_f64() * sample_rate) as u32).min(2048);
 
@@ -723,10 +858,7 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
     };
 
     // Run render callback
-    let AURenderCallbackStruct {
-        input_proc: inputProc,
-        input_proc_ref_con: inputProcRefCon,
-    } = render_callback;
+
     let mut render_notifies = audio_unit_host_object.render_notifies.clone();
     if let Some(source) = callback_snapshot.as_ref() {
         render_notifies.extend(source.render_notifies.iter().copied());
@@ -760,17 +892,135 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
         );
     }
     env.mem.write(action_flags, 0);
-    let render_status: OSStatus = inputProc.call_from_host(
-        env,
-        (
-            inputProcRefCon,
-            action_flags,
-            time_stamp.cast_const(),
-            0u32,
-            number_frames,
-            audio_buffer_list,
-        ),
-    );
+    let render_status: OSStatus = if mixing {
+        let source = output_snapshot.connected_source.unwrap();
+        let mut mix = vec![0.0f32; number_frames as usize * 2];
+        let scratch = env.mem.alloc(number_frames * 4);
+        let list = env
+            .mem
+            .alloc(guest_size_of::<AudioBufferList<1>>())
+            .cast::<AudioBufferList<1>>();
+        let mut status = 0;
+        for bus in 0..effective.input_element_count {
+            let Some(host) = audio_components::State::get(&mut env.framework_state)
+                .audio_component_instances
+                .get(&source)
+            else {
+                break;
+            };
+            let Some(Some(cb)) = host.mixer_callbacks.get(bus as usize).copied() else {
+                continue;
+            };
+            let Some(fmt) = stream_format_for_element(host, kAudioUnitScope_Input, bus) else {
+                continue;
+            };
+            if fmt.channels_per_frame != 1
+                || fmt.bits_per_channel != 32
+                || fmt.format_flags & 3 != 1
+                || fmt.bytes_per_frame != 4
+                || fmt.sample_rate != sample_rate
+            {
+                continue;
+            }
+            let params = host.mixer_parameters[bus as usize];
+            let limit = host.maximum_frames_per_slice.clamp(1, 2048);
+            let host = audio_components::State::get(&mut env.framework_state)
+                .audio_component_instances.get_mut(&source).unwrap();
+            let needed = voice_frames(number_frames, params[4], &mut host.mixer_fraction[bus as usize]);
+            let mut data = Vec::new();
+            let mut consumed = 0;
+            while consumed < needed {
+                let chunk = (needed - consumed).min(limit).min(number_frames);
+                env.mem.bytes_at_mut(scratch.cast(), chunk * 4).fill(0);
+                env.mem.write(list, AudioBufferList {
+                    number_buffers: 1,
+                    buffers: [AudioBuffer {
+                        number_channels: 1,
+                        data_byte_size: chunk * 4,
+                        data: scratch,
+                    }],
+                });
+                env.mem.write(action_flags, 0u32);
+                let mut stamp = env.mem.read(time_stamp);
+                stamp.sample_time = frames_rendered as f64 + consumed as f64;
+                env.mem.write(time_stamp, stamp);
+                let proc = cb.input_proc;
+                let rc: OSStatus = proc.call_from_host(
+                    env,
+                    (cb.input_proc_ref_con, action_flags, time_stamp.cast_const(), bus, chunk, list.cast_void()),
+                );
+                if rc != 0 {
+                    status = rc;
+                    break;
+                }
+                let out = env.mem.read(list);
+                let returned_data = out.buffers[0].data;
+                if out.number_buffers != 1 || returned_data != scratch {
+                    break;
+                }
+                if chunk == number_frames && needed == number_frames {
+                    if env.mem.read(action_flags) & 16 == 0 {
+                        let bytes = out.buffers[0].data_byte_size.min(chunk * 4);
+                        mix_mono(&mut mix, env.mem.bytes_at(scratch.cast_const().cast(), bytes), params[3], params[0]);
+                    }
+                    break;
+                }
+                if env.mem.read(action_flags) & 16 == 0 {
+                    let bytes = out.buffers[0].data_byte_size.min(chunk * 4);
+                    data.extend_from_slice(env.mem.bytes_at(scratch.cast_const().cast(), bytes));
+                }
+                consumed += chunk;
+                data.resize(consumed as usize * 4, 0);
+                if consumed < needed && !audio_components::State::get(&mut env.framework_state)
+                    .audio_component_instances.get(&source)
+                    .and_then(|h| h.mixer_callbacks.get(bus as usize))
+                    .is_some_and(|entry| entry.is_some_and(|v| {
+                        let context = v.input_proc_ref_con;
+                        let original = cb.input_proc_ref_con;
+                        context == original && v.input_proc.to_ptr() == cb.input_proc.to_ptr()
+                    })) {
+                    break;
+                }
+            }
+            let mut stamp = env.mem.read(time_stamp);
+            stamp.sample_time = frames_rendered as f64;
+            env.mem.write(time_stamp, stamp);
+            if data.is_empty() { continue; }
+            if needed != number_frames {
+                data.resize(needed as usize * 4, 0);
+                data = stretch_voice(&data, number_frames as usize);
+            }
+            mix_mono(&mut mix, &data, params[3], params[0]);
+        }
+        env.mem.free(list.cast_void());
+        env.mem.free(scratch);
+        for (dst, v) in env
+            .mem
+            .bytes_at_mut(buffer1Data.cast(), buffer_size)
+            .chunks_exact_mut(4)
+            .zip(mix)
+        {
+            dst.copy_from_slice(&(v * output_snapshot.volume).to_le_bytes());
+        }
+        if let Some(other) = buffer2Data {
+            env.mem.bytes_at_mut(other.cast(), buffer_size).fill(0);
+        }
+        status
+    } else {
+        let cb = effective.render_callback.unwrap();
+        let proc = cb.input_proc;
+        proc.call_from_host(
+            env,
+            (
+                cb.input_proc_ref_con,
+                action_flags,
+                time_stamp.cast_const(),
+                0u32,
+                number_frames,
+                audio_buffer_list,
+            ),
+        )
+    };
 
     let at_state = &mut env.framework_state.audio_toolbox;
     let context = at_state
@@ -797,7 +1047,9 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
         );
         let _resumed = context.append_audio_unit_buffer(al_source, al_buffer);
         #[cfg(windows)]
-        if _resumed && crate::phase1::bounce_audio() { crate::phase1::render_stat(1,1); }
+        if _resumed && crate::phase1::bounce_audio() {
+            crate::phase1::render_stat(1, 1);
+        }
 
         // TODO: Play buffer 2 (In RE4 its the same as buffer 1 though)
 
@@ -876,6 +1128,8 @@ fn render_sample_rate(
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(AudioUnitInitialize(_)),
     export_c_func!(AudioUnitUninitialize(_)),
+    export_c_func!(AudioUnitSetParameter(_, _, _, _, _, _)),
+    export_c_func!(AudioUnitGetParameter(_, _, _, _, _)),
     export_c_func!(AudioUnitAddRenderNotify(_, _, _)),
     export_c_func!(AudioUnitRemoveRenderNotify(_, _, _)),
     export_c_func!(AudioUnitSetProperty(_, _, _, _, _, _)),
@@ -914,19 +1168,77 @@ mod tests {
             (mixer, false, 4, global, None),
         ] {
             let host = audio_components::AudioComponentInstanceHostObject {
-                kind, started, ..Default::default()
+                kind,
+                started,
+                ..Default::default()
             };
             audio_components::State::get(&mut env.framework_state)
-                .audio_component_instances.insert(unit, host);
+                .audio_component_instances
+                .insert(unit, host);
             let value = env.mem.alloc_and_write(77u32);
             let capacity = env.mem.alloc_and_write(size);
             let code = AudioUnitGetProperty(
-                &mut env, unit, 2001, scope, OUTPUT_ELEMENT, value.cast_void(), capacity,
+                &mut env,
+                unit,
+                2001,
+                scope,
+                OUTPUT_ELEMENT,
+                value.cast_void(),
+                capacity,
             );
             assert_eq!(code, if expected.is_some() { 0 } else { paramErr });
             assert_eq!(env.mem.read(value), expected.unwrap_or(77));
-            assert_eq!(env.mem.read(capacity), if expected.is_some() { 4 } else { size });
+            assert_eq!(
+                env.mem.read(capacity),
+                if expected.is_some() { 4 } else { size }
+            );
         }
+    }
+
+    #[test]
+    fn connected_mixer_handles_independent_voices() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let sink = AudioUnit::from_bits(0x100);
+        let source = AudioUnit::from_bits(0x200);
+        let units =
+            &mut audio_components::State::get(&mut env.framework_state).audio_component_instances;
+        units.insert(sink, Default::default());
+        units.insert(
+            source,
+            audio_components::AudioComponentInstanceHostObject {
+                kind: audio_components::AudioComponentKind::Mixer3D,
+                ..Default::default()
+            },
+        );
+        let connection = env.mem.alloc_and_write(AudioUnitConnection {
+            source_audio_unit: source,
+            source_output_number: 0,
+            dest_input_number: 0,
+        });
+        assert_eq!(
+            AudioUnitSetProperty(
+                &mut env,
+                sink,
+                1,
+                1,
+                0,
+                connection.cast_const().cast_void(),
+                12
+            ),
+            0
+        );
+        assert_eq!(
+            audio_components::State::get(&mut env.framework_state).audio_component_instances[&sink]
+                .connected_source,
+            Some(source)
+        );
+        assert_eq!(AudioUnitSetParameter(&mut env, source, 4, 1, 0, 1.25, 0), 0);
+        assert_eq!(AudioUnitSetParameter(&mut env, source, 4, 1, 0, 0.0, 0), paramErr);
+        assert_eq!(parameter(&mut env, source, 4, 1, 0).copied(), Some(1.25));
+        let mut mix = [0.; 2];
+        mix_mono(&mut mix, &0.25f32.to_le_bytes(), 0., 0.);
+        mix_mono(&mut mix, &0.5f32.to_le_bytes(), 0., 90.);
+        assert_eq!(mix, [0.25, 0.75]);
     }
 
     #[test]
@@ -1040,7 +1352,8 @@ mod tests {
         assert_eq!(actual_sample_rate, 22_050.0);
         assert_eq!(actual_channels, 1);
 
-        env.mem.write(size, guest_size_of::<AudioStreamBasicDescription>());
+        env.mem
+            .write(size, guest_size_of::<AudioStreamBasicDescription>());
         assert_eq!(
             AudioUnitGetProperty(
                 &mut env,
@@ -1057,7 +1370,8 @@ mod tests {
         let bus_zero_sample_rate = bus_zero.sample_rate;
         assert_eq!(bus_zero_sample_rate, default_sample_rate);
 
-        env.mem.write(size, guest_size_of::<AudioStreamBasicDescription>());
+        env.mem
+            .write(size, guest_size_of::<AudioStreamBasicDescription>());
         assert_eq!(
             AudioUnitGetProperty(
                 &mut env,

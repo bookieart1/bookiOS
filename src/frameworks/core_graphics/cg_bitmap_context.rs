@@ -673,7 +673,9 @@ fn put_pixel(
 
     // Blending like this must be done in linear RGB, so this must come before
     // gamma encoding.
-    let (r, g, b, a) = if blend {
+    // Copy replaces every destination format, including opaque RGB.
+    // The partial-clip interpolation below still applies.
+    let (r, g, b, a) = if blend && blend_mode != kCGBlendModeCopy {
         match data.alpha_info {
             kCGImageAlphaNone if data.color_space == kCGColorSpaceGenericGray
                 && blend_mode == kCGBlendModeNormal => {

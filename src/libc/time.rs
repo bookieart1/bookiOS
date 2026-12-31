@@ -612,18 +612,26 @@ fn gettimeofday(
     0 // success
 }
 
-fn nanosleep(env: &mut Environment, rqtp: ConstPtr<timespec>, _rmtp: MutPtr<timespec>) -> i32 {
-    // TODO: handle errno properly
-    set_errno(env, 0);
+fn sleep_duration(t: timespec) -> Option<Duration> {
+    // Do not normalize a wrapped frame budget into seconds of sleep.
+    let ns = t.tv_nsec;
+    if t.tv_sec < 0 || !(0..1_000_000_000).contains(&ns) {
+        return None;
+    }
+    Some(Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+}
 
-    let t = env.mem.read(rqtp);
-    let tv_sec = t.tv_sec;
-    let tv_nsec = t.tv_nsec;
-    log_dbg!("nanosleep {} {}", tv_sec, tv_nsec);
-    let total_sleep = Duration::from_secs(tv_sec.try_into().unwrap())
-        + Duration::from_nanos(tv_nsec.try_into().unwrap());
-    env.sleep(total_sleep);
-    0 // success
+fn nanosleep(env: &mut Environment, rqtp: ConstPtr<timespec>, _rmtp: MutPtr<timespec>) -> i32 {
+    if rqtp.is_null() {
+        set_errno(env, crate::libc::errno::EFAULT);
+        return -1;
+    }
+    let Some(duration) = sleep_duration(env.mem.read(rqtp)) else {
+        set_errno(env, crate::libc::errno::EINVAL);
+        return -1;
+    };
+    env.sleep(duration);
+    0
 }
 
 fn strptime(
@@ -897,6 +905,17 @@ pub const FUNCTIONS: FunctionExports = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nanosleep_rejects_overrun_instead_of_normalizing() {
+        let duration = |tv_sec, tv_nsec| sleep_duration(timespec { tv_sec, tv_nsec });
+        assert_eq!(duration(0, -1), None);
+        assert_eq!(duration(-1, 0), None);
+        assert_eq!(duration(0, 1_000_000_000), None);
+        assert_eq!(duration(0, 2_146_983_648), None);
+        assert_eq!(duration(2, 999_999_999), Some(Duration::new(2, 999_999_999)));
+        assert_eq!(duration(0, 0), Some(Duration::ZERO));
+    }
 
     #[test]
     fn development_255_osmos_ctime_is_exported() {

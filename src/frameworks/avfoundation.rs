@@ -36,4 +36,5 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
 pub struct State {
     av_audio_session: av_audio_session::State,
     pang_lifetime_diagnostic_events: u8,
+    player_events: u8,
 }

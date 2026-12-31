@@ -178,6 +178,11 @@ pub fn pthread_mutex_trylock(env: &mut Environment, mutex: MutPtr<pthread_mutex_
 }
 
 pub fn pthread_mutex_unlock(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>) -> i32 {
+    // Internal callers (notably cond_wait) need an atomic unlock and enqueue.
+    unlock(env, mutex, false)
+}
+
+fn unlock(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>, yield_to_waiter: bool) -> i32 {
     match check_or_register_mutex(env, mutex) {
         Ok(_) => {}
         Err(e) => {
@@ -191,7 +196,11 @@ pub fn pthread_mutex_unlock(env: &mut Environment, mutex: MutPtr<pthread_mutex_t
         mutex_id,
         mutex.to_bits()
     );
-    env.unlock_mutex(mutex_id).err().unwrap_or(0)
+    if yield_to_waiter {
+        env.unlock_mutex_and_yield(mutex_id)
+    } else {
+        env.unlock_mutex(mutex_id)
+    }.err().unwrap_or(0)
 }
 
 pub fn pthread_mutex_destroy(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>) -> i32 {
@@ -212,6 +221,15 @@ pub fn pthread_mutex_destroy(env: &mut Environment, mutex: MutPtr<pthread_mutex_
     env.mutex_state.destroy_mutex(mutex_id).err().unwrap_or(0)
 }
 
+mod guest {
+    use super::*;
+
+    // Guest loops can unlock and relock inside one scheduling quantum.
+    pub(super) fn pthread_mutex_unlock(env: &mut Environment, mutex: MutPtr<pthread_mutex_t>) -> i32 {
+        unlock(env, mutex, true)
+    }
+}
+
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(pthread_mutexattr_init(_)),
     export_c_func!(pthread_mutexattr_setpshared(_, _)),
@@ -220,6 +238,9 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(pthread_mutex_init(_, _)),
     export_c_func!(pthread_mutex_lock(_)),
     export_c_func!(pthread_mutex_trylock(_)),
-    export_c_func!(pthread_mutex_unlock(_)),
+    {
+        use guest::pthread_mutex_unlock;
+        export_c_func!(pthread_mutex_unlock(_))
+    },
     export_c_func!(pthread_mutex_destroy(_)),
 ];

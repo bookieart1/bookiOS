@@ -76,6 +76,8 @@ impl State {
 /// Container for thread local state of various child modules
 #[derive(Default)]
 pub struct ThreadLocalState {
+    pub(crate) sjlj_head: Option<crate::mem::MutVoidPtr>,
+    pub(crate) objc_catches: Vec<(crate::objc::id, bool)>,
     foundation: foundation::ThreadLocalState,
     core_animation: core_animation::ThreadLocalState,
 }

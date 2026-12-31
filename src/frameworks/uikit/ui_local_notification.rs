@@ -6,10 +6,10 @@
 //! `UILocalNotification`.
 
 use crate::dyld::{ConstantExports, HostConstant};
-use crate::frameworks::foundation::{ns_string::get_static_str, NSInteger, NSUInteger};
+use crate::frameworks::foundation::{NSInteger, NSUInteger};
 use crate::objc::{id, msg, objc_classes, release, ClassExports, HostObject, NSZonePtr};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct UILocalNotificationHostObject {
     fire_date: id,
     time_zone: id,
@@ -46,6 +46,20 @@ pub const CLASSES: ClassExports = objc_classes! {
         has_action: true,
         ..Default::default()
     }), &mut env.mem)
+}
+
+- (id)copyWithZone:(NSZonePtr)zone {
+    let mut snapshot = env.objc.borrow::<UILocalNotificationHostObject>(this).clone();
+    let class: id = msg![env; this class];
+    let result: id = msg![env; class allocWithZone:zone];
+    for field in [&mut snapshot.fire_date, &mut snapshot.time_zone, &mut snapshot.alert_body,
+                  &mut snapshot.alert_action, &mut snapshot.alert_launch_image,
+                  &mut snapshot.sound_name, &mut snapshot.user_info] {
+        let value = *field;
+        *field = msg![env; value copy];
+    }
+    *env.objc.borrow_mut::<UILocalNotificationHostObject>(result) = snapshot;
+    result
 }
 
 - (())dealloc {
@@ -111,8 +125,34 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 pub const CONSTANTS: ConstantExports = &[(
     "_UILocalNotificationDefaultSoundName",
-    HostConstant::Custom(|env| get_static_str(env, "default").cast().cast_const()),
+    HostConstant::NSString("default"),
 )];
+
+#[cfg(test)]
+#[test]
+fn notification_copy_survives_original_and_keeps_independent_fields() {
+    use crate::objc::msg_class;
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let a: id = msg_class![env; UILocalNotification new];
+    let text = crate::frameworks::foundation::ns_string::from_rust_string(env, "Ready".into());
+    () = msg![env; a setAlertBody:text];
+    release(env, text);
+    () = msg![env; a setHasAction:false];
+    () = msg![env; a setApplicationIconBadgeNumber:3i32];
+    let b: id = msg![env; a copy];
+    assert_ne!(a,b);
+    let empty = crate::objc::nil;
+    () = msg![env; a setAlertBody:empty];
+    release(env,a);
+    let body: id = msg![env; b alertBody];
+    let action: bool = msg![env; b hasAction];
+    let badge: NSInteger = msg![env; b applicationIconBadgeNumber];
+    assert_eq!(crate::frameworks::foundation::ns_string::to_rust_string(env,body), "Ready");
+    assert_eq!((action,badge),(false,3));
+    release(env,b);
+    release(env,pool);
+}
 
 #[cfg(test)]
 #[test]
@@ -122,7 +162,7 @@ fn phase28_has_action_is_independent_of_the_action_caption() {
     let pool: id = msg_class![env; NSAutoreleasePool new];
     let a: id = msg_class![env; UILocalNotification new];
     let b: id = msg_class![env; UILocalNotification new];
-    let caption = get_static_str(env, "Open");
+    let caption = crate::frameworks::foundation::ns_string::get_static_str(env, "Open");
     let initial: bool = msg![env; a hasAction];
     assert!(initial);
     () = msg![env; a setAlertAction:caption];
@@ -137,4 +177,15 @@ fn phase28_has_action_is_independent_of_the_action_caption() {
     release(env, b);
     release(env, a);
     release(env, pool);
+}
+
+#[cfg(test)]
+#[test]
+fn default_sound_import_points_to_a_string_variable() {
+    let env = &mut crate::Environment::new_fake_for_test_with_thread();
+    let symbol = "_UILocalNotificationDefaultSoundName";
+    let slot = crate::dyld::Dyld::lookup_string_export(env, None, symbol).unwrap();
+    let sound = env.mem.read(slot.cast::<id>());
+    assert_eq!(sound, crate::frameworks::foundation::ns_string::get_static_str(env, "default"));
+    assert_eq!(Some(slot), crate::dyld::Dyld::lookup_string_export(env, None, symbol));
 }

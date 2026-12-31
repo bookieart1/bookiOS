@@ -269,6 +269,10 @@ fn dladdr(env: &mut Environment, addr: ConstVoidPtr, info: MutPtr<Dl_info>) -> i
 
 fn dlclose(env: &mut Environment, handle: MutVoidPtr) -> i32 {
     env.libc_state.dlfcn.pending_errors.remove(&env.current_thread);
+    if handle.is_null() {
+        env.libc_state.dlfcn.pending_errors.insert(env.current_thread, "dlclose: invalid null handle".to_owned());
+        return -1;
+    }
     assert!(
         handle == RTLD_DEFAULT || is_known_library(env.mem.cstr_at_utf8(handle.cast()).unwrap())
     );

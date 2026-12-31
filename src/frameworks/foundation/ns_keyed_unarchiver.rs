@@ -75,7 +75,19 @@ pub const CLASSES: ClassExports = objc_classes! {
     if data == nil {
         return nil;
     }
-    msg![env; this unarchiveObjectWithData:data]
+    // initWithCoder: may ask a singleton to load the very same archive
+    // before its root exists. A second unarchiver cannot share the first
+    // UID cache. Fail only the recursive file read on this guest thread.
+    let key = (env.current_thread, to_rust_string(env, path).into_owned());
+    if !env.framework_state.foundation.decoding_files.insert(key.clone()) {
+        log_once!("Prevented recursive keyed file decode on the same guest thread");
+        return nil;
+    }
+    if env.options.display_trace { log_once!("Begin decoding existing keyed file"); }
+    let value: id = msg![env; this unarchiveObjectWithData:data];
+    env.framework_state.foundation.decoding_files.remove(&key);
+    if env.options.display_trace { log_once!("Finished decoding existing keyed file"); }
+    value
 }
 
 + (id)unarchiveObjectWithData:(id)data { // NSData *

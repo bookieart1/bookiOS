@@ -65,7 +65,44 @@ fn CFDataGetBytes(env: &mut Environment, data: CFDataRef, range: CFRange, buffer
     msg![env; data getBytes:buffer range:range]
 }
 
+fn CFDataCreateMutable(env: &mut Environment, allocator: CFAllocatorRef, capacity: CFIndex) -> CFDataRef {
+    if capacity < 0 || (allocator != kCFAllocatorDefault && !env.mem.read(allocator).is_system_default()) {
+        return crate::objc::nil;
+    }
+    let data: id = msg_class![env; NSMutableData alloc];
+    msg![env; data initWithCapacity:(capacity as NSUInteger)]
+}
+
+fn CFDataSetLength(env: &mut Environment, data: CFDataRef, length: CFIndex) {
+    if let Ok(length) = NSUInteger::try_from(length) {
+        () = msg![env; data setLength:length];
+    }
+}
+
+fn CFDataGetMutableBytePtr(env: &mut Environment, data: CFDataRef) -> MutPtr<u8> {
+    let bytes: MutVoidPtr = msg![env; data mutableBytes];
+    bytes.cast()
+}
+
+#[test]
+fn mutable_data_length_and_pointer_share_storage() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let data = CFDataCreateMutable(env, kCFAllocatorDefault, 71);
+    assert_eq!(CFDataGetLength(env, data), 0);
+    CFDataSetLength(env, data, 70);
+    let ptr = CFDataGetMutableBytePtr(env, data);
+    env.mem.write(ptr, 42u8);
+    CFDataSetLength(env, data, 71);
+    let bytes = CFDataGetBytePtr(env, data);
+    assert_eq!(env.mem.read(bytes), 42);
+    assert_eq!(env.mem.read(bytes + 70), 0);
+    crate::objc::release(env, data);
+}
+
 pub const FUNCTIONS: FunctionExports = &[
+    export_c_func!(CFDataCreateMutable(_, _)),
+    export_c_func!(CFDataSetLength(_, _)),
+    export_c_func!(CFDataGetMutableBytePtr(_)),
     export_c_func!(CFDataCreate(_, _, _)),
     export_c_func!(CFDataCreateWithBytesNoCopy(_, _, _, _)),
     export_c_func!(CFDataGetLength(_)),

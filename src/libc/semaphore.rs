@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::errno::EINVAL;
+use super::errno::{EAGAIN, EEXIST, EINVAL, ENOENT};
 
 // SEM_FAILED is defined as -1 while having a type of sem_t *
 pub const SEM_FAILED: MutPtr<sem_t> = MutPtr::from_bits(u32::MAX);
@@ -42,6 +42,7 @@ pub struct SemaphoreHostObject {
     pub waiting: HashSet<ThreadId>,
     guest_sem: Option<MutPtr<sem_t>>,
     named: bool,
+    opens: usize,
 }
 
 pub fn sem_init(env: &mut Environment, sem: MutPtr<sem_t>, pshared: i32, value: u32) -> i32 {
@@ -59,6 +60,7 @@ pub fn sem_init(env: &mut Environment, sem: MutPtr<sem_t>, pshared: i32, value: 
         waiting: HashSet::new(),
         guest_sem: Some(sem),
         named: false,
+        opens: 1,
     }));
 
     state.open_semaphores.insert(sem, host_sem_rc);
@@ -91,19 +93,23 @@ pub fn sem_open(
     let sem_name = env.mem.cstr_at_utf8(name).unwrap();
     let sem_name_str = sem_name.to_string();
     let host_sem_rc =
-        if let Some(existing_host_sem_rc) = State::get(env).named_semaphores.get(sem_name) {
-            if (oflag & O_EXCL) == 0 {
-                // TODO: set errno
+        if let Some(existing_host_sem_rc) = State::get(env).named_semaphores.get(sem_name).cloned() {
+            if (oflag & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) {
+                set_errno(env, EEXIST);
                 return SEM_FAILED;
             }
-            let existing_host_sem = (*existing_host_sem_rc).borrow();
+            let mut existing_host_sem = existing_host_sem_rc.borrow_mut();
             if let Some(existing_sem) = existing_host_sem.guest_sem {
+                existing_host_sem.opens += 1;
+                if env.options.display_trace && existing_host_sem.opens == 2 {
+                    log!("Named semaphore reopened with an active handle");
+                }
                 return existing_sem;
             }
             existing_host_sem_rc.clone()
         } else {
             if (oflag & O_CREAT) == 0 {
-                // TODO: set errno
+                set_errno(env, ENOENT);
                 return SEM_FAILED;
             }
             let host_sem_rc = Rc::new(RefCell::new(SemaphoreHostObject {
@@ -111,6 +117,7 @@ pub fn sem_open(
                 waiting: HashSet::new(),
                 guest_sem: None,
                 named: true,
+                opens: 0,
             }));
             State::get_mut(env)
                 .named_semaphores
@@ -120,6 +127,7 @@ pub fn sem_open(
 
     let sem = env.mem.alloc_and_write(0);
     (*host_sem_rc).borrow_mut().guest_sem = Some(sem);
+    host_sem_rc.borrow_mut().opens = 1;
     State::get_mut(env).open_semaphores.insert(sem, host_sem_rc);
 
     sem
@@ -163,6 +171,7 @@ fn sem_trywait(env: &mut Environment, sem: MutPtr<sem_t>) -> i32 {
     if env.sem_decrement(sem, false) {
         0 // success
     } else {
+        set_errno(env, EAGAIN);
         -1
     }
 }
@@ -171,14 +180,18 @@ pub fn sem_close(env: &mut Environment, sem: MutPtr<sem_t>) -> i32 {
     // TODO: handle errno properly
     set_errno(env, 0);
 
-    let host_sem_rc = env
-        .libc_state
-        .semaphore
-        .open_semaphores
-        .remove(&sem)
-        .unwrap();
+    let Some(host_sem_rc) = State::get(env).open_semaphores.get(&sem).cloned() else {
+        set_errno(env, EINVAL);
+        return -1;
+    };
     let mut host_sem = (*host_sem_rc).borrow_mut();
-    assert!(host_sem.named);
+    if !host_sem.named {
+        set_errno(env, EINVAL);
+        return -1;
+    }
+    host_sem.opens -= 1;
+    if host_sem.opens != 0 { return 0; }
+    State::get_mut(env).open_semaphores.remove(&sem);
     env.mem.free(host_sem.guest_sem.unwrap().cast());
     host_sem.guest_sem = None;
     0 // success
@@ -189,7 +202,10 @@ pub fn sem_unlink(env: &mut Environment, name: ConstPtr<u8>) -> i32 {
     set_errno(env, 0);
 
     let sem_name = env.mem.cstr_at_utf8(name).unwrap();
-    env.libc_state.semaphore.named_semaphores.remove(sem_name);
+    if env.libc_state.semaphore.named_semaphores.remove(sem_name).is_none() {
+        set_errno(env, ENOENT);
+        return -1;
+    }
     0 // success
 }
 
@@ -220,6 +236,37 @@ pub const FUNCTIONS: FunctionExports = &[
 #[cfg(test)]
 mod development_255_tests {
     use super::*;
+
+    #[test]
+    fn named_reopen_preserves_count_and_unlink_preserves_live_handles() {
+        let env = &mut Environment::new_fake_for_test();
+        let name = env.mem.alloc_and_write_cstr(b"/sync").cast_const();
+        assert_eq!(sem_open(env, name, 0, 0, 0), SEM_FAILED);
+        assert_eq!(crate::libc::errno::get_errno(env), ENOENT);
+        let a = sem_open(env, name, O_CREAT, 0, 1);
+        assert_ne!(a, SEM_FAILED);
+        assert_eq!(sem_open(env, name, O_CREAT | O_EXCL, 0, 2), SEM_FAILED);
+        assert_eq!(crate::libc::errno::get_errno(env), EEXIST);
+        let b = sem_open(env, name, O_CREAT, 0, 3);
+        assert_eq!(a, b);
+        assert_eq!(sem_trywait(env, a), 0);
+        assert_eq!(sem_close(env, a), 0);
+        assert_eq!(sem_trywait(env, b), -1);
+        assert_eq!(crate::libc::errno::get_errno(env), EAGAIN);
+        assert_eq!(sem_unlink(env, name), 0);
+        let c = sem_open(env, name, O_CREAT | O_EXCL, 0, 1);
+        assert_ne!(b, c);
+        assert_eq!(sem_trywait(env, c), 0);
+        assert_eq!(sem_post(env, b), 0);
+        assert_eq!(sem_trywait(env, c), -1);
+        assert_eq!(sem_close(env, b), 0);
+        assert_eq!(sem_close(env, c), 0);
+        let d = sem_open(env, name, 0, 0, 0);
+        assert_ne!(d, SEM_FAILED);
+        assert_eq!(sem_trywait(env, d), -1);
+        assert_eq!(sem_close(env, d), 0);
+        assert_eq!(sem_unlink(env, name), 0);
+    }
 
     #[test]
     fn development_255_semaphore_value_query_is_exported() {

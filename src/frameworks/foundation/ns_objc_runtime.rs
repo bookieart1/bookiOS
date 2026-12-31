@@ -16,12 +16,19 @@ struct GuestProtocol {
 unsafe impl SafeRead for GuestProtocol {}
 
 fn NSStringFromSelector(env: &mut Environment, selector: SEL) -> id {
+    // An optional callback can be absent when serializing a transition.
+    if selector.is_null() {
+        return nil;
+    }
     // TODO: caching?
     let string = selector.as_str(&env.mem).to_string();
     ns_string::from_rust_string(env, string)
 }
 
 fn NSSelectorFromString(env: &mut Environment, string: id) -> SEL {
+    if string == nil {
+        return SEL::null();
+    }
     // TODO: avoid copy?
     let string = ns_string::to_rust_string(env, string);
     env.objc.register_host_selector(string.into(), &mut env.mem)
@@ -125,6 +132,17 @@ mod tests {
     use super::*;
     use crate::frameworks::foundation::ns_string;
     use crate::{msg, msg_class};
+
+    #[test]
+    fn optional_selector_round_trip() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let none = NSSelectorFromString(env, nil);
+        assert!(none.is_null());
+        assert_eq!(NSStringFromSelector(env, none), nil);
+        let sel = env.objc.register_host_selector("didFinish:".into(), &mut env.mem);
+        let name = NSStringFromSelector(env, sel);
+        assert_eq!(NSSelectorFromString(env, name), sel);
+    }
 
     #[test]
     fn dispatch_arc_retain_block_exports_and_handles_nil() {

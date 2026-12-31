@@ -35,6 +35,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     maker
 }
 
+// The offline matchmaker never queues a match search. Cancel is
+// idempotent and independent of the long-lived invitation handler.
+- (())cancel {
+}
+
 - (id)inviteHandler {
     env.objc.borrow::<Matchmaker>(this).invite_handler
 }
@@ -99,6 +104,8 @@ mod tests {
         env.mem.write(words + 5, 88);
         assert_eq!(env.mem.read(stored.cast::<u32>() + 5), 77);
         () = msg![env; maker setInviteHandler:stored];
+        () = msg![env; maker cancel];
+        () = msg![env; other cancel];
         let same: id = msg![env; maker inviteHandler];
         assert_eq!(same, stored);
         () = msg![env; maker setInviteHandler:nil];

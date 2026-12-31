@@ -189,6 +189,11 @@ fn glDisableClientState(env: &mut Environment, array: GLenum) {
     });
 }
 fn glGetBooleanv(env: &mut Environment, pname: GLenum, params: MutPtr<GLboolean>) {
+    if pname == gles11::FRAMEBUFFER_BINDING_OES {
+        let Some(binding) = guest_fb_binding(env) else { return };
+        env.mem.write(params, (binding != 0) as GLboolean);
+        return;
+    }
     with_ctx_and_mem(env, |gles, mem| {
         let params = mem.ptr_at_mut(params, 16 /* upper bound */);
         unsafe { gles.GetBooleanv(pname, params) };
@@ -209,6 +214,11 @@ fn phase32_texture_limit_preserves_smaller_hosts() {
 }
 
 fn glGetFloatv(env: &mut Environment, pname: GLenum, params: MutPtr<GLfloat>) {
+    if pname == gles11::FRAMEBUFFER_BINDING_OES {
+        let Some(binding) = guest_fb_binding(env) else { return };
+        env.mem.write(params, binding as GLfloat);
+        return;
+    }
     if pname == 0x0d33 && env.options.trial_texture_limit {
         return with_ctx_and_mem(env, |gles, mem| {
             let mut driver = 0;
@@ -227,6 +237,11 @@ fn glGetFloatv(env: &mut Environment, pname: GLenum, params: MutPtr<GLfloat>) {
     });
 }
 fn glGetFixedv(env: &mut Environment, pname: GLenum, params: MutPtr<GLfixed>) {
+    if pname == gles11::FRAMEBUFFER_BINDING_OES {
+        let Some(binding) = guest_fb_binding(env) else { return };
+        env.mem.write(params, float_to_fixed(binding as GLfloat));
+        return;
+    }
     // These are the three sixteen-component, floating-point state queries in
     // OpenGL ES 1.1. Query the host's equivalent state and perform the S15.16
     // conversion required by the guest API. Other glGetFixedv parameter types
@@ -272,6 +287,11 @@ fn glVertexAttribPointer(env: &mut Environment, _index: GLuint, _size: GLint, _k
     with_ctx_and_mem(env, |gles, _| gles.reject_program_query());
 }
 fn glGetIntegerv(env: &mut Environment, pname: GLenum, params: MutPtr<GLint>) {
+    if pname == gles11::FRAMEBUFFER_BINDING_OES {
+        let Some(binding) = guest_fb_binding(env) else { return };
+        env.mem.write(params, binding as GLint);
+        return;
+    }
     if pname == 0x0d33 && env.options.trial_texture_limit {
         return with_ctx_and_mem(env, |gles, mem| {
             let mut driver = 0;
@@ -349,6 +369,12 @@ fn glGetTexParameteriv(
     pname: GLenum,
     params: MutPtr<GLint>,
 ) {
+    if target == gles11::TEXTURE_2D && pname == gles11::TEXTURE_CROP_RECT_OES {
+        let mut crop = [0;4];
+        update_texture(env, |info| crop = info.crop);
+        for (i, value) in crop.into_iter().enumerate() { env.mem.write(params + i as u32, value); }
+        return;
+    }
     with_ctx_and_mem(env, |gles, mem| {
         // Every GLES 1.1 texture parameter queried by this entry point is a
         // single scalar. Keep the guest write bounded accordingly.
@@ -436,13 +462,18 @@ const GUEST_EXTENSIONS: &[u8] = b"GL_APPLE_texture_max_level GL_EXT_discard_fram
 fn phase28_single_sample_profile_keeps_unrelated_extensions() {
     let tokens: Vec<_> = GUEST_EXTENSIONS.split(|&b| b == b' ').collect();
     assert!(!tokens.contains(&b"GL_APPLE_framebuffer_multisample".as_slice()));
-    // No glDrawTex*OES entry points are exported. Keep ordinary texturing.
+    // Only the integer entry point is available. Do not advertise the entire extension.
     assert!(!tokens.contains(&b"GL_OES_draw_texture".as_slice()));
     assert!(tokens.contains(&b"GL_OES_framebuffer_object".as_slice()));
     assert!(tokens.contains(&b"GL_APPLE_texture_max_level".as_slice()));
 }
 
 fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
+    // A thread with no current context cannot use another thread's strings.
+    // Its null answer must not survive creation of the first context either.
+    if env.framework_state.opengles.current_ctx_for_thread(env.current_thread).is_none() {
+        return ConstPtr::null();
+    }
     let res = if let Some(&str) = env.framework_state.opengles.strings_cache.get(&name) {
         str
     } else {
@@ -515,6 +546,9 @@ fn glBlendFunc(env: &mut Environment, sfactor: GLenum, dfactor: GLenum) {
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.BlendFunc(sfactor, dfactor)
     })
+}
+fn glBlendEquation(env: &mut Environment, mode: GLenum) {
+    glBlendEquationOES(env, mode)
 }
 fn glBlendEquationOES(env: &mut Environment, mode: GLenum) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.BlendEquationOES(mode) })
@@ -602,6 +636,16 @@ fn glScissor(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height: 
     })
 }
 fn glViewport(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height: GLsizei) {
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+        let sample = SAMPLES.fetch_add(1, Ordering::Relaxed);
+        if sample < 16 || matches!(sample, 30 | 60 | 120 | 240) {
+            echo!("viewport32 {sample} origin={x},{y} size={width}x{height} lr={:#x} registers={:x?}",
+                env.cpu.regs()[14], &env.cpu.regs()[4..12]);
+        }
+    }
     env.framework_state.opengles.note_visual_call(
         "glViewport",
         [x as u32, y as u32, width as u32, height as u32],
@@ -1480,6 +1524,12 @@ fn glGenTextures(env: &mut Environment, n: GLsizei, textures: MutPtr<GLuint>) {
     })
 }
 fn glDeleteTextures(env: &mut Environment, n: GLsizei, textures: ConstPtr<GLuint>) {
+    if n > 0 {
+        if let Some(ctx) = *env.framework_state.opengles.current_ctx_for_thread(env.current_thread) {
+            let mut map = env.objc.borrow::<EAGLContextHostObject>(ctx).draw_textures.borrow_mut();
+            for i in 0..n {let name = env.mem.read(textures + i as u32); if name != 0 {map.remove(&name);}}
+        }
+    }
     with_ctx_and_mem(env, |gles, mem| {
         let n_usize: GuestUSize = n.try_into().unwrap();
         let textures = mem.ptr_at(textures, n_usize);
@@ -1492,6 +1542,25 @@ fn glActiveTexture(env: &mut Environment, texture: GLenum) {
 fn glIsTexture(env: &mut Environment, texture: GLuint) -> GLboolean {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.IsTexture(texture) })
 }
+fn update_texture(env: &mut Environment, update: impl FnOnce(&mut super::eagl::DrawTexture)) {
+    let Some(ctx) = *env.framework_state.opengles.current_ctx_for_thread(env.current_thread) else {return};
+    let name = with_ctx_and_mem(env, |g,_| unsafe {
+        let mut binding = 0;
+        g.GetIntegerv(gles11::TEXTURE_BINDING_2D, &mut binding);
+        binding as GLuint
+    });
+    let mut map = env.objc.borrow::<EAGLContextHostObject>(ctx).draw_textures.borrow_mut();
+    update(map.entry(name).or_default());
+}
+
+fn glDrawTexiOES(env: &mut Environment,x: GLint,y: GLint,z: GLint,w: GLint,h: GLint) {
+    let Some(ctx) = *env.framework_state.opengles.current_ctx_for_thread(env.current_thread) else {return};
+    let map = env.objc.borrow::<EAGLContextHostObject>(ctx).draw_textures.clone();
+    let scale = env.options.scale_hack.get() as f32;
+    let rect = [x as f32*scale,y as f32*scale,z as f32,w as f32*scale,h as f32*scale];
+    with_ctx_and_mem(env, |g,_| unsafe { super::eagl::draw_texture(g,&map.borrow(),rect) });
+}
+
 fn glBindTexture(env: &mut Environment, target: GLenum, texture: GLuint) {
     env.framework_state
         .opengles
@@ -1501,8 +1570,7 @@ fn glBindTexture(env: &mut Environment, target: GLenum, texture: GLuint) {
     })
 }
 fn glTexParameteri(env: &mut Environment, target: GLenum, pname: GLenum, param: GLint) {
-    // So long as we haven't implemented glDrawTexOES yet, we can just ignore
-    // this parameter, because it doesn't do anything for normal texture use.
+    // Crop rectangles require a four-component vector.
     if pname == gles11::TEXTURE_CROP_RECT_OES {
         return;
     }
@@ -1531,6 +1599,10 @@ fn glTexParameterx(env: &mut Environment, target: GLenum, pname: GLenum, param: 
 fn glTexParameteriv(env: &mut Environment, target: GLenum, pname: GLenum, params: ConstPtr<GLint>) {
     // See above.
     if pname == gles11::TEXTURE_CROP_RECT_OES {
+        if target == gles11::TEXTURE_2D {
+            let v = [0u32,1,2,3].map(|i| env.mem.read(params + i));
+            update_texture(env, |info| info.crop = v);
+        }
         return;
     }
     with_ctx_and_mem(env, |gles, mem| unsafe {
@@ -1546,6 +1618,10 @@ fn glTexParameterfv(
 ) {
     // See above.
     if pname == gles11::TEXTURE_CROP_RECT_OES {
+        if target == gles11::TEXTURE_2D {
+            let v = [0u32,1,2,3].map(|i| env.mem.read(params + i));
+            update_texture(env, |info| info.crop = v.map(|x| x.round() as i32));
+        }
         return;
     }
     with_ctx_and_mem(env, |gles, mem| unsafe {
@@ -1561,6 +1637,10 @@ fn glTexParameterxv(
 ) {
     // See above.
     if pname == gles11::TEXTURE_CROP_RECT_OES {
+        if target == gles11::TEXTURE_2D {
+            let v = [0u32,1,2,3].map(|i| env.mem.read(params + i));
+            update_texture(env, |info| info.crop = v.map(|x| x / 65536));
+        }
         return;
     }
     with_ctx_and_mem(env, |gles, mem| unsafe {
@@ -1598,6 +1678,9 @@ fn glTexImage2D(
     type_: GLenum,
     pixels: ConstVoidPtr,
 ) {
+    if target == gles11::TEXTURE_2D && level == 0 && width > 0 && height > 0 {
+        update_texture(env, |info| info.size = [width,height]);
+    }
     #[cfg(windows)]
     let _timer = crate::phase1::timed(2);
     env.framework_state.opengles.note_visual_call(
@@ -1697,6 +1780,9 @@ fn glCompressedTexImage2D(
     image_size: GLsizei,
     data: ConstVoidPtr,
 ) {
+    if target == gles11::TEXTURE_2D && level == 0 && width > 0 && height > 0 {
+        update_texture(env, |info| info.size = [width,height]);
+    }
     env.framework_state.opengles.note_visual_call(
         "glCompressedTexImage2D",
         [target, internalformat, ((width as u32) << 16) | (height as u32 & 0xffff), image_size as u32],
@@ -1748,6 +1834,9 @@ fn glCopyTexImage2D(
     height: GLsizei,
     border: GLint,
 ) {
+    if target == gles11::TEXTURE_2D && level == 0 && width > 0 && height > 0 {
+        update_texture(env, |info| info.size = [width,height]);
+    }
     env.framework_state.opengles.note_visual_call(
         "glCopyTexImage2D",
         [target, internalformat, ((width as u32) << 16) | (height as u32 & 0xffff), ((x as u32) << 16) | (y as u32 & 0xffff)],
@@ -1843,12 +1932,89 @@ fn glMultiTexCoord4x(
     })
 }
 
+// SDL owns a nonzero window framebuffer on iOS. Hide exactly that
+// name from guest calls. Bindings inside the renderer stay in host space.
+// On hosts without a reserved name the translation is the identity.
+#[derive(Clone, Copy)]
+pub(super) struct FramebufferNames(pub(super) GLuint);
+
+impl FramebufferNames {
+    fn current(env: &mut Environment) -> Self {
+        let ctx = *env.framework_state.opengles.current_ctx_for_thread(env.current_thread);
+        Self(ctx.map_or(0, |c| env.objc.borrow::<EAGLContextHostObject>(c).drawable_framebuffer))
+    }
+
+    pub(super) fn guest(self, host: GLuint) -> GLuint {
+        if self.0 == 0 || host < self.0 { host }
+        else if host == self.0 { 0 }
+        else { host - 1 }
+    }
+
+    pub(super) fn host(self, guest: GLuint) -> Option<GLuint> {
+        if self.0 == 0 || guest < self.0 { Some(guest) }
+        else { guest.checked_add(1) }
+    }
+}
+
+#[test]
+fn framebuffer_names_keep_window_private_and_guest_targets_distinct() {
+    for reserved in [0, 1, 5, GLuint::MAX] {
+        let names = FramebufferNames(reserved);
+        assert_eq!(names.guest(reserved), 0);
+        assert_eq!(names.host(0), Some(0));
+        for host in [1, 2, 3, 4, 5, 6, 7, GLuint::MAX] {
+            if host != reserved { assert_eq!(names.host(names.guest(host)), Some(host)); }
+        }
+        if reserved != 0 { assert_eq!(names.host(GLuint::MAX), None); }
+    }
+    assert_eq!(FramebufferNames(1).host(1), Some(2));
+}
+
+#[test]
+fn early_graphics_query_neither_populates_nor_reads_shared_cache() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    assert!(glGetString(env, gles11::EXTENSIONS).is_null());
+    assert!(env.framework_state.opengles.strings_cache.is_empty());
+    let ptr = env.mem.alloc_and_write_cstr(b"example");
+    env.framework_state.opengles.strings_cache.insert(gles11::EXTENSIONS, ptr.cast_const());
+    assert!(glGetString(env, gles11::EXTENSIONS).is_null());
+    env.framework_state.opengles.strings_cache.clear();
+    env.mem.free(ptr.cast());
+}
+
+#[test]
+fn framebuffer_queries_without_context_leave_storage_untouched() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let output = env.mem.alloc_and_write(47i32);
+    glGetIntegerv(env, gles11::FRAMEBUFFER_BINDING_OES, output);
+    assert_eq!(env.mem.read(output), 47);
+    env.mem.free(output.cast());
+}
+
+fn guest_fb_binding(env: &mut Environment) -> Option<GLuint> {
+    let names = FramebufferNames::current(env);
+    with_ctx_and_mem(env, |g,_| {
+        let mut host = 0;
+        unsafe { g.GetIntegerv(gles11::FRAMEBUFFER_BINDING_OES, &mut host) };
+        Some(names.guest(host as GLuint))
+    })
+}
+
 // OES_framebuffer_object
 fn glGenFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: MutPtr<GLuint>) {
+    let names = FramebufferNames::current(env);
     with_ctx_and_mem(env, |gles, mem| {
         let n_usize: GuestUSize = n.try_into().unwrap();
-        let framebuffers = mem.ptr_at_mut(framebuffers, n_usize);
-        unsafe { gles.GenFramebuffersOES(n, framebuffers) }
+        let out = mem.ptr_at_mut(framebuffers, n_usize);
+        if names.0 == 0 || n == 0 {
+            unsafe { gles.GenFramebuffersOES(n, out) }
+        } else {
+            let mut ids = vec![0; n_usize as usize];
+            unsafe { gles.GenFramebuffersOES(n, ids.as_mut_ptr()) }
+            for (i, id) in ids.into_iter().enumerate() {
+                mem.write(framebuffers + i as GuestUSize, names.guest(id));
+            }
+        }
     })
 }
 fn glGenRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: MutPtr<GLuint>) {
@@ -1859,6 +2025,7 @@ fn glGenRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: MutPt
     })
 }
 fn glIsFramebufferOES(env: &mut Environment, framebuffer: GLuint) -> GLboolean {
+    let Some(framebuffer) = FramebufferNames::current(env).host(framebuffer) else { return gles11::FALSE };
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.IsFramebufferOES(framebuffer)
     })
@@ -1869,6 +2036,7 @@ fn glIsRenderbufferOES(env: &mut Environment, renderbuffer: GLuint) -> GLboolean
     })
 }
 fn glBindFramebufferOES(env: &mut Environment, target: GLenum, framebuffer: GLuint) {
+    let Some(framebuffer) = FramebufferNames::current(env).host(framebuffer) else { return };
     env.framework_state.opengles.note_gl_error_candidate(
         "glBindFramebufferOES",
         [target, framebuffer, 0, 0],
@@ -2024,10 +2192,16 @@ fn glCheckFramebufferStatusOES(env: &mut Environment, target: GLenum) -> GLenum 
     })
 }
 fn glDeleteFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: ConstPtr<GLuint>) {
+    let names = FramebufferNames::current(env);
     with_ctx_and_mem(env, |gles, mem| {
         let n_usize: GuestUSize = n.try_into().unwrap();
-        let framebuffers = mem.ptr_at(framebuffers, n_usize);
-        unsafe { gles.DeleteFramebuffersOES(n, framebuffers) }
+        let raw = mem.ptr_at(framebuffers, n_usize);
+        if names.0 == 0 || n == 0 {
+            unsafe { gles.DeleteFramebuffersOES(n, raw) }
+        } else {
+            let host: Vec<_> = (0..n_usize).filter_map(|i| names.host(mem.read(framebuffers + i))).collect();
+            unsafe { gles.DeleteFramebuffersOES(host.len() as GLsizei, host.as_ptr()) }
+        }
     })
 }
 fn glDeleteRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: ConstPtr<GLuint>) {
@@ -2242,6 +2416,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(glAlphaFunc(_, _)),
     export_c_func!(glAlphaFuncx(_, _)),
     export_c_func!(glBlendFunc(_, _)),
+    export_c_func!(glBlendEquation(_)),
     export_c_func!(glBlendEquationOES(_)),
     export_c_func!(glColorMask(_, _, _, _)),
     export_c_func!(glClipPlanef(_, _)),
@@ -2319,6 +2494,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(glMatrixIndexPointerOES(_, _, _, _)),
     export_c_func!(glWeightPointerOES(_, _, _, _)),
     // Drawing
+    export_c_func!(glDrawTexiOES(_, _, _, _, _)),
     export_c_func!(glDrawArrays(_, _, _)),
     export_c_func!(glDrawElements(_, _, _, _)),
     // Clearing

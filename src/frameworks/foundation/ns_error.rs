@@ -124,6 +124,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 };
 
 pub const CONSTANTS: ConstantExports = &[
+    ("_NSUnderlyingErrorKey", HostConstant::NSString("NSUnderlyingError")),
+    ("_NSMachErrorDomain", HostConstant::NSString("NSMachErrorDomain")),
     ("_NSURLErrorKey", HostConstant::NSString("NSURL")),
     (
         "_NSLocalizedDescriptionKey",

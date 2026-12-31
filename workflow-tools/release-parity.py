@@ -31,7 +31,7 @@ def boundaries(files):
 def signature(seen):
     return hashlib.sha256(repr(sorted(seen.items())).encode()).hexdigest()
 
-REVIEWED_HOST_SIGNATURE='b87cadeb483470b0b19e676502c3673a360929031e8c79a941ff47c747669b99'
+REVIEWED_HOST_SIGNATURE='19b0a2d7f8a49646ccffc1d6054b4ec5114e1ed76861327662187585cdba7d5c'
 def read(ref,file):
     return subprocess.check_output(['git','-C',repo,'show',ref+':src/frameworks/foundation/ns_'+file+'.rs'],text=True)
 def shared_first_layout(win,app):
@@ -223,7 +223,7 @@ def audit(ref):
     checks['Physical contact timing']=window.count('contact_trace.record(direct_id, kind, timestamp);')==2 and 'touch-source contact=' in window
     checks['Touch and event use one timestamp']=source('frameworks/uikit/ui_touch').count('ui_event::new_event(env, all_touches, timestamp)')==3 and 'borrow.timestamp = timestamp;' in source('frameworks/uikit/ui_event') and 'systemUptime' not in source('frameworks/uikit/ui_event')
     gestures=source('frameworks/uikit/ui_gesture_recognizer')
-    checks['Moving contact and pinch sample']=gestures.count('event_touch_for_view(env, event, view, delivered_phase)')==2 and 'if host.phase != phase' in gestures and 'env.objc.borrow::<UIEventHostObject>(event).timestamp' in gestures
+    checks['Moving contact and pinch sample']=gestures.count('event_touch_for_view(env, event, view, delivered_phase)')==3 and 'recognizer).press.is_some()' in gestures and 'if host.phase != phase' in gestures and 'env.objc.borrow::<UIEventHostObject>(event).timestamp' in gestures
     checks['Pan vectors use consistent coordinates']=all('vector_in_view(env, view, '+key+')' in gestures for key in ('translation','velocity'))
     checks['Mixed finger batch']='dispatch_sample(env, Event::TouchesDown(starts), timestamp)' in source('frameworks/uikit/ui_touch')
     checks['Queued samples survive delivery']=queued_samples(window,source('frameworks/uikit'),source('frameworks/uikit/ui_touch'))
@@ -289,8 +289,8 @@ def audit(ref):
     checks['Common gzip stream for block and byte reads']=all(x in streams for x in ('export_c_func!(gzgetc(_))','export_c_func!(gzread(_, _, _))','stream.data.get(stream.position)','stream.position += 1;')) and 'zlib::FUNCTIONS' in source('libc')
     picker=source('environment/app_picker')
     priority=picker.partition('const DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS:')[2].partition('];')[0]
-    checks['Reviewed picker identities and preferred copies']=hashlib.sha256(priority.encode()).hexdigest()=='8927da8e937fd6e82395488c64070480c3b8f0b2baa00c99998aeeeee9d78c80'
-    checks['Priority group in both library paths']=picker.count('sort_picker_apps(&mut apps, timing);')==2 and 'assert_eq!(campaign.len(), 84);' in picker and '(!promoted.contains(&app.path), app.display_name.to_uppercase())' in picker
+    checks['Reviewed picker identities and preferred copies']=hashlib.sha256(priority.encode()).hexdigest()=='f42acfd919dcdace774ba77cf0dc7c35ce480f711c58454aba1603c93e82f504'
+    checks['Priority group in both library paths']=picker.count('sort_picker_apps(&mut apps, timing);')==2 and 'assert_eq!(campaign.len(), 102);' in picker and '(!promoted.contains(&app.path), app.display_name.to_uppercase())' in picker
     checks['Picker values independent of game identity']='settings.launchValues(input.quickOptions)' in swift and 'func launchValues(_ options: [PickerQuickOption]) -> [Int]' in preferences and 'options.map { value(for: $0) }' in preferences and 'identifier' not in preferences and 'comparison_games' not in picker+bridge and 'Experimental settings' not in swift and '.tests' not in swift
     ui=source('frameworks/uikit')
     loop=read(ref,'run_loop')

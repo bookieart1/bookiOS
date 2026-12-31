@@ -1261,7 +1261,18 @@ fn prime_audio_queue(env: &mut Environment, in_aq: AudioQueueRef) -> Result<u32,
                 al_frequency,
             )
         };
-        unsafe { context.SourceQueueBuffers(al_source, 1, &next_al_buffer) };
+        if host_object.is_running != AudioQueueIsRunning::Stopped {
+            // Graceful stops must also play the last prefetched block if
+            // the mixer drained during the callback that discovered EOF.
+            // The mixer may consume the last block during a guest refill.
+            // Resume at the new samples atomically, never at a consumed prefix.
+            let resumed = context.append_audio_unit_buffer(al_source, next_al_buffer);
+            if resumed && env.options.display_trace {
+                log!("AudioQueue resumed at fresh buffer {:?} index {}", in_aq, next_buffer_idx);
+            }
+        } else {
+            unsafe { context.SourceQueueBuffers(al_source, 1, &next_al_buffer) };
+        }
         assert!(unsafe { context.GetError() } == 0);
 
         let bytes_per_frame = match al_format {
@@ -1532,25 +1543,8 @@ pub(crate) fn handle_with_callback(
         .audio_toolbox
         .make_al_context_current(&mut env.openal_manager);
 
-    if is_running == AudioQueueIsRunning::Running {
-        unsafe {
-            let mut al_source_state = 0;
-            context.GetSourcei(al_source, al::AL_SOURCE_STATE, &mut al_source_state);
-            assert!(context.GetError() == 0);
-            // Source probably ran out data and needs restarting
-            // TODO: We currently have to do this even when touchHLE is not
-            // lagging, because we're not ensuring OpenAL always has at least
-            // one buffer it hasn't processed yet. We need to change our queue
-            // handling.
-            if al_source_state == al::AL_STOPPED {
-                #[cfg(windows)]
-                if crate::phase1::bounce_audio() { crate::phase1::render_stat(0,1); }
-                context.SourcePlay(al_source);
-                log_dbg!("Restarted OpenAL source for queue {:?}", in_aq);
-            }
-        }
-    }
-
+    // Running queues resume only on fresh data. SourcePlay here can
+    // rewind a block that finished between prime and the state query.
     if is_running == AudioQueueIsRunning::Stopping {
         let mut al_source_state = 0;
         unsafe {
@@ -1853,6 +1847,20 @@ fn AudioQueueDisposeTimeline(
     0 // success
 }
 
+pub(crate) fn played_frames(env: &mut Environment, queue: AudioQueueRef) -> Option<u64> {
+    let (state, context) =
+        State::get_with_context(&mut env.framework_state, &mut env.openal_manager);
+    let host = state.audio_queues.get(&queue)?;
+    if !host.started {
+        return None;
+    }
+    let mut offset = 0;
+    if let Some(source) = host.al_source {
+        unsafe { context.GetSourcei(source, al::AL_SAMPLE_OFFSET, &mut offset) };
+    }
+    Some(host.frames_played + u64::try_from(offset).unwrap_or(0))
+}
+
 fn AudioQueueGetCurrentTime(
     env: &mut Environment,
     in_aq: AudioQueueRef,
@@ -1864,23 +1872,9 @@ fn AudioQueueGetCurrentTime(
 
     let host_time = crate::libc::mach::time::mach_absolute_time(env);
 
-    let (state, context) =
-        State::get_with_context(&mut env.framework_state, &mut env.openal_manager);
-    let host_object = state.audio_queues.get(&in_aq).unwrap();
-    if !host_object.started {
+    let Some(sample_time) = played_frames(env, in_aq) else {
         return kAudioQueueErr_InvalidRunState;
-    }
-
-    // Frames of the buffers already played, plus how far OpenAL is into the
-    // ones still queued.
-    let mut sample_time = host_object.frames_played;
-    if let Some(al_source) = host_object.al_source {
-        let mut offset = 0;
-        unsafe {
-            context.GetSourcei(al_source, al::AL_SAMPLE_OFFSET, &mut offset);
-        }
-        sample_time += u64::try_from(offset).unwrap_or(0);
-    }
+    };
 
     if !out_time_stamp.is_null() {
         env.mem.write(

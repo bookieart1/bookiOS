@@ -459,6 +459,21 @@ fn pthread_setcanceltype(env: &mut Environment, type_: i32, oldtype: MutPtr<i32>
     0
 }
 
+// Signal zero checks existence without delivering a signal to the target.
+fn pthread_kill(env: &mut Environment, thread: pthread_t, signal: i32) -> i32 {
+    let Some(id) = State::get(env).threads.get(&thread).map(|t| t.thread_id) else {
+        return ESRCH;
+    };
+    if !env.threads[id].is_alive() {
+        return ESRCH;
+    }
+    match signal {
+        0 => 0,
+        1..=31 => ENOTSUP,
+        _ => EINVAL,
+    }
+}
+
 fn pthread_cancel(env: &mut Environment, thread: pthread_t) -> i32 {
     let Some(thread_id) = State::get(env)
         .threads
@@ -595,6 +610,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(pthread_create(_, _, _, _)),
     export_c_func!(pthread_equal(_, _)),
     export_c_func!(pthread_self()),
+    export_c_func!(pthread_kill(_, _)),
     export_c_func!(pthread_join(_, _)),
     export_c_func!(pthread_exit(_)),
     export_c_func!(pthread_detach(_)),

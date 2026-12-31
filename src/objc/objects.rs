@@ -527,6 +527,7 @@ impl super::ObjC {
         let origin = entry.zero_refcount_origin.as_mut().unwrap();
         if origin.inside_dealloc || origin.returned.is_some() { return false; }
         origin.returned = Some(pair);
+        self.pooled_allocator = self.lookup_selector("allocWithZone:");
         true
     }
 
@@ -653,6 +654,31 @@ impl super::ObjC {
         }
         mem.free(object.cast());
     }
+}
+
+// The caller supplies a layout-compatible class. Preserve the object's
+// address, storage, ownership, and host payload when exchanging its isa.
+pub(super) fn object_setClass(env: &mut Environment, obj: id, class: Class) -> Class {
+    if obj == nil { return nil; }
+    let old = object_getClass(env, obj);
+    env.mem.write(obj, objc_object { isa: class });
+    old
+}
+
+#[test]
+fn exchange_class_preserves_object_and_returns_original() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let parent = env.objc.get_known_class("NSObject", &mut env.mem);
+    let name = env.mem.alloc_and_write_cstr(b"TemporarySubclass").cast_const();
+    let child = super::classes::objc_allocateClassPair(env, parent, name, 0);
+    super::classes::objc_registerClassPair(env, child);
+    let obj = env.objc.alloc_object(parent, Box::new(TrivialHostObject), &mut env.mem);
+    assert_eq!(object_setClass(env, nil, child), nil);
+    assert_eq!(object_setClass(env, obj, child), parent);
+    assert_eq!(object_getClass(env, obj), child);
+    assert_eq!(env.objc.refcount_for_diagnostics(obj), Some(1));
+    assert_eq!(object_setClass(env, obj, parent), child);
+    assert_eq!(object_getClass(env, obj), parent);
 }
 
 pub(super) fn object_getClass(env: &mut Environment, obj: id) -> Class {

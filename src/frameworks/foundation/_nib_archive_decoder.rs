@@ -168,8 +168,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     let Some(val) = get_value_to_decode_for_key(env, this, key) else {
         return nil;
     };
+    if matches!(val.value(), ValueVariant::Nil) {
+        return nil;
+    }
     let &ValueVariant::ObjectRef(idx) = val.value() else {
-        unreachable!()
+        panic!("Non-object archive value requested for {:?}", crate::frameworks::foundation::ns_string::to_rust_string(env, key))
     };
 
     let object = unarchive_obj(env, this, idx);

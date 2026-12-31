@@ -120,6 +120,16 @@ impl Bundle {
         self.plist["CFBundleIdentifier"].as_string().unwrap()
     }
 
+    /// An app may probe its own callback scheme before enabling its UI.
+    pub fn declares_url_scheme(&self, scheme: &str) -> bool {
+        !scheme.is_empty() && self.plist.get("CFBundleURLTypes")
+            .and_then(Value::as_array).into_iter().flatten()
+            .filter_map(Value::as_dictionary)
+            .filter_map(|item| item.get("CFBundleURLSchemes").and_then(Value::as_array))
+            .flatten().filter_map(Value::as_string)
+            .any(|name| name.eq_ignore_ascii_case(scheme))
+    }
+
     /// The bundle identifier when it is present and is a string.
     ///
     /// Diagnostic-only paths use this for fake test environments, whose
@@ -653,6 +663,19 @@ fn parse_strings(bytes: &[u8]) -> Option<Dictionary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_schemes_require_an_exact_bundle_declaration() {
+        let mut app = Bundle::new_fake_bundle();
+        assert!(!app.declares_url_scheme("example"));
+        let mut entry = Dictionary::new();
+        entry.insert("CFBundleURLSchemes".into(), Value::Array(vec![Value::String("Example".into())]));
+        app.plist.insert("CFBundleURLTypes".into(), Value::Array(vec![
+            Value::String("broken".into()), Value::Dictionary(entry)]));
+        assert!(app.declares_url_scheme("example"));
+        assert!(!app.declares_url_scheme("example2"));
+        assert!(!app.declares_url_scheme(""));
+    }
 
     #[test]
     fn phase23_launch_image_respects_extensions() {

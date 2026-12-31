@@ -42,6 +42,10 @@ fn usleep(env: &mut Environment, useconds: useconds_t) -> i32 {
     // TODO: handle errno properly
     set_errno(env, 0);
 
+    if useconds == 0 {
+        crate::frameworks::audio_toolbox::audio_unit::service_yielding_mixer(env);
+        set_errno(env, 0);
+    }
     env.sleep(Duration::from_micros(useconds.into()));
     0 // success
 }
@@ -74,8 +78,8 @@ fn getppid(_env: &mut Environment) -> pid_t {
     0
 }
 fn getgid(_env: &mut Environment) -> gid_t {
-    // Not a real value
-    0
+    // Simulate the mobile application group, independent of the host user.
+    501
 }
 
 fn isatty(env: &mut Environment, fd: FileDescriptor) -> i32 {
@@ -194,6 +198,13 @@ fn gethostname(env: &mut Environment, name: MutPtr<u8>, namelen: GuestUSize) -> 
     0 // Success
 }
 
+// Guest memory has no contiguous program break. Report allocation
+// failure so allocators can use anonymous mmap without overlapping our heap.
+fn sbrk(env: &mut Environment, _increment: GuestISize) -> crate::mem::MutVoidPtr {
+    set_errno(env, crate::libc::errno::ENOMEM);
+    crate::mem::MutVoidPtr::from_bits(u32::MAX)
+}
+
 fn getpagesize(_env: &mut Environment) -> i32 {
     PAGE_SIZE.try_into().unwrap()
 }
@@ -244,6 +255,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(unlink(_)),
     export_c_func!(rmdir(_)),
     export_c_func!(gethostname(_, _)),
+    export_c_func!(sbrk(GuestISize)),
     export_c_func!(getpagesize()),
     export_c_func!(getgid()),
     export_c_func!(readlink(_, _, _)),
@@ -255,6 +267,15 @@ pub const FUNCTIONS: FunctionExports = &[
 mod tests {
     use super::*;
     use crate::libc::errno::get_errno;
+
+    #[test]
+    fn absent_program_break_reports_failure() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        for delta in [0, 4096, -4096] {
+            assert_eq!(sbrk(&mut env, delta).to_bits(), u32::MAX);
+            assert_eq!(get_errno(&mut env), crate::libc::errno::ENOMEM);
+        }
+    }
 
     #[test]
     fn signal_zero_checks_the_synthetic_process_without_signalling() {

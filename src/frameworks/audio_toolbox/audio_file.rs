@@ -88,11 +88,26 @@ const kAudioFilePropertyPacketToFrame: AudioFilePropertyID = fourcc(b"pkfr");
 const kAudioFilePropertyFrameToPacket: AudioFilePropertyID = fourcc(b"frpk");
 
 pub fn AudioFileOpenURL(
+    env: &mut Environment, url: CFURLRef, permissions: AudioFilePermissions,
+    hint: AudioFileTypeID, out: MutPtr<AudioFileID>,
+) -> OSStatus {
+    open_url(env, url, permissions, hint, out, true)
+}
+
+pub fn open_for_playback(
+    env: &mut Environment, url: CFURLRef, permissions: AudioFilePermissions,
+    hint: AudioFileTypeID, out: MutPtr<AudioFileID>,
+) -> OSStatus {
+    open_url(env, url, permissions, hint, out, false)
+}
+
+fn open_url(
     env: &mut Environment,
     in_file_ref: CFURLRef,
     in_permissions: AudioFilePermissions,
     in_file_type_hint: AudioFileTypeID,
     out_audio_file: MutPtr<AudioFileID>,
+    native_packets: bool,
 ) -> OSStatus {
     return_if_null!(in_file_ref);
 
@@ -125,7 +140,8 @@ pub fn AudioFileOpenURL(
     let path = to_rust_path(env, in_file_ref);
     #[cfg(windows)]
     if crate::phase1::probe("audioFlow") { log!("audioFlow opening {path:?}"); }
-    let audio_file = match audio::AudioFile::open_for_packets(path.as_ref(), &env.fs) {
+    let open = if native_packets { audio::AudioFile::open_native_packets } else { audio::AudioFile::open_for_packets };
+    let audio_file = match open(path.as_ref(), &env.fs) {
         Ok(audio_file) => audio_file,
         Err(error) => {
             log!(
@@ -410,13 +426,10 @@ pub fn AudioFileGetProperty(
             env.mem.write(out_property_data.cast(), estimated_duration);
         }
         kAudioFilePropertyPacketTableInfo => {
-            // AudioFile has already decoded the source into complete PCM
-            // frames. It therefore has no encoder delay or trailing partial
-            // frame to report, but callers still expect this property after
-            // AudioFileGetPropertyInfo advertised it.
+            // Native fixed-size packets can contain trailing padding.
             let number_valid_frames = host_object
                 .audio_file
-                .packet_count()
+                .valid_frames()
                 .try_into()
                 .unwrap_or(i64::MAX);
             env.mem.write(
@@ -424,7 +437,9 @@ pub fn AudioFileGetProperty(
                 AudioFilePacketTableInfo {
                     number_valid_frames,
                     priming_frames: 0,
-                    remainder_frames: 0,
+                    remainder_frames: (host_object.audio_file.packet_count()
+                        * u64::from(host_object.audio_file.audio_description().frames_per_packet))
+                        .saturating_sub(host_object.audio_file.valid_frames()) as i32,
                 },
             );
         }

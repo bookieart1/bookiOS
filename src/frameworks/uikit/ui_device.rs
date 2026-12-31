@@ -115,6 +115,10 @@ pub const CONSTANTS: ConstantExports = &[
         HostConstant::NSString(UIDeviceOrientationDidChangeNotification),
     ),
     (
+        "_UIDeviceBatteryLevelDidChangeNotification",
+        HostConstant::NSString("UIDeviceBatteryLevelDidChangeNotification"),
+    ),
+    (
         "_UIDeviceBatteryStateDidChangeNotification",
         HostConstant::NSString(UIDeviceBatteryStateDidChangeNotification),
     ),

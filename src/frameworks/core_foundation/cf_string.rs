@@ -232,6 +232,37 @@ fn CFStringCreateMutableCopy(
     msg![env; the_string mutableCopy]
 }
 
+fn CFStringCreateWithBytesNoCopy(
+    env: &mut Environment,
+    allocator: CFAllocatorRef,
+    bytes: ConstPtr<u8>,
+    length: CFIndex,
+    encoding: CFStringEncoding,
+    external: bool,
+    deallocator: CFAllocatorRef,
+) -> CFStringRef {
+    let owned = deallocator == kCFAllocatorDefault || env.mem.read(deallocator).is_system_default();
+    if !owned && !env.mem.read(deallocator).is_null() { return nil; }
+    if length < 0 || (bytes.is_null() && length != 0) { return nil; }
+    let value = if length == 0 {
+        ns_string::from_rust_string(env, String::new())
+    } else {
+        CFStringCreateWithBytes(env, allocator, bytes, length, encoding, external)
+    };
+    if owned && !bytes.is_null() && value != nil { env.mem.free(bytes.cast_mut().cast()); }
+    value
+}
+
+fn CFStringAppendCharacters(env: &mut Environment, string: CFMutableStringRef, chars: ConstPtr<u16>, length: CFIndex) {
+    if length <= 0 { return; }
+    let Some(size) = length.checked_mul(2) else { return; };
+    let part = CFStringCreateWithBytes(env, kCFAllocatorDefault, chars.cast(), size, kCFStringEncodingUTF16LE, false);
+    if part != nil {
+        CFStringAppend(env, string, part);
+        crate::objc::release(env, part);
+    }
+}
+
 fn CFStringCreateWithBytes(
     env: &mut Environment,
     allocator: CFAllocatorRef,
@@ -320,6 +351,24 @@ fn CFStringCreateWithBytes(
                                            encoding:encoding];
     env.mem.free(copied.cast());
     result
+}
+
+fn CFStringCreateWithCharacters(
+    env: &mut Environment,
+    allocator: CFAllocatorRef,
+    characters: ConstPtr<u16>,
+    length: CFIndex,
+) -> CFStringRef {
+    if length < 0 || (length > 0 && characters.is_null())
+        || (allocator != kCFAllocatorDefault && !env.mem.read(allocator).is_system_default())
+    {
+        return nil;
+    }
+    let string: id = msg_class![env; NSString alloc];
+    if length == 0 {
+        return msg![env; string init];
+    }
+    msg![env; string initWithCharacters:characters length:(length as u32)]
 }
 
 fn CFStringCreateWithCString(
@@ -487,6 +536,28 @@ fn CFStringGetBytes(
     max_buf_len: CFIndex,
     used_buf_len: MutPtr<CFIndex>,
 ) -> CFIndex {
+    if encoding == kCFStringEncodingUTF8 {
+        let text = ns_string::to_rust_string(env, string);
+        let units = text.encode_utf16().skip(range.location as usize).take(range.length as usize);
+        let mut bytes: CFIndex = 0;
+        let mut consumed: CFIndex = 0;
+        for scalar in char::decode_utf16(units) {
+            let mut tmp = [0; 4];
+            let (chunk, width) = match scalar {
+                Ok(ch) => (ch.encode_utf8(&mut tmp).as_bytes(), ch.len_utf16() as CFIndex),
+                Err(_) if loss_byte != 0 => (std::slice::from_ref(&loss_byte), 1),
+                Err(_) => break,
+            };
+            if !buffer.is_null() {
+                if max_buf_len.saturating_sub(bytes) < chunk.len() as CFIndex { break; }
+                env.mem.bytes_at_mut(buffer + bytes as u32, chunk.len() as u32).copy_from_slice(chunk);
+            }
+            bytes += chunk.len() as CFIndex;
+            consumed += width;
+        }
+        if !used_buf_len.is_null() { env.mem.write(used_buf_len, bytes); }
+        return consumed;
+    }
     if !is_external && matches!(encoding,
         kCFStringEncodingUTF32 | kCFStringEncodingUTF32LE | kCFStringEncodingUTF32BE)
     {
@@ -712,11 +783,35 @@ fn CFStringNormalize(
     assert!(str.is_ascii()); // TODO
 }
 
+fn CFCharacterSetGetPredefined(env: &mut Environment, kind: i32) -> id {
+    crate::frameworks::foundation::ns_character_set::predefined(env, kind)
+}
+
+fn CFCharacterSetIsCharacterMember(env: &mut Environment, set: id, unit: unichar) -> bool {
+    msg![env; set characterIsMember:unit]
+}
+
+#[test]
+fn predefined_sets_are_shared_and_distinguish_symbols_from_punctuation() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    for (kind, yes, no) in [(6, '\u{e9}', '\u{c9}'), (7, '\u{c9}', '\u{e9}'), (4, '\u{663}', 'x'),
+                            (11, '!', '+'), (11, '\u{3002}', '9'), (3, '\n', 'A')] {
+        let set = CFCharacterSetGetPredefined(env, kind);
+        assert_eq!(CFCharacterSetGetPredefined(env, kind), set);
+        assert!(CFCharacterSetIsCharacterMember(env, set, yes as u16));
+        assert!(!CFCharacterSetIsCharacterMember(env, set, no as u16));
+    }
+}
+
 pub const FUNCTIONS: FunctionExports = &[
+    export_c_func!(CFCharacterSetGetPredefined(_)),
+    export_c_func!(CFCharacterSetIsCharacterMember(_, _)),
     export_c_func!(CFStringGetTypeID()),
     export_c_func!(CFStringGetSystemEncoding()),
     export_c_func!(CFStringGetMaximumSizeForEncoding(_, _)),
     export_c_func!(CFStringAppend(_, _)),
+    export_c_func!(CFStringAppendCharacters(_, _, _)),
+    export_c_func!(CFStringCreateWithBytesNoCopy(_, _, _, _, _, _)),
     export_c_func!(CFStringAppendCString(_, _, _)),
     export_c_func!(CFStringAppendFormat(_, _, _, _)),
     export_c_func!(CFStringConvertEncodingToNSStringEncoding(_)),
@@ -727,6 +822,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFStringCreateMutable(_, _)),
     export_c_func!(CFStringCreateMutableCopy(_, _, _)),
     export_c_func!(CFStringCreateWithBytes(_, _, _, _, _)),
+    export_c_func!(CFStringCreateWithCharacters(_, _, _)),
     export_c_func!(CFStringCreateWithCString(_, _, _)),
     export_c_func!(CFStringCreateWithCStringNoCopy(_, _, _, _)),
     export_c_func!(CFStringCreateWithFormat(_, _, _, _)),
@@ -763,6 +859,24 @@ mod tests {
     use crate::frameworks::foundation::ns_string::{from_rust_string, to_rust_string};
     use crate::mem::Ptr;
     use crate::objc::{id, release};
+
+    #[test]
+    fn copied_characters_use_utf16_length_and_own_their_bytes() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        // Nested initWithBytes:length:encoding: passes its fifth ARM argument on the stack.
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let data = env.mem.alloc(8).cast::<u16>();
+        for (i, ch) in [65u16, 0, 0xd83d, 0xdc3b].into_iter().enumerate() {
+            env.mem.write(data + i as u32, ch);
+        }
+        let value = CFStringCreateWithCharacters(env, kCFAllocatorDefault, data.cast_const(), 4);
+        env.mem.write(data, 0u16);
+        env.mem.free(data.cast_void());
+        assert_eq!(to_rust_string(env, value), "A\0\u{1f43b}");
+        release(env, value);
+        env.mem.free(stack);
+    }
 
     #[test]
     fn phase28_lowercase_updates_the_bridged_mutable_value() {
@@ -802,6 +916,11 @@ mod tests {
         let text = from_rust_string(env, "xA\u{1f43b}Z".to_owned());
         let out = env.mem.alloc(16).cast::<u8>();
         let used = env.mem.alloc(4).cast::<CFIndex>();
+        for (limit, expected, bytes) in [(4, 1, 1), (5, 3, 5), (6, 4, 6)] {
+            let n = CFStringGetBytes(env, text, CFRange { location: 1, length: 4 },
+                kCFStringEncodingUTF8, b'?', false, out, limit, used);
+            assert_eq!((n, env.mem.read(used)), (expected, bytes));
+        }
         for (limit, expected, nbytes) in [(0, 0, 0), (3, 0, 0), (7, 1, 4), (8, 3, 8), (15, 4, 12)] {
             env.mem.bytes_at_mut(out, 16).fill(0xcd);
             let n = CFStringGetBytes(env, text, CFRange { location: 1, length: 4 },

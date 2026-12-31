@@ -18,6 +18,32 @@ use crate::objc::{
 /// The layer animation key for `startAnimating`.
 const ANIMATION_KEY: &str = "contents";
 
+fn image_gravity(mode: NSInteger) -> &'static str {
+    match mode {
+        1 => "resizeAspect",
+        2 => "resizeAspectFill",
+        4 => "center",
+        5 => "top",
+        6 => "bottom",
+        7 => "left",
+        8 => "right",
+        9 => "topLeft",
+        10 => "topRight",
+        11 => "bottomLeft",
+        12 => "bottomRight",
+        _ => "resize",
+    }
+}
+
+#[test]
+fn image_layout_distinguishes_fitting_from_stretching() {
+    assert_eq!(image_gravity(0), "resize");
+    assert_eq!(image_gravity(1), "resizeAspect");
+    assert_eq!(image_gravity(2), "resizeAspectFill");
+    assert_eq!(image_gravity(4), "center");
+    assert_eq!(image_gravity(11), "bottomLeft");
+}
+
 #[derive(Default)]
 struct UIImageViewHostObject {
     superclass: super::UIViewHostObject,
@@ -93,12 +119,27 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithCoder:(id)coder {
     let this: id = msg_super![env; this initWithCoder:coder];
 
+    let mode_key = get_static_str(env, "UIContentMode");
+    if msg![env; coder containsValueForKey:mode_key] {
+        let mode: NSInteger = msg![env; coder decodeIntegerForKey:mode_key];
+        if (0..=12).contains(&mode) {
+            () = msg![env; this setContentMode:mode];
+        }
+    }
+
     let key_ns_string = get_static_str(env, "UIImage");
     let image: id = msg![env; coder decodeObjectForKey:key_ns_string];
 
     () = msg![env; this setImage:image];
 
     this
+}
+
+- (())setContentMode:(NSInteger)mode {
+    () = msg_super![env; this setContentMode:mode];
+    let layer: id = msg![env; this layer];
+    let gravity = get_static_str(env, image_gravity(mode));
+    () = msg![env; layer setContentsGravity:gravity];
 }
 
 - (id)initWithImage:(id)image { // UIImage*

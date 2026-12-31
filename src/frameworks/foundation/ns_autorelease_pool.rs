@@ -140,6 +140,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 };
 
+#[cfg(windows)]
+pub(crate) fn trace_snapshot(env: &mut Environment, array: id) {
+    let stack = ThreadLocalState::get(env).pool_stack.clone();
+    echo!("snapshot32 {array:?} thread={} stack={stack:?}", env.current_thread);
+}
+
 #[cfg(test)]
 pub(crate) fn phase1_depth(env: &mut Environment)->usize {
     ThreadLocalState::get(env).pool_stack.as_ref().map_or(0,Vec::len)
@@ -149,6 +155,10 @@ pub(crate) fn phase1_depth(env: &mut Environment)->usize {
 /// A director may leave its own pool active until its first animation tick.
 /// Move only the synthetic scope to the top before draining it.
 pub(crate) fn drain_launch_scope(env: &mut Environment, pool: id) {
+    #[cfg(windows)]
+    if env.options.display_trace && crate::phase1::automated() {
+        echo!("snapshot32 draining launch {pool:?}");
+    }
     let pools = ThreadLocalState::get(env).pool_stack.as_mut().unwrap();
     let index = pools.iter().rposition(|p| *p == pool).unwrap();
     pools[index..].rotate_left(1);

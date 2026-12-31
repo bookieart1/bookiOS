@@ -31,6 +31,7 @@ pub enum AudioFileOpenError {
 
 #[derive(Debug)]
 pub enum AudioFormat {
+    AppleIma4,
     LinearPcm {
         is_float: bool,
         is_little_endian: bool,
@@ -75,6 +76,7 @@ pub struct AudioDescription {
 /// The inner file, and the file type as a FourCC (`AudioFileTypeID`), if known.
 pub struct AudioFile(AudioFileInner, Option<[u8; 4]>);
 enum AudioFileInner {
+    Ima4 { data: Vec<u8>, rate: f64, channels: u32, valid: u64 },
     Wave { spec: hound::WavSpec, data: Vec<u8>, start: usize },
     Symphonia(symphonia_formats::SymphoniaDecodedToPcm),
     PendingMusic { stream: Box<MusicStream>, info: MusicInfo },
@@ -658,6 +660,59 @@ impl AudioFile {
         Self::open_inner(path, fs, true)
     }
 
+    // Direct AudioFile clients can supply their own IMA decoder. Preserve
+    // the encoded packet boundaries, including the final padding packet.
+    pub fn open_native_packets(path: &GuestPath, fs: &Fs) -> Result<Self, AudioFileOpenError> {
+        let bytes = fs.read(path).map_err(|_| AudioFileOpenError::FileReadError)?;
+        if let Some(inner) = Self::ima_packets(&bytes) {
+            return Ok(Self(inner, Some(*b"caff")));
+        }
+        Self::from_packet_source(bytes)
+    }
+
+    fn ima_packets(bytes: &[u8]) -> Option<AudioFileInner> {
+        if bytes.get(..8)? != b"caff\0\x01\0\0" || bytes.get(28..32)? != b"ima4" { return None; }
+        let mut rest = &bytes[8..];
+        let (mut desc, mut payload, mut table) = (None, None, None);
+        while !rest.is_empty() {
+            let len = usize::try_from(u64::from_be_bytes(rest.get(4..12)?.try_into().ok()?)).ok()?;
+            let chunk = rest.get(12..)?.get(..len)?;
+            match &rest[..4] {
+                b"desc" => { if desc.replace(chunk).is_some() { return None; } }
+                b"data" => { if payload.replace(chunk.get(4..)?).is_some() { return None; } }
+                b"pakt" => { if table.replace(chunk).is_some() { return None; } }
+                _ => {}
+            }
+            rest = &rest[12+len..];
+        }
+        let d = desc?;
+        if d.len()!=32 || &d[8..12]!=b"ima4" { return None; }
+        let rate = f64::from_be_bytes(d[..8].try_into().ok()?);
+        let channels = u32::from_be_bytes(d[24..28].try_into().ok()?);
+        if !matches!(channels, 1|2) || !(1.0..=384000.0).contains(&rate)
+            || d[12..16]!=[0;4] || d[16..20]!=(34*channels).to_be_bytes()
+            || d[20..24]!=64u32.to_be_bytes() || d[28..]!=[0;4] { return None; }
+        let data = payload?;
+        let size = 34*channels as usize;
+        if data.is_empty() || data.len()%size != 0 { return None; }
+        let frames = (data.len()/size) as u64 * 64;
+        let valid = if let Some(t) = table {
+            if t.len()!=24 || t[16..20]!=[0;4] { return None; }
+            let n = u64::from_be_bytes(t[8..16].try_into().ok()?);
+            let tail = u32::from_be_bytes(t[20..24].try_into().ok()?);
+            if n.checked_add(u64::from(tail))? != frames { return None; }
+            n
+        } else { frames };
+        Some(AudioFileInner::Ima4 { data:data.to_vec(), rate, channels, valid })
+    }
+
+    pub fn valid_frames(&self) -> u64 {
+        match self.0 {
+            AudioFileInner::Ima4 { valid, .. } => valid,
+            _ => self.packet_count(),
+        }
+    }
+
     pub fn from_packet_source(bytes: Vec<u8>) -> Result<Self, AudioFileOpenError> {
         if let Some((info, mut stream)) = pending_caf(&bytes).or_else(|| pending_mp3(&bytes)) {
             let file_type = if info.format == CompressedFormat::Aac { Some(*b"caff") } else { sniff_file_type(&bytes) };
@@ -751,6 +806,10 @@ impl AudioFile {
 
     pub fn audio_description(&self) -> AudioDescription {
         match self.0 {
+            AudioFileInner::Ima4 { rate, channels, .. } => AudioDescription {
+                sample_rate: rate, format: AudioFormat::AppleIma4, bytes_per_packet: 34*channels,
+                frames_per_packet: 64, channels_per_frame: channels, bits_per_channel: 0,
+            },
             AudioFileInner::PendingMusic { info, .. } => AudioDescription {
                 sample_rate: info.rate.into(),
                 format: AudioFormat::LinearPcm { is_float: false, is_little_endian: true },
@@ -810,6 +869,7 @@ impl AudioFile {
         match self.0 {
             AudioFileInner::PendingMusic { info, .. } => Some(info.format),
             AudioFileInner::Wave { .. } => None,
+            AudioFileInner::Ima4 { .. } => None,
             AudioFileInner::Symphonia(ref pcm) => pcm.compressed_format,
         }
     }
@@ -862,6 +922,7 @@ impl AudioFile {
     pub fn byte_count(&self) -> u64 {
         match self.0 {
             AudioFileInner::PendingMusic { info, .. } => info.pcm_bytes,
+            AudioFileInner::Ima4 { ref data, .. } => data.len() as u64,
             AudioFileInner::Wave { ref data, start, .. } => (data.len() - start) as u64,
             AudioFileInner::Symphonia(symphonia_formats::SymphoniaDecodedToPcm {
                 ref bytes,
@@ -874,6 +935,7 @@ impl AudioFile {
         match self.0 {
             AudioFileInner::PendingMusic { .. }
             | AudioFileInner::Wave { .. }
+            | AudioFileInner::Ima4 { .. }
             | AudioFileInner::Symphonia(symphonia_formats::SymphoniaDecodedToPcm { .. }) => {
                 // never variable-size
                 self.byte_count() / u64::from(self.packet_size_fixed())
@@ -906,6 +968,7 @@ impl AudioFile {
                 stream.pcm.as_slice()
             }
             AudioFileInner::Wave { data, start, .. } => &data[*start..],
+            AudioFileInner::Ima4 { data, .. } => data.as_slice(),
             AudioFileInner::Symphonia(pcm) => pcm.bytes.as_slice(),
         };
         if offset >= bytes.len() as u64 {
@@ -933,6 +996,29 @@ impl AudioFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_ima_packet_reads_preserve_stride_and_tail() {
+        let mut bytes = b"caff\0\x01\0\0desc".to_vec();
+        bytes.extend(32u64.to_be_bytes());
+        bytes.extend(22050f64.to_be_bytes());
+        bytes.extend(b"ima4");
+        for v in [0u32,34,64,1,0] { bytes.extend(v.to_be_bytes()); }
+        bytes.extend(b"pakt");
+        for v in [24u64,0,123,5] { bytes.extend(v.to_be_bytes()); }
+        bytes.extend(b"data");
+        bytes.extend(72u64.to_be_bytes());
+        bytes.extend([0;4]);
+        bytes.extend(0u8..68);
+        let mut audio = AudioFile(AudioFile::ima_packets(&bytes).unwrap(),Some(*b"caff"));
+        assert_eq!(audio.packet_count(),2);
+        assert_eq!(audio.valid_frames(),123);
+        let mut buf = [0;40];
+        assert_eq!(audio.read_bytes(34,&mut buf),Ok(34));
+        assert_eq!((buf[0],buf[33],buf[34]),(34,67,0));
+        bytes.pop();
+        assert!(AudioFile::ima_packets(&bytes).is_none());
+    }
 
     #[cfg(windows)]
     #[test]

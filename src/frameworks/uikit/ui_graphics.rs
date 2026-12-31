@@ -365,6 +365,10 @@ fn phase28_fit_width_measure_draw_and_clip() {
     let wide: CGSize = msg![env; label sizeWithFont:font minFontSize:9.0f32
         actualFontSize:absent forWidth:300.0f32 lineBreakMode:mode];
     assert!(wide.width == normal.width);
+    let full: CGSize = msg![env; label sizeWithFont:font forWidth:300.0f32 lineBreakMode:mode];
+    assert_eq!(full, normal);
+    let short: CGSize = msg![env; label sizeWithFont:font forWidth:39.0f32 lineBreakMode:mode];
+    assert!(short.width > 0.0 && short.width <= 39.0 && short.height == normal.height);
     let width = 39.0f32;
     let measured: CGSize = msg![env; label sizeWithFont:font minFontSize:12.0f32
         actualFontSize:actual forWidth:width lineBreakMode:mode];
@@ -418,5 +422,26 @@ fn phase28_fit_width_measure_draw_and_clip() {
     env.mem.free(actual.cast());
     release(env, label);
     release(env, pool);
+    env.mem.free(stack);
+}
+
+#[test]
+fn empty_ui_image_has_no_extent_or_pixels() {
+    use crate::objc::{msg, release};
+    use crate::frameworks::core_graphics::{CGPoint, CGRect};
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(4096);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 4096;
+    let empty: id = msg_class![env; UIImage new];
+    let size: CGSize = msg![env; empty size];
+    assert_eq!(size, CGSize::default());
+    let rect = CGRect { origin: CGPoint::default(), size: CGSize { width: 20., height: 10. } };
+    UIGraphicsBeginImageContext(env, rect.size);
+    () = msg![env; empty drawInRect:rect];
+    () = msg![env; empty drawAtPoint:(rect.origin)];
+    () = msg![env; empty drawAsPatternInRect:rect];
+    UIGraphicsEndImageContext(env);
+    release(env, empty);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
     env.mem.free(stack);
 }

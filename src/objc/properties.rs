@@ -53,6 +53,21 @@ pub(super) struct ivar_t {
 }
 unsafe impl SafeRead for ivar_t {}
 
+impl IVar {
+    pub(super) fn dynamic(mem: &mut Mem, name: &str, type_: String, position: u32, alignment: u32, size: u32) -> Self {
+        let offset = mem.alloc_and_write(position).cast_const();
+        let record = ivar_t {
+            offset,
+            name: mem.alloc_and_write_cstr(name.as_bytes()).cast_const(),
+            type_: mem.alloc_and_write_cstr(type_.as_bytes()).cast_const(),
+            alignment,
+            size,
+        };
+        let handle = mem.alloc_and_write(record).cast_const();
+        Self { type_, offset, alignment, handle }
+    }
+}
+
 impl ClassHostObject {
     pub(super) fn add_ivars_from_bin(&mut self, ivar_list_ptr: ConstPtr<ivar_list_t>, mem: &Mem) {
         let ivar_list_t { entsize, count } = mem.read(ivar_list_ptr);

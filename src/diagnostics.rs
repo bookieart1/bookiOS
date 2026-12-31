@@ -2373,6 +2373,16 @@ impl Environment {
         after: u32,
     ) {
         let address = object.to_bits();
+        #[cfg(windows)]
+        if self.options.display_trace && crate::phase1::automated()
+            && crate::frameworks::uikit::ui_view::ui_window::is_tracked_window(self, object)
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static EVENTS: AtomicUsize = AtomicUsize::new(0);
+            if EVENTS.fetch_add(1, Ordering::Relaxed) < 128 {
+                echo!("window32 {object:?} {action} {before}->{after} pc={:#x} lr={:#x}", self.cpu.regs()[15], self.cpu.regs()[14]);
+            }
+        }
         if let Some(history) = &mut self.mem.object_history {
             history.event(address, action, before, after);
         }

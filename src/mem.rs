@@ -738,7 +738,10 @@ impl Mem {
             history.event(alloc.base, "heap-address-reused", 0, size);
         }
 
-        if !self.zero_memory_on_free && alloc.size.get() <= HeapAllocator::HEAP_ALLOCATION_THRESHOLD
+        // A recycled chunk can include a raw C allocation that was returned
+        // without scrubbing. Clear all rounded capacity before exposing it,
+        // including when the allocator has split or merged adjacent chunks.
+        if alloc.size.get() <= HeapAllocator::HEAP_ALLOCATION_THRESHOLD
         {
             // malloc_size exposes the whole rounded allocation to the guest.
             self.bytes_at_mut(ptr.cast(), alloc.size.get()).fill(0);
@@ -799,6 +802,10 @@ impl Mem {
         self.malloc_size_in_heap(None, ptr)
     }
 
+    pub(crate) fn live_heap_size(&self, address: u32) -> Option<u32> {
+        self.heap_allocator.as_ref()?.live_size(address)
+    }
+
     /// Get size of allocation at `ptr` in `heap`.
     pub fn malloc_size_in_heap(
         &mut self,
@@ -847,7 +854,20 @@ impl Mem {
 
     /// Free an allocation made with one of the `alloc` methods in `heap`.
     pub fn free_in_heap(&mut self, heap: Option<&mut HeapAllocator>, ptr: MutVoidPtr) {
+        self.release_chunk(heap, ptr, self.zero_memory_on_free);
+    }
+
+    /// Raw guest free has no promise of immediate scrubbing. Retire the
+    /// allocation now but leave the bytes until reuse. Host objects and VM
+    /// mappings still follow their existing teardown and clearing rules.
+    pub(crate) fn free_guest_raw(&mut self, ptr: MutVoidPtr) {
+        self.release_chunk(None, ptr, false);
+    }
+
+    fn release_chunk(&mut self, heap: Option<&mut HeapAllocator>, ptr: MutVoidPtr, scrub: bool) {
         let (vm, heap) = self.allocators_mut(heap);
+        // valloc can return even a single page directly to the VM allocator.
+        let clear = scrub || heap.is_external(ptr.to_bits());
         let size = heap.free(vm, ptr.to_bits());
         if !self.direct_blocks.is_empty() {
             self.direct_blocks.remove(&ptr.to_bits());
@@ -858,11 +878,7 @@ impl Mem {
             history.event(ptr.to_bits(), "heap-free-completed", 0, size);
         }
 
-        if size > HeapAllocator::HEAP_ALLOCATION_THRESHOLD {
-            // VM allocations are always 0 initialized.
-            // TODO: Can this be done with vm_advise/equivalents
-            self.bytes_at_mut(ptr.cast(), size).fill(0);
-        } else if self.zero_memory_on_free {
+        if clear {
             self.bytes_at_mut(ptr.cast(), size).fill(0);
         }
 
@@ -961,6 +977,34 @@ impl Mem {
 #[cfg(test)]
 mod diagnostic_write_tests {
     use super::*;
+
+    #[test]
+    fn raw_guest_free_scrubs_even_small_vm_backed_pages() {
+        let mut mem = Mem::new();
+        let p = mem.valloc(1);
+        mem.bytes_at_mut(p.cast(), PAGE_SIZE).fill(0xab);
+        mem.free_guest_raw(p);
+        assert!(mem.bytes_at_mut(p.cast(), PAGE_SIZE).iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn raw_guest_free_retires_node_and_scrubs_split_reuse() {
+        let mut mem = Mem::new();
+        let p = mem.alloc(61);
+        let size = mem.malloc_size(p.cast_const());
+        mem.bytes_at_mut(p.cast(), size).fill(0xab);
+        mem.free_guest_raw(p);
+        assert_eq!(mem.live_heap_size(p.to_bits()), None);
+        assert_eq!(mem.bytes_at_mut(p.cast(), 4), &[0xab; 4]);
+        let a = mem.alloc(13);
+        let b = mem.alloc(31);
+        assert_eq!(a, p);
+        for q in [a, b] {
+            let capacity = mem.malloc_size(q.cast_const());
+            assert!(mem.bytes_at_mut(q.cast(), capacity).iter().all(|&v| v == 0));
+            mem.free(q);
+        }
+    }
 
     #[test]
     fn phase28_heap_clear_timing_keeps_reused_capacity_clean() {
