@@ -76,7 +76,9 @@ impl Default for CFRunLoopSourceHostObject {
 fn supported_mode(env: &mut Environment, mode: CFRunLoopMode) -> bool {
     let default_mode = ns_string::get_static_str(env, kCFRunLoopDefaultMode);
     let common_modes = ns_string::get_static_str(env, kCFRunLoopCommonModes);
+    let tracking = ns_string::get_static_str(env, crate::frameworks::uikit::ui_application::UITrackingRunLoopMode);
     msg![env; mode isEqualToString:default_mode] || msg![env; mode isEqualToString:common_modes]
+        || msg![env; mode isEqualToString:tracking]
 }
 
 fn source_has_membership(
@@ -218,13 +220,17 @@ fn CFRunLoopRemoveSource(
             host.memberships.iter().any(|&(candidate, _)| candidate == run_loop),
         )
     };
+    // Detach the old registration before user code can install another.
+    // Keep the context alive even when the loop held the last reference.
+    retain(env, source);
+    if !still_on_run_loop {
+        remove_source(env, run_loop, source);
+    }
     if !cancel.to_ptr().is_null() {
         let _: () = cancel.call_from_host(env, (info, run_loop, removed_mode));
     }
     release(env, removed_mode);
-    if !still_on_run_loop {
-        remove_source(env, run_loop, source);
-    }
+    release(env, source);
 }
 
 fn CFRunLoopSourceSignal(env: &mut Environment, source: CFRunLoopSourceRef) {
@@ -272,7 +278,27 @@ fn CFRunLoopSourceInvalidate(env: &mut Environment, source: CFRunLoopSourceRef) 
     release(env, source);
 }
 
-pub(crate) fn handle_source(env: &mut Environment, source: CFRunLoopSourceRef) {
+pub(crate) fn active_source(env: &mut Environment, source: CFRunLoopSourceRef,
+                            run_loop: id, tracking: bool, private: Option<id>) -> bool {
+    if let Some(mode) = private { return source_has_membership(env, source, run_loop, mode); }
+    let key = if tracking {
+        crate::frameworks::uikit::ui_application::UITrackingRunLoopMode
+    } else {
+        kCFRunLoopDefaultMode
+    };
+    let mode = ns_string::get_static_str(env, key);
+    if source_has_membership(env, source, run_loop, mode) { return true; }
+    if tracking && env.current_thread != 0 { return false; }
+    let common = ns_string::get_static_str(env, kCFRunLoopCommonModes);
+    source_has_membership(env, source, run_loop, common)
+}
+
+pub(crate) fn handle_source(env: &mut Environment, source: CFRunLoopSourceRef,
+                            run_loop: id, tracking: bool, private: Option<id>) -> bool {
+    if !env.objc.borrow::<CFRunLoopSourceHostObject>(source).signaled
+        || !active_source(env, source, run_loop, tracking, private) {
+        return false;
+    }
     let callback = {
         let host = env.objc.borrow_mut::<CFRunLoopSourceHostObject>(source);
         if !host.valid || !std::mem::take(&mut host.signaled) || host.perform.to_ptr().is_null() {
@@ -283,7 +309,9 @@ pub(crate) fn handle_source(env: &mut Environment, source: CFRunLoopSourceRef) {
     };
     if let Some((perform, info)) = callback {
         let _: () = perform.call_from_host(env, (info,));
+        return true;
     }
+    false
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -367,31 +395,20 @@ fn CFRunLoopRunInMode(
     env: &mut Environment,
     mode: CFRunLoopMode,
     seconds: CFTimeInterval,
-    _return_something: bool,
+    return_after_source: bool,
 ) -> i32 {
     let default_mode = ns_string::get_static_str(env, kCFRunLoopDefaultMode);
     let common_modes = ns_string::get_static_str(env, kCFRunLoopCommonModes);
     let tracking_mode = ns_string::get_static_str(env, crate::frameworks::uikit::ui_application::UITrackingRunLoopMode);
     let tracking: bool = msg![env; mode isEqualToString:tracking_mode];
-    assert!(
-        tracking || msg![env; mode isEqualToString:default_mode]
-            || msg![env; mode isEqualToString:common_modes]
-    );
+    let private = !tracking && !msg![env; mode isEqualToString:default_mode]
+        && !msg![env; mode isEqualToString:common_modes];
     let current_run_loop = CFRunLoopGetCurrent(env);
-    if seconds <= 0.0 || seconds.is_nan() {
-        run_with_timer_mode(env, current_run_loop, true, None, tracking);
-    } else {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
-        let limit = run_loop_deadline(now, seconds);
-        if seconds >= f64::MAX {
-            log_dbg!("CFRunLoopRunInMode long wait on thread {}", env.current_thread);
-        }
-        run_with_timer_mode(env, current_run_loop, false, Some(limit), tracking);
-    }
-    1 // kCFRunLoopRunFinished
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let limit = run_loop_deadline(now, seconds);
+    run_with_timer_mode(env, current_run_loop, false, Some(limit), tracking, Some(return_after_source), private.then_some(mode))
+
 }
 
 pub const kCFRunLoopCommonModes: &str = "kCFRunLoopCommonModes";
@@ -456,7 +473,9 @@ mod tests {
         CFRunLoopAddSource(&mut env, run_loop, source, mode);
         assert!(CFRunLoopContainsSource(&mut env, run_loop, source, mode));
         CFRunLoopSourceSignal(&mut env, source);
-        handle_source(&mut env, source);
+        assert!(!handle_source(&mut env, source, run_loop, true, None));
+        assert!(env.objc.borrow::<CFRunLoopSourceHostObject>(source).signaled);
+        assert!(!handle_source(&mut env, source, run_loop, false, None));
         assert!(!env.objc.borrow::<CFRunLoopSourceHostObject>(source).signaled);
 
         CFRunLoopSourceInvalidate(&mut env, source);

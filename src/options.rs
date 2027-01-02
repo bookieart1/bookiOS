@@ -143,6 +143,9 @@ pub struct Options {
     /// Treat a missing argument to plain compare: as unequal.
     pub compare_missing_string: bool,
     pub test_mutable_split: bool,
+    /// Expose programmable rendering. Enabled on both platforms by default.
+    pub test_es2: bool,
+    pub native_es2: bool,
     #[cfg(windows)]
     pub test_palette: bool,
     pub test_wrapper_detach: bool,
@@ -219,6 +222,8 @@ impl Options {
     pub(crate) fn resolved_summary(&self) -> String {
         #[cfg(windows)]
         let trials = [
+            ("desktop_es2", self.test_es2 && !self.native_es2),
+            ("es1_only", !self.test_es2),
             ("test_palette", self.test_palette),
             ("test_nav_art", self.test_nav_art),
             ("test_zero_width", self.test_zero_width),
@@ -241,8 +246,9 @@ impl Options {
         #[cfg(not(windows))]
         let trials = String::new();
         format!(
-            "device={:?} orientation={:?} defaults={} social={} fps={:?} campaign={} diagnostics={} memory={} navigation={} geometry={} align={} swapped={} landscape={} indexed={} fit={} flexible={} stable={} gl_ignore={} clear_stack={:?} renderer_request={} locale_override={} tilt={},{},{},{} controls={},{},{},{},{},{} desktop_trials={}",
+            "device={:?} orientation={:?} es2={} defaults={} social={} fps={:?} campaign={} diagnostics={} memory={} navigation={} geometry={} align={} swapped={} landscape={} indexed={} fit={} flexible={} stable={} gl_ignore={} clear_stack={:?} renderer_request={} locale_override={} tilt={},{},{},{} controls={},{},{},{},{},{} desktop_trials={}",
             self.device_family, self.initial_orientation,
+            if self.native_es2 { "native" } else if self.test_es2 { "desktop" } else { "off" },
             self.user_defaults_compatibility_profile.as_str(),
             self.openfeint_compatibility_profile.as_str(), self.fps_limit,
             self.diagnostic_campaign.as_str(), self.diagnostics,
@@ -354,6 +360,8 @@ impl Default for Options {
             navigation_back_control: true,
             compare_missing_string: true,
             test_mutable_split: false,
+            test_es2: true,
+            native_es2: true,
             #[cfg(windows)]
             test_palette: false,
             test_wrapper_detach: false,
@@ -567,6 +575,29 @@ impl Options {
         #[cfg(windows)]
         if arg == "--test-omit-controller" {
             self.test_omit_controller = true;
+            return Ok(true);
+        }
+        if arg == "--disable-opengl-es2" {
+            self.test_es2 = false;
+            self.native_es2 = false;
+            return Ok(true);
+        }
+        if arg == "--test-native-es2" {
+            self.test_es2 = true;
+            self.native_es2 = true;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--test-es1-only" {
+            // Windows regression comparison only. Never exposed in phone settings.
+            self.test_es2 = false;
+            self.native_es2 = false;
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if arg == "--test-es2" {
+            self.test_es2 = true;
+            self.native_es2 = false;
             return Ok(true);
         }
         #[cfg(windows)]
@@ -934,6 +965,25 @@ fn parse_dump_options(options: &str) -> Result<DumpingOptions, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_es2_is_the_shared_default() {
+        let opts = Options::default();
+        assert!(opts.test_es2 && opts.native_es2);
+        assert!(opts.resolved_summary().contains(" es2=native "));
+        #[cfg(windows)]
+        {
+            let mut opts = opts;
+            for (arg, enabled, native) in [
+                ("--test-es2", true, false),
+                ("--test-es1-only", false, false),
+                ("--test-native-es2", true, true),
+            ] {
+                assert_eq!(opts.parse_argument(arg), Ok(true));
+                assert_eq!((opts.test_es2, opts.native_es2), (enabled, native));
+            }
+        }
+    }
 
     #[test]
     fn options_diagnostic_levels_reset_independently_of_explicit_recording() {

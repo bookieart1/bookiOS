@@ -42,6 +42,7 @@ pub(super) struct CALayerHostObject {
     pub(super) sublayers: Vec<id>,
     /// The superlayer. This is a weak reference.
     superlayer: id,
+    ever_attached: bool,
     pub(super) bounds: CGRect,
     pub(super) position: CGPoint,
     pub(super) anchor_point: CGPoint,
@@ -79,6 +80,7 @@ pub(super) struct CALayerHostObject {
     /// Last storage allocation in guest pixels, for the opt-in launch check.
     launch_storage: Option<(u32, u32)>,
     direct_presented: bool,
+    pub(super) needs_es2_compositor: bool,
     /// For CAEAGLLayer only (internal state for compositor)
     pub(super) presented_pixels: Option<(Vec<u8>, u32, u32)>,
     /// Internal, only exposed when calling `drawLayer:inContext:`
@@ -128,6 +130,26 @@ impl ContentsGravity {
             Self::ResizeAspectFill => "resizeAspectFill",
         }
     }
+}
+
+// UIView indices exclude independent CALayers, including decorations.
+pub(crate) fn view_insertion_slot(env: &Environment, parent: id, previous: Option<id>, index: usize) -> u32 {
+    let layers = &env.objc.borrow::<CALayerHostObject>(parent).sublayers;
+    previous.and_then(|child| layers.iter().position(|&v| v == child))
+        .map(|pos| pos + 1).unwrap_or(index.min(layers.len())) as u32
+}
+
+// Preserve manually inserted layers and both children's ownership.
+pub(crate) fn swap_children(env: &mut Environment, parent: id, a: id, b: id) -> bool {
+    let layers = &mut env.objc.borrow_mut::<CALayerHostObject>(parent).sublayers;
+    let Some(i) = layers.iter().position(|&v| v == a) else { return false };
+    let Some(j) = layers.iter().position(|&v| v == b) else { return false };
+    layers.swap(i, j);
+    true
+}
+
+pub(crate) fn set_es2_compositor(env: &mut Environment, layer: id, required: bool) {
+    env.objc.borrow_mut::<CALayerHostObject>(layer).needs_es2_compositor = required;
 }
 
 pub(crate) fn set_launch_storage(env: &mut Environment, layer: id, size: Option<(u32, u32)>) {
@@ -200,6 +222,17 @@ fn phase20_swapped_drawable_requires_two_inverted_pixel_extents() {
 }
 
 impl CALayerHostObject {
+    fn attach_to(&mut self, parent: id) {
+        self.superlayer = parent;
+        self.ever_attached = true;
+    }
+
+    // A new standalone layer has no prior visible geometry to interpolate.
+    // Preserve delegate-driven actions and subsequent moves/reparenting.
+    fn initializing_geometry(&self) -> bool {
+        !self.ever_attached && self.superlayer == nil && self.delegate == nil
+    }
+
     // Animation and layout need drawable dimensions, not a second copy of
     // the pixel data. Keep ownership on the original throughout rendering.
     pub(super) fn layout_snapshot(&mut self) -> Self {
@@ -358,6 +391,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         delegate: nil,
         sublayers: Vec::new(),
         superlayer: nil,
+        ever_attached: false,
         bounds: CGRect {
             origin: CGPoint { x: 0.0, y: 0.0 },
             size: CGSize { width: 0.0, height: 0.0 }
@@ -395,6 +429,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         drawable_properties: nil,
         launch_storage: None,
         direct_presented: false,
+        needs_es2_compositor: false,
         presented_pixels: None,
         cg_context: None,
         gles_texture: None,
@@ -476,7 +511,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     } else {
         retain(env, layer);
         () = msg![env; layer removeFromSuperlayer];
-        env.objc.borrow_mut::<CALayerHostObject>(layer).superlayer = this;
+        env.objc.borrow_mut::<CALayerHostObject>(layer).attach_to(this);
         env.objc.borrow_mut::<CALayerHostObject>(this).sublayers.push(layer);
     }
 }
@@ -484,7 +519,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())insertSublayer:(id)layer atIndex:(u32)idx {
     retain(env, layer);
     () = msg![env; layer removeFromSuperlayer];
-    env.objc.borrow_mut::<CALayerHostObject>(layer).superlayer = this;
+    env.objc.borrow_mut::<CALayerHostObject>(layer).attach_to(this);
 
     let CALayerHostObject { ref mut sublayers, .. } = env.objc.borrow_mut(this);
     sublayers.insert(idx.try_into().unwrap(), layer);
@@ -493,7 +528,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())insertSublayer:(id)layer below:(id)sibling {
     retain(env, layer);
     () = msg![env; layer removeFromSuperlayer];
-    env.objc.borrow_mut::<CALayerHostObject>(layer).superlayer = this;
+    env.objc.borrow_mut::<CALayerHostObject>(layer).attach_to(this);
 
     let CALayerHostObject { ref mut sublayers, .. } = env.objc.borrow_mut(this);
     let idx = sublayers.iter().position(|&sublayer| sublayer == sibling).unwrap();
@@ -520,7 +555,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setBounds:(CGRect)bounds {
     let host_object = env.objc.borrow_mut::<CALayerHostObject>(this);
     let old_bounds = std::mem::replace(&mut host_object.bounds, bounds);
-    if is_implicit_animation_enabled(env, this) && old_bounds != bounds {
+    if old_bounds != bounds && !host_object.initializing_geometry() && is_implicit_animation_enabled(env, this) {
         let old_bounds: id = msg_class![env; NSValue valueWithCGRect:old_bounds];
         let bounds: id = msg_class![env; NSValue valueWithCGRect:bounds];
         add_default_implied_basic_animation(env, this, "bounds", old_bounds, bounds);
@@ -536,7 +571,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setPosition:(CGPoint)position {
     let host_object = env.objc.borrow_mut::<CALayerHostObject>(this);
     let old_position = std::mem::replace(&mut host_object.position, position);
-    if is_implicit_animation_enabled(env, this) && old_position != position {
+    if old_position != position && !host_object.initializing_geometry() && is_implicit_animation_enabled(env, this) {
         let old_position: id = msg_class![env; NSValue valueWithCGPoint:old_position];
         let position: id = msg_class![env; NSValue valueWithCGPoint:position];
         add_default_implied_basic_animation(env, this, "position", old_position, position);
@@ -671,7 +706,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_object = env.objc.borrow_mut::<CALayerHostObject>(this);
     let old_affine_transform = std::mem::replace(&mut host_object.affine_transform, affine_transform);
     if is_implicit_animation_enabled(env, this) && old_affine_transform != affine_transform {
-        log!("TODO: Implicit animation for affineTransform change from {old_affine_transform:?} to {affine_transform:?}");
+        let start: CATransform3D = old_affine_transform.into();
+        let end: CATransform3D = affine_transform.into();
+        let from: id = msg_class![env; NSValue valueWithCATransform3D:start];
+        let to: id = msg_class![env; NSValue valueWithCATransform3D:end];
+        add_default_implied_basic_animation(env, this, "transform", from, to);
     }
 }
 
@@ -1304,8 +1343,12 @@ fn add_default_implied_basic_animation(
 /// layer's previous destination. Only properties that this CALayer model can
 /// already animate are converted here.
 fn presentation_value(env: &mut Environment, layer: id, key_path: &str) -> id {
-    let presentation = super::animation::State::default().create_presentation_layer(env, layer);
+    let presentation = super::animation::State::sample(env, layer);
     match key_path {
+        "transform" => {
+            let value: CATransform3D = presentation.affine_transform.into();
+            msg_class![env; NSValue valueWithCATransform3D:value]
+        }
         "bounds" => {
             let value = presentation.bounds;
             msg_class![env; NSValue valueWithCGRect:value]
@@ -1521,6 +1564,69 @@ mod tests {
         let cleared: id = msg![env; layer borderColor];
         assert_eq!(cleared, nil);
         release(env, layer);
+    }
+
+    #[test]
+    fn phase33_animation_sample_does_not_consume_start_or_stop() {
+        use super::super::ca_animation::{get_animation_start_time, get_animation_stopped};
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let layer: id = msg_class![env; CALayer new];
+        let key = get_static_str(env, "opacity");
+        let anim: id = msg_class![env; CABasicAnimation animationWithKeyPath:key];
+        let from: id = msg_class![env; NSNumber numberWithFloat:0.0f32];
+        () = msg![env; anim setFromValue:from];
+        () = msg![env; layer addAnimation:anim forKey:key];
+        let copy: id = msg![env; layer animationForKey:key];
+        let _ = presentation_value(env, layer, "opacity");
+        assert!(get_animation_start_time(env, copy).is_none());
+        *get_animation_start_time(env, copy) = Some(-100.0);
+        let _ = presentation_value(env, layer, "opacity");
+        assert!(!*get_animation_stopped(env, copy));
+        let mut pass = super::super::animation::State::default();
+        pass.create_presentation_layer(env, layer);
+        pass.update_started_and_finished_animations(env);
+        let current: id = msg![env; layer animationForKey:key];
+        assert_eq!(current, nil);
+        release(env, layer);
+        release(env, pool);
+    }
+
+    #[test]
+    fn phase33_implicit_transform_presents_old_value_and_replaces_it() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let layer: id = msg_class![env; CALayer new];
+        let key = get_static_str(env, "transform");
+        let end = CGAffineTransform::make_scale(2.0, 3.0);
+        () = msg![env; layer setAffineTransform:end];
+        ca_transaction::ThreadLocalState::commit_implicit_transaction(env);
+        let first: id = msg![env; layer animationForKey:key];
+        assert_ne!(first, nil);
+        let model: CGAffineTransform = msg![env; layer affineTransform];
+        assert_eq!(model, end);
+        let shown = presentation_value(env, layer, "transform");
+        let t: CATransform3D = msg![env; shown CATransform3DValue];
+        assert!((t.affine_part().a - 1.0).abs() < 0.01);
+        () = msg![env; layer setAffineTransform:CGAffineTransformIdentity];
+        ca_transaction::ThreadLocalState::commit_implicit_transaction(env);
+        let second: id = msg![env; layer animationForKey:key];
+        assert_ne!(second, nil);
+        assert_ne!(second, first);
+        () = msg![env; layer removeAllAnimations];
+        () = msg_class![env; CATransaction begin];
+        () = msg_class![env; CATransaction setDisableActions:true];
+        () = msg![env; layer setAffineTransform:end];
+        () = msg_class![env; CATransaction commit];
+        let none: id = msg![env; layer animationForKey:key];
+        assert_eq!(none, nil);
+        release(env, layer);
+        release(env, pool);
+        env.mem.free(stack);
     }
 
     #[test]

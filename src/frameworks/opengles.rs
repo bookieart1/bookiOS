@@ -39,6 +39,7 @@ fn eagl_layer_sample_distinguishes_transparent_and_changing_pixels() {
 }
 
 mod gles_guest;
+pub(crate) use gles_guest::probe::PROBE;
 
 use touchHLE_gl_bindings::gles11::types::GLenum;
 
@@ -298,4 +299,23 @@ fn get_thread_context<'objc>(
     let host_obj = objc.borrow_mut::<eagl::EAGLContextHostObject>(current_ctx.unwrap());
     let gles_ctx = host_obj.gles_ctx.as_deref_mut().unwrap();
     gles_ctx
+}
+
+// Sample the actual window target before swap, independently of the guest FBO.
+// Only the first few diagnostic frames should pay for synchronous readback.
+#[cfg(windows)]
+pub(crate) unsafe fn trace_window_pair(
+    gl: &mut dyn crate::gles::GLES, (x,y,w,h): (u32,u32,u32,u32), direct: bool,
+) {
+    use crate::gles::gles11_raw as g;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+    if w < 4 || h < 4 || SAMPLES.fetch_add(1,Ordering::Relaxed) >= 6 { return; }
+    let mut points = [0u32; 2];
+    for (i, pixel) in points.iter_mut().enumerate() {
+        gl.ReadPixels((x+w/4+i as u32*(w/2)) as _, (y+h/2) as _, 1, 1,
+            g::RGBA, g::UNSIGNED_BYTE, (pixel as *mut u32).cast());
+    }
+    log!("Window samples direct={} rgb={:06x}/{:06x}", direct,
+        points[0] & 0xffffff, points[1] & 0xffffff);
 }

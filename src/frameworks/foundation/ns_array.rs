@@ -89,10 +89,6 @@ fn alloc_mutable_array_class_cluster_member(
 #[derive(Debug, Default)]
 pub(super) struct ArrayHostObject {
     pub(super) array: Vec<id>,
-    /// Core Foundation mutable collections use a positive capacity as a
-    /// fixed upper bound. Foundation's `initWithCapacity:` is only a storage
-    /// hint, so ordinary NSMutableArray instances leave this unset.
-    fixed_capacity: Option<usize>,
     cf_cleanup: Option<(CFAllocatorRef, GuestFunction)>,
     cf_retain: Option<(CFAllocatorRef, GuestFunction)>,
     cf_equal: Option<GuestFunction>,
@@ -653,6 +649,29 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, array)
 }
 
+- (())removeObject:(id)object inRange:(NSRange)range {
+    let count: NSUInteger = msg![env; this count];
+    let mut matches = Vec::new();
+    for i in checked_slice(count, range) {
+        let current: id = msg![env; this objectAtIndex:i];
+        if current == object || msg![env; object isEqual:current] {
+            matches.push(i);
+        }
+    }
+    for i in matches.into_iter().rev() {
+        () = msg![env; this removeObjectAtIndex:i];
+    }
+}
+- (())removeObjectIdenticalTo:(id)object inRange:(NSRange)range {
+    let count: NSUInteger = msg![env; this count];
+    for i in checked_slice(count, range).rev() {
+        let current: id = msg![env; this objectAtIndex:i];
+        if current == object {
+            () = msg![env; this removeObjectAtIndex:i];
+        }
+    }
+}
+
 - (())exchangeObjectAtIndex:(NSUInteger)first_index
           withObjectAtIndex:(NSUInteger)second_index {
     let count: NSUInteger = msg![env; this count];
@@ -762,7 +781,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::new(ArrayHostObject {
         array: Vec::new(),
-        fixed_capacity: None,
         cf_cleanup: None,
         cf_retain: None,
         cf_equal: None,
@@ -963,7 +981,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::new(ArrayHostObject {
         array: Vec::new(),
-        fixed_capacity: None,
         cf_cleanup: None,
         cf_retain: None,
         cf_equal: None,
@@ -1190,7 +1207,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())insertObject:(id)object
            atIndex:(NSUInteger)index {
-    assert_can_grow(env, this);
     let before: NSUInteger = env.objc.borrow::<ArrayHostObject>(this).array.len().try_into().unwrap();
     retain(env, object);
     env.objc.borrow_mut::<ArrayHostObject>(this).array.insert(index as usize, object);
@@ -1198,7 +1214,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())addObject:(id)object {
-    assert_can_grow(env, this);
     let before: NSUInteger = env.objc.borrow::<ArrayHostObject>(this).array.len().try_into().unwrap();
     retain(env, object);
     env.objc.borrow_mut::<ArrayHostObject>(this).array.push(object);
@@ -1368,13 +1383,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())addObject:(id)object {
-    assert_can_grow(env, this);
     let stored = cf_acquire(env, this, object);
     env.objc.borrow_mut::<ArrayHostObject>(this).array.push(stored);
 }
 
 - (())insertObject:(id)object atIndex:(NSUInteger)index {
-    assert_can_grow(env, this);
     assert!(index as usize <= env.objc.borrow::<ArrayHostObject>(this).array.len());
     let stored = cf_acquire(env, this, object);
     env.objc.borrow_mut::<ArrayHostObject>(this).array.insert(index as usize, stored);
@@ -1497,29 +1510,6 @@ fn array_slice(env: &mut Environment, array: id, range: NSRange, retaining: bool
         result
     };
     autorelease(env, result)
-}
-
-fn assert_can_grow(env: &mut Environment, array: id) {
-    let host = env.objc.borrow::<ArrayHostObject>(array);
-    if let Some(capacity) = host.fixed_capacity {
-        assert!(
-            host.array.len() < capacity,
-            "fixed-capacity CFMutableArray cannot exceed capacity {capacity}"
-        );
-    }
-}
-
-/// Apply Core Foundation's fixed-capacity contract to an empty mutable array.
-/// A zero capacity means variable-size and therefore leaves the limit unset.
-pub(crate) fn set_fixed_capacity(env: &mut Environment, array: id, capacity: usize) {
-    let host = env.objc.borrow_mut::<ArrayHostObject>(array);
-    assert!(host.array.is_empty());
-    if capacity == 0 {
-        host.fixed_capacity = None;
-    } else {
-        host.array.reserve(capacity);
-        host.fixed_capacity = Some(capacity);
-    }
 }
 
 /// Shortcut for host code, roughly equivalent to
@@ -2467,6 +2457,30 @@ mod tests {
             release(env, object);
         }
         release(env, pool);
+    }
+
+    #[test]
+    fn phase33_array_removal_is_range_limited() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x1000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x1000;
+        let object: id = msg_class![env; NSObject new];
+        let other: id = msg_class![env; NSObject new];
+        let owned = [object, object, other, object, object].into_iter()
+            .map(|x| retain(env,x)).collect();
+        let array = mutable_from_vec(env,owned);
+        let range = NSRange { location: 1, length: 3 };
+        () = msg![env; array removeObject:object inRange:range];
+        let count: NSUInteger = msg![env; array count];
+        assert_eq!(count,3);
+        let middle: id = msg![env; array objectAtIndex:1u32];
+        assert_eq!(middle,other);
+        let first = NSRange { location: 0, length: 1 };
+        () = msg![env; array removeObjectIdenticalTo:object inRange:first];
+        assert_eq!(env.objc.get_refcount(object).get(),2);
+        for x in [array,object,other] { release(env,x); }
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
     }
 
     #[test]

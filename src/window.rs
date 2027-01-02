@@ -627,6 +627,7 @@ pub enum BatteryState {
 pub enum GLVersion {
     /// OpenGL ES 1.1
     GLES11,
+    GLES20,
     /// OpenGL 2.1 compatibility profile
     GL21Compat,
 }
@@ -782,6 +783,7 @@ pub struct Window {
     trace_next_swap: bool,
     display_ids: display_probe::DisplayIds,
     splash_image: Option<Image>,
+    oriented_splash: bool,
     pending_launch_layout: bool,
     startup_art: Option<DeviceOrientation>,
     device_family: DeviceFamily,
@@ -909,7 +911,7 @@ impl Window {
     pub fn new(
         title: &str,
         icon: Option<Image>,
-        launch_image: Option<Image>,
+        launch_image: Option<(Image, bool)>,
         options: &Options,
     ) -> Window {
         let sdl_ctx = sdl2::init().unwrap();
@@ -1057,7 +1059,8 @@ impl Window {
             display_route: None,
             trace_next_swap: false,
             display_ids: Default::default(),
-            splash_image: launch_image,
+            oriented_splash: matches!(&launch_image, Some((_, true))),
+            splash_image: launch_image.map(|(image, _)| image),
             pending_launch_layout: false,
             startup_art: options.stable_launch_art.then_some(device_orientation),
             device_family,
@@ -2368,6 +2371,10 @@ impl Window {
                 attr.set_context_version(1, 1);
                 attr.set_context_profile(sdl2::video::GLProfile::GLES);
             }
+            GLVersion::GLES20 => {
+                attr.set_context_version(2, 0);
+                attr.set_context_profile(sdl2::video::GLProfile::GLES);
+            }
             GLVersion::GL21Compat => {
                 attr.set_context_version(2, 1);
                 attr.set_context_profile(sdl2::video::GLProfile::Compatibility);
@@ -2468,7 +2475,12 @@ impl Window {
 
         // A bare negative texture coordinate clamps to the edge and
         // stretches one row or column across the whole launch image.
-        let art = launch_art_direction(self.startup_art, self.device_orientation);
+        let art = if self.oriented_splash {
+            // The image is already laid out in interface coordinates.
+            DeviceOrientation::Portrait
+        } else {
+            launch_art_direction(self.startup_art, self.device_orientation)
+        };
         let coords = crate::gles::present::TextureCoordinates::launch_image(art);
         let (vx, vy, vw, vh) = self.gl_viewport();
         let viewport = (vx, vy + self.viewport_y_offset(), vw, vh);
@@ -3446,6 +3458,9 @@ pub fn get_battery_status() -> (i32, BatteryState) {
 }
 
 pub fn get_preferred_language_codes(env: &mut Environment) -> Vec<String> {
+    if env.window.is_none() {
+        return Vec::new(); // Use NSLocale's existing fallback in headless mode.
+    }
     env.on_parent_stack_in_coroutine(|_, _| {
         sdl2::locale::get_preferred_locales()
             .map(|loc| loc.lang)
@@ -3454,6 +3469,9 @@ pub fn get_preferred_language_codes(env: &mut Environment) -> Vec<String> {
 }
 
 pub fn get_preferred_country_codes(env: &mut Environment) -> Vec<String> {
+    if env.window.is_none() {
+        return Vec::new(); // Use NSLocale's existing fallback in headless mode.
+    }
     env.on_parent_stack_in_coroutine(|_, _| {
         sdl2::locale::get_preferred_locales()
             .filter_map(|loc| loc.country)

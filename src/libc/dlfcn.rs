@@ -142,10 +142,17 @@ fn dlsym(env: &mut Environment, handle: MutVoidPtr, symbol: ConstPtr<u8>) -> Mut
 
     // TODO: Symbol lookup should be scoped to the specific library requested,
     // where appropriate!
-    let addr = match env
-        .dyld
-        .create_proc_address(&mut env.mem, &mut env.cpu, &symbol)
-    {
+    // Keep optional graphics symbols out of unrelated libraries and SELF.
+    let out_of_scope = env.dyld.test_es2 && handle != RTLD_DEFAULT
+        && crate::frameworks::opengles::PROBE.iter().any(|entry| entry.0 == symbol)
+        && (handle == RTLD_SELF || env.mem.cstr_at_utf8(handle.cast()).ok()
+            != Some(crate::frameworks::opengles::DYLIB.path));
+    let proc = if out_of_scope {
+        Err(())
+    } else {
+        env.dyld.create_proc_address(&mut env.mem, &mut env.cpu, &symbol)
+    };
+    let addr = match proc {
         Ok(addr) => addr,
         Err(()) => {
             env.libc_state.dlfcn.pending_errors.insert(env.current_thread, format!("dlsym: symbol not found: {symbol}"));

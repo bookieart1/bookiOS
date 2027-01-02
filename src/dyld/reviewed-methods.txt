@@ -25,6 +25,7 @@ AVAudioPlayer -duration
 AVAudioPlayer -initWithContentsOfURL:error:
 AVAudioPlayer -initWithData:error:
 AVAudioPlayer -isPlaying
+AVAudioPlayer -numberOfChannels
 AVAudioPlayer -numberOfLoops
 AVAudioPlayer -pause
 AVAudioPlayer -play
@@ -328,6 +329,7 @@ CMMotionManager -setAccelerometerUpdateInterval:
 CMMotionManager -setDeviceMotionUpdateInterval:
 CMMotionManager -setGyroUpdateInterval:
 CMMotionManager -startAccelerometerUpdates
+CMMotionManager -startAccelerometerUpdatesToQueue:withHandler:
 CMMotionManager -startDeviceMotionUpdates
 CMMotionManager -startGyroUpdates
 CMMotionManager -stopAccelerometerUpdates
@@ -349,6 +351,7 @@ EAGLContext -presentRenderbuffer:
 EAGLContext -renderbufferStorage:fromDrawable:
 EAGLContext -sharegroup
 EAGLContext :NSObject
+EAGLSharegroup :NSObject
 GKAchievement +allocWithZone:
 GKAchievement +loadAchievementsWithCompletionHandler:
 GKAchievement -dealloc
@@ -533,6 +536,7 @@ NSBundle -URLForResource:withExtension:subdirectory:
 NSBundle -bundleIdentifier
 NSBundle -bundlePath
 NSBundle -bundleURL
+NSBundle -classNamed:
 NSBundle -dealloc
 NSBundle -executablePath
 NSBundle -executableURL
@@ -1021,6 +1025,7 @@ NSKeyedUnarchiver -finishDecoding
 NSKeyedUnarchiver -initForReadingWithData:
 NSKeyedUnarchiver -setDelegate:
 NSKeyedUnarchiver :NSCoder
+NSLocale +ISOCountryCodes
 NSLocale +allocWithZone:
 NSLocale +autoupdatingCurrentLocale
 NSLocale +currentLocale
@@ -1071,6 +1076,8 @@ NSMutableArray -copyWithZone:
 NSMutableArray -exchangeObjectAtIndex:withObjectAtIndex:
 NSMutableArray -initWithContentsOfFile:
 NSMutableArray -initWithContentsOfURL:
+NSMutableArray -removeObject:inRange:
+NSMutableArray -removeObjectIdenticalTo:inRange:
 NSMutableArray -replaceObjectsInRange:withObjectsFromArray:
 NSMutableArray -setArray:
 NSMutableArray :NSArray
@@ -1333,6 +1340,7 @@ NSObject -performSelector:onThread:withObject:waitUntilDone:
 NSObject -performSelector:onThread:withObject:waitUntilDone:modes:
 NSObject -performSelector:withObject:
 NSObject -performSelector:withObject:afterDelay:
+NSObject -performSelector:withObject:afterDelay:inModes:
 NSObject -performSelector:withObject:withObject:
 NSObject -performSelectorInBackground:withObject:
 NSObject -performSelectorOnMainThread:withObject:waitUntilDone:
@@ -1601,6 +1609,7 @@ NSString -stringByPaddingToLength:withString:startingAtIndex:
 NSString -stringByReplacingCharactersInRange:withString:
 NSString -stringByReplacingOccurrencesOfString:withString:
 NSString -stringByReplacingOccurrencesOfString:withString:options:range:
+NSString -stringByReplacingPercentEscapesUsingEncoding:
 NSString -stringByResolvingSymlinksInPath
 NSString -stringByStandardizingPath
 NSString -stringByTrimmingCharactersInSet:
@@ -1611,6 +1620,8 @@ NSString -uppercaseString
 NSString -writeToFile:atomically:
 NSString -writeToFile:atomically:encoding:error:
 NSString :NSObject
+NSThread +_touchHLE_dispatchDeadlines:
+NSThread +_touchHLE_dispatchWorker:
 NSThread +allocWithZone:
 NSThread +callStackReturnAddresses
 NSThread +currentThread
@@ -1631,6 +1642,7 @@ NSThread -isExecuting
 NSThread -isFinished
 NSThread -isMainThread
 NSThread -main
+NSThread -name
 NSThread -setName:
 NSThread -setStackSize:
 NSThread -setThreadPriority:
@@ -1785,6 +1797,7 @@ NSUserDefaults -dictionaryRepresentation
 NSUserDefaults -doubleForKey:
 NSUserDefaults -floatForKey:
 NSUserDefaults -init
+NSUserDefaults -initWithUser:
 NSUserDefaults -integerForKey:
 NSUserDefaults -mutableArrayValueForKey:
 NSUserDefaults -objectForKey:
@@ -1962,6 +1975,7 @@ UIApplication -retain
 UIApplication -scheduleLocalNotification:
 UIApplication -scheduledLocalNotifications
 UIApplication -sendAction:to:from:forEvent:
+UIApplication -sendEvent:
 UIApplication -setApplicationIconBadgeNumber:
 UIApplication -setApplicationSupportsShakeToEdit:
 UIApplication -setDelegate:
@@ -1981,6 +1995,7 @@ UIApplication -unregisterForRemoteNotifications
 UIApplication -windows
 UIApplication :UIResponder
 UIBarButtonItem +allocWithZone:
+UIBarButtonItem -_touchHLE_bar:event:
 UIBarButtonItem -action
 UIBarButtonItem -addTarget:action:forControlEvents:
 UIBarButtonItem -customView
@@ -2003,9 +2018,11 @@ UIBarButtonItem -title
 UIBarButtonItem -width
 UIBarButtonItem :UIBarItem
 UIBarItem -image
+UIBarItem -imageInsets
 UIBarItem -isEnabled
 UIBarItem -setEnabled:
 UIBarItem -setImage:
+UIBarItem -setImageInsets:
 UIBarItem -setTag:
 UIBarItem -setTitle:
 UIBarItem -tag
@@ -2158,6 +2175,7 @@ UIEvent -allTouches
 UIEvent -dealloc
 UIEvent -timestamp
 UIEvent -touchesForView:
+UIEvent -touchesForWindow:
 UIEvent :NSObject
 UIFont +allocWithZone:
 UIFont +boldSystemFontOfSize:
@@ -2222,10 +2240,9 @@ UIImageNibPlaceholder -initWithCoder:
 UIImageNibPlaceholder :UIImage
 UIImagePickerController +isSourceTypeAvailable:
 UIImagePickerController -dealloc
-UIImagePickerController -setDelegate:
 UIImagePickerController -setSourceType:
 UIImagePickerController -sourceType
-UIImagePickerController :UIViewController
+UIImagePickerController :UINavigationController
 UIImageView +allocWithZone:
 UIImageView -animationDuration
 UIImageView -animationImages
@@ -2653,20 +2670,27 @@ UITabBar :UIView
 UITabBarController +allocWithZone:
 UITabBarController -_touchHLE_tab:
 UITabBarController -dealloc
+UITabBarController -delegate
 UITabBarController -initWithCoder:
 UITabBarController -loadView
 UITabBarController -selectedIndex
 UITabBarController -selectedViewController
+UITabBarController -setDelegate:
 UITabBarController -setSelectedIndex:
+UITabBarController -setSelectedViewController:
+UITabBarController -setViewControllers:
+UITabBarController -setViewControllers:animated:
 UITabBarController -tabBar
 UITabBarController -viewControllers
 UITabBarController :UIViewController
 UITabBarItem +allocWithZone:
 UITabBarItem -dealloc
 UITabBarItem -initWithCoder:
+UITabBarItem -initWithTitle:image:tag:
 UITabBarItem :UIBarItem
 UITableView +allocWithZone:
 UITableView -allowsSelection
+UITableView -allowsSelectionDuringEditing
 UITableView -backgroundView
 UITableView -cellForRowAtIndexPath:
 UITableView -dataSource
@@ -2686,6 +2710,7 @@ UITableView -rowHeight
 UITableView -scrollToRowAtIndexPath:atScrollPosition:animated:
 UITableView -selectRowAtIndexPath:animated:scrollPosition:
 UITableView -setAllowsSelection:
+UITableView -setAllowsSelectionDuringEditing:
 UITableView -setBackgroundView:
 UITableView -setBounds:
 UITableView -setDataSource:
@@ -2837,8 +2862,10 @@ UIToolbar -setBarStyle:
 UIToolbar -setFrame:
 UIToolbar -setItems:
 UIToolbar -setItems:animated:
+UIToolbar -setTintColor:
 UIToolbar -setTranslucent:
 UIToolbar -sizeThatFits:
+UIToolbar -tintColor
 UIToolbar :UIView
 UITouch +allocWithZone:
 UITouch -dealloc
@@ -3015,6 +3042,7 @@ UIWindow -resignKeyWindow
 UIWindow -rootViewController
 UIWindow -screen
 UIWindow -setHidden:
+UIWindow -sendEvent:
 UIWindow -setRootViewController:
 UIWindow -setScreen:
 UIWindow -setWindowLevel:
@@ -3059,6 +3087,7 @@ _touchHLE_CFRunLoopSource +allocWithZone:
 _touchHLE_CFRunLoopSource -dealloc
 _touchHLE_CFRunLoopSource :NSObject
 _touchHLE_CFTimerTarget +allocWithZone:
+_touchHLE_CFTimerTarget -dealloc
 _touchHLE_CFTimerTarget -initWithCallout:info:
 _touchHLE_CFTimerTarget -timerFireMethod:
 _touchHLE_CFTimerTarget :NSObject
@@ -3408,3 +3437,22 @@ NSHTTPCookie -path
 NSHTTPCookie -properties
 NSHTTPCookie -value
 NSHTTPCookie :NSObject
+AVAudioSession -IOBufferDuration
+AVAudioSession -preferredIOBufferDuration
+AVAudioSession -setPreferredIOBufferDuration:error:
+NSValue +valueWithCGAffineTransform:
+NSValue -CGAffineTransformValue
+NSFileManager -stringWithFileSystemRepresentation:length:
+AVPlayer -play
+AVPlayer -pause
+AVPlayer -rate
+AVPlayer -setRate:
+UIView -exchangeSubviewAtIndex:withSubviewAtIndex:
+UIActionSheet -setDestructiveButtonIndex:
+UITextField -background
+UITextField -disabledBackground
+UITextField -borderStyle
+UITextField -setBackground:
+UITextField -setDisabledBackground:
+UITextField -setEnabled:
+UIPasteboard -setValue:forPasteboardType:

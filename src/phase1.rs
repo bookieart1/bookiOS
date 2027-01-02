@@ -328,6 +328,9 @@ pub fn start(path: &Path, text: &str) -> Result<(), String> {
         "004F7E314102D338167E17FD9199E87FEBF21C56C96150FB8F225A8046775681" |
         "3C13257F6CB80E961C64CE41D26DA525618D7D43A0555539A136994D5CBBF519" |
         "A3DE0A95DBF5DDEB701F25136B22859E092E7EFA9A5E62F208ED2BDAA012BE64" |
+        "3D346E1D014794984760658782413B7DAD49CD9332BE13BB46318B70919299ED" |
+        "E33D31340F565A49CDED7C30D2C96847B4F427D88BC866CCF220B2F1D9F73373" |
+        "8105D03871974D716A21D94336D9420444EEB2B7030E7DC95FA3F3DDF9349651" |
         "9C162513E5A0985FD29B5FBE352F6AAF87F1A912066D3E5334E318DEC581E883" |
         "8477AC448CABC694060F8463CD41B9313D5A701F200D76A383E32B6B39C0B00E" |
         "A07EA05BB0D35B29420D30AAE5F81387985C7F15F5A6700F5365EEA73B64CE50" |
@@ -525,6 +528,29 @@ pub fn start(path: &Path, text: &str) -> Result<(), String> {
             | "D896B4C55E620BF8FB239EF7133737CD757C59FEB4B3AB9E88C0FB32B88DC3D4"
             | "11F4F96F83CD8F0BEFAA500937512FDACD67442B3924D7140F6C9B9E4BB640AF"
             | "84137017BBE4B6718CE17FA101A9EBC76DEA00C06087AFF4CE1F6FF3C1FE676B"
+            | "8160E3EF90C8AA55994F8E2F350607A7474120C465BF64651A097872DCB36415"
+            | "C6CBC7B05E42EBF767C1FC07312AA9E3EA2311F9557C11CB95B06C7C79228796"
+            | "2041C55E209F21D01AF38A14E7335AC3BE0BCF6CC5D6B08DD261C1899F50CDA6"
+            | "CE84EE5572996334CC739A5FFE872C6C06982D1E3122B0D1C15E2BBEDD2CB3EC"
+            | "8BC9AD2D1EBF15480EF1A10AC054FC01997D6908B93FF265C9264FA22E50534E"
+            | "B16726EBA22C512C1D70916F36F51B2EE509D55B19D17AC76B00A9CB4417E8D2"
+            | "16513FF6E261F4BBB229AB6F27F3FA878D6C0B78EAE9070C3D7B9C0FECF28C39"
+            | "0A58014C2F4379D38A0382E59EEA26F0BA687024A8003FAF76DF7E96EBF3449C"
+            | "A46ECAD870D9A66223B3334B191A792B41835109A047CE59B2A3F7AD0201FEE3"
+            | "4333D2DA9C807A5F423380F5950B5DEFD0B7DF35474CB1A4D1DAAAB2EDD4D720"
+            | "B0A2D459DFAA9001AB8D4234D0A7C119A825D987F6A8A324F1418F51DCAEAC18"
+            | "71DFBB9074F319C39CD74E9F28F5CCF68118D67C4838CD4D737865A1F548F64E"
+            | "6D033AF60555905FB1F2A4B060A448B3A3A2DA47ED9FA9A4316A9F7B8E6B1B95"
+            | "E70B46DA1B145F9331880AE2C09C3D5C9C2BD96721E6D30946A4464FC9FA1C73"
+            | "C412A73B78B93362B2ECCCED688828BFFBD650B64219B0E1FCC6FBF7C1017C64"
+            | "45DB10BEEA254149CB292CAE879C75F64816141A2E4743FFF7CA04E1F38C9350"
+            | "7E599ABE8BDA022EAC0A8B2F9301587CAB2EB1AE6963BE5A4886EF134A813AD9"
+            | "E5FC55413776E6BAA7D89DCA0DD1648BC4DA3ACB8BA8D5E1A9C42B65FF334477"
+            | "A9CCC43157139F4DF98B621321A76BFC7A0EF802D1B62B85C5592A71E6C92EAA"
+            | "52361E4E2085A52A0DD6E40D7ED3FA1A76CFB3459C9A2A7A8E4137B6085ABEB0"
+            | "B8E0976DEDF923BD72004CE9F21823E82D8EC110F6BA6267035BC74E088CA3A4"
+            | "210A7CB056745F3062EAD11A7F4DC1DECBF53EDAA304F3AA7240470DFFC677AC"
+            | "087C2B38576DA76121099F7068E8991537FAA146CEFAF4591C9DC7BC36715EB4"
     ) {
         return Err("unrecognized pilot package".into());
     }
@@ -796,6 +822,20 @@ fn scoring_notice_rejects_decisions() {
     assert!(!scoring_unavailable(title, message, &["Okay\r".into(), "Cancel".into()]));
 }
 
+fn offline_game_center_notice(title: &str, message: &str, buttons: &[String]) -> bool {
+    title.is_empty() && message == "GameCenterNotSupportedKey"
+        && buttons == ["NotConnectedAlertCancelKey"]
+}
+
+#[test]
+fn phase33_only_acknowledge_single_offline_cancel() {
+    let cancel = "NotConnectedAlertCancelKey".to_string();
+    let message = "GameCenterNotSupportedKey";
+    assert!(offline_game_center_notice("", message, &[cancel.clone()]));
+    assert!(!offline_game_center_notice("", message, &[cancel.clone(), "Buy".into()]));
+    assert!(!offline_game_center_notice("", "Connect?", &[cancel]));
+}
+
 pub fn acknowledge_news(title: &str, message: &str, buttons: &[String]) -> bool {
     STATE.with(|s| {
         let mut state = s.borrow_mut();
@@ -803,6 +843,7 @@ pub fn acknowledge_news(title: &str, message: &str, buttons: &[String]) -> bool 
         let now = p.start.elapsed().as_millis() as u64;
         if !matches!(p.queue.front(), Some((until, 'A', x, y)) if now <= *until && *x == 0.0 && *y == 0.0)
             || p.quit_sent || !(matches_news(title, message, buttons)
+                || offline_game_center_notice(title, message, buttons)
                 || scoring_unavailable(title, message, buttons)
                 || (p.device_notice && (informational_device_warning(title, message, buttons)
                     || informational_arcade_instructions(title, message, buttons)))
@@ -811,7 +852,7 @@ pub fn acknowledge_news(title: &str, message: &str, buttons: &[String]) -> bool 
             return false;
         }
         p.queue.pop_front();
-        let choice = if scoring_unavailable(title, message, buttons) { "offline scoring notice OK" } else if p.world_choice { "world Flat" } else if p.device_notice && title == "The Reset Challenge" { "arcade instructions OK" } else if p.device_notice { "device notice OK" } else { "news OK" };
+        let choice = if offline_game_center_notice(title, message, buttons) { "Game Center offline cancel" } else if scoring_unavailable(title, message, buttons) { "offline scoring notice OK" } else if p.world_choice { "world Flat" } else if p.device_notice && title == "The Reset Challenge" { "arcade instructions OK" } else if p.device_notice { "device notice OK" } else { "news OK" };
         writeln!(p.log, "ALERT {now} {choice}").unwrap();
         true
     })
@@ -923,7 +964,7 @@ pub fn stalled_script(pc: u32, lr: u32, tid: usize) -> bool {
     STATE.with(|state| {
         let Ok(mut slot) = state.try_borrow_mut() else { return false };
         let Some(p) = slot.as_mut() else { return false };
-        if !p.scripted || p.end == 0 || p.start.elapsed().as_millis() < p.end as u128 + 5000 {
+        if !p.scripted || p.end == 0 || p.start.elapsed().as_millis() < idle_limit(p.queue.front()).unwrap_or(p.end + 5000).min(p.end + 5000) as u128 {
             return false;
         }
         let _ = writeln!(p.log, "STALLED tid={tid} pc={pc:#x} lr={lr:#x} pending={} quit={}", p.queue.len(), p.quit_sent);
@@ -981,6 +1022,11 @@ fn poll_at(input: Option<Event>, size: (u32, u32), test_time: Option<u64>) -> Op
         }
         let &(at, op, x, y) = p.queue.front()?;
         if op == 'G' {
+            if idle_limit(p.queue.front()).is_some_and(|limit| now >= limit) {
+                writeln!(p.log,"IDLE {now} waiting for {x} since {at}").unwrap();
+                p.quit_sent = true;
+                return Some(Event::Quit);
+            }
             if now + (p.queue.back().unwrap().0 - at) >= p.end {
                 writeln!(p.log,"MISS {now} landmark").unwrap();
                 p.quit_sent = true;
@@ -1240,10 +1286,11 @@ pub unsafe fn capture(g: &mut dyn GLES, (x, y, w, h): (u32, u32, u32, u32)) {
             p.end = p.end.min(now + 500);
         }
         if let Some(&(at,'G',code,_)) = p.queue.front() {
-            if now >= at && landmark(&rgb, code as usize) && now + (p.queue.back().unwrap().0 - at) < p.end {
+            if now >= at && now < idle_limit(p.queue.front()).unwrap_or(p.end) && landmark(&rgb, code as usize) && now + (p.queue.back().unwrap().0 - at) < p.end {
                 p.queue.pop_front();
                 for event in &mut p.queue { event.0 += now-at; }
                 if p.adaptive && p.queue.is_empty() { p.end = p.end.min(now + 1500); }
+                writeln!(p.log, "MATCH {code} {now}").unwrap();
                 writeln!(p.log, "GATE {now} {at} {}",p.count).unwrap();
             }
         }
@@ -1362,8 +1409,9 @@ fn synchronous_touch_load_preserves_intervals_and_deadline() {
 }
 
 fn bound_landmark(digest: &str, code: f32, reserved: f32) -> bool {
-    if code.fract() != 0.0 || reserved != 0.0 { return false; }
+    if code.fract() != 0.0 || !matches!(reserved, 0.0 | 30.0) { return false; }
     match code as usize {
+        43..=49 => digest == "7A23BAF5127FF7B8A9327A754FCA578B1E324311A94B4E4E45B7A370A3CC4615",
         37..=42 => digest == "BE0F4CC430A0340D8AFE60F37C52DAC4FB81384EF6E2316D97067535FA2CCCAD",
         36 => digest == "F48B04EE4B0C2349D2898190E16BD29BB6DFA6E6FD43AD11496AE3432574EE1D",
         35 => digest == "95C069C7208CD8194ABE129A921D499644DA79A47224AAEB22C22CDC44B8DF55",
@@ -1481,7 +1529,49 @@ fn wave_replay_distinguishes_menus_play_and_loss() {
     }
 }
 
+// Enrolled visual goals use a per-checkpoint idle limit. Legacy routes
+// keep their original semantics for paired evidence.
+fn idle_limit(event: Option<&(u64,char,f32,f32)>) -> Option<u64> {
+    match event {
+        Some(&(at,'G',_,30.0)) => Some(at.saturating_add(30000)),
+        _ => None,
+    }
+}
+
+#[test]
+fn objective_idle_restarts_only_at_new_checkpoint() {
+    let (_,mut q) = plan("108000;100,G,43,30;200,G,44,30;300,G,45,0").unwrap();
+    assert_eq!(idle_limit(q.front()),Some(30100));
+    q.pop_front();
+    for e in &mut q { e.0 += 21000; }
+    assert_eq!(idle_limit(q.front()),Some(51200));
+    q.pop_front();
+    assert_eq!(idle_limit(q.front()),None);
+    for i in 43..=49 { assert!(!landmark(&vec![0;57600],i)); }
+}
+
+const BOOM_STAGES: [[i32;36];5] = [
+    [137, 203, 234, 157, 205, 230, 150, 202, 230, 141, 207, 243, 171, 201, 175, 141, 205, 195, 136, 195, 163, 176, 195, 157, 104, 146, 136, 161, 195, 116, 167, 198, 114, 116, 174, 160],
+    [233, 227, 182, 235, 229, 184, 235, 229, 184, 237, 231, 186, 179, 168, 139, 196, 166, 128, 189, 157, 120, 187, 173, 141, 233, 226, 182, 232, 226, 182, 233, 227, 182, 232, 226, 182],
+    [188, 185, 149, 152, 149, 127, 153, 150, 128, 188, 184, 152, 151, 148, 127, 115, 114, 102, 117, 116, 103, 173, 170, 142, 192, 187, 155, 151, 148, 127, 153, 151, 129, 189, 185, 153],
+    [102, 143, 148, 87, 103, 80, 89, 106, 107, 102, 133, 107, 106, 140, 142, 77, 87, 84, 87, 91, 89, 99, 119, 90, 105, 78, 48, 78, 56, 35, 86, 65, 33, 139, 113, 39],
+    [155, 211, 203, 164, 207, 165, 169, 219, 239, 172, 198, 113, 170, 227, 225, 167, 207, 204, 183, 213, 208, 163, 171, 123, 142, 110, 74, 163, 118, 69, 165, 119, 69, 160, 117, 70],
+];
+
 fn landmark(rgb: &[u8], code: usize) -> bool {
+    if (43..=49).contains(&code) {
+        if rgb.len()!=57600 { return false; }
+        if code <= 46 { return within_scene_distance(rgb,&BOOM_STAGES[code-43],100); }
+        if code == 49 {
+            // Candidate result panel over the sky after detonation.
+            // Inspect captured result to distinguish success from retry.
+            return !within_scene_distance(rgb,&BOOM_STAGES[4],350)
+                && rgb.chunks_exact(3).filter(|c| c[0]>180 && c[1]>145 && c[2]<85).count()>450;
+        }
+        if !within_scene_distance(rgb,&BOOM_STAGES[4],120) { return false; }
+        let green: usize = (52..66).flat_map(|y| (149..160).map(move |x| rgb[(160*y+x)*3+1] as usize)).sum();
+        return if code == 47 { green < 110*154 } else { green > 180*154 };
+    }
     if (37..=42).contains(&code) { return within_scene_distance(rgb,&WAVE_STAGES[code-37],130); }
     if code == 36 {
         // Wait for the animated New Game menu. Tap after the rows settle.

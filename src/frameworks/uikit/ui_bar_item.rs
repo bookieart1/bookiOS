@@ -8,11 +8,13 @@
 use crate::frameworks::foundation::NSInteger;
 use crate::objc::{id, nil, objc_classes, release, retain, ClassExports, HostObject};
 
+use super::ui_geometry::UIEdgeInsets;
 pub mod ui_bar_button_item;
 
 pub struct UIBarItemHostObject {
     pub title: id,
     pub image: id,
+    pub image_insets: UIEdgeInsets,
     pub enabled: bool,
     pub tag: NSInteger,
 }
@@ -24,6 +26,7 @@ impl Default for UIBarItemHostObject {
         Self {
             title: nil,
             image: nil,
+            image_insets: UIEdgeInsets::default(),
             enabled: true,
             tag: 0,
         }
@@ -48,6 +51,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<UIBarItemHostObject>(this).title = title;
 }
 
+- (UIEdgeInsets)imageInsets {
+    env.objc.borrow::<UIBarItemHostObject>(this).image_insets
+}
+- (())setImageInsets:(UIEdgeInsets)insets {
+    env.objc.borrow_mut::<UIBarItemHostObject>(this).image_insets = insets;
+}
 - (id)image {
     env.objc.borrow::<UIBarItemHostObject>(this).image
 }

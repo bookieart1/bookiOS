@@ -46,6 +46,9 @@ struct UITextFieldHostObject {
     delegate: id,
     editing: bool,
     text_label: id,
+    backgrounds: [id; 2],
+    background_view: id,
+    border_style: NSInteger,
     /// Copied, like UIKit's `placeholder` property.
     placeholder: id,
     secure_text_entry: bool,
@@ -60,12 +63,42 @@ impl Default for UITextFieldHostObject {
             delegate: nil,
             editing: false,
             text_label: nil,
+            backgrounds: [nil; 2],
+            background_view: nil,
+            border_style: 0,
             placeholder: nil,
             secure_text_entry: false,
             input_accessory: nil,
             automatic_return: false,
         }
     }
+}
+
+fn refresh_background(env: &mut Environment, field: id) {
+    let enabled: bool = msg![env; field isEnabled];
+    let host = env.objc.borrow::<UITextFieldHostObject>(field);
+    let [normal, disabled] = host.backgrounds;
+    let image = if host.border_style == 3 { nil }
+        else if !enabled && disabled != nil { disabled } else { normal };
+    let mut view = host.background_view;
+    if view == nil && image != nil {
+        let bounds: CGRect = msg![env; field bounds];
+        let alloc: id = msg_class![env; UIImageView alloc];
+        view = msg![env; alloc initWithFrame:bounds];
+        env.objc.borrow_mut::<UITextFieldHostObject>(field).background_view = view;
+        () = msg![env; field insertSubview:view atIndex:0i32];
+    }
+    if view != nil {
+        () = msg![env; view setImage:image];
+    }
+}
+
+fn set_field_background(env: &mut Environment, field: id, image: id, index: usize) {
+    crate::objc::retain(env, image);
+    let old = std::mem::replace(
+        &mut env.objc.borrow_mut::<UITextFieldHostObject>(field).backgrounds[index], image);
+    refresh_background(env, field);
+    release(env, old);
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -142,6 +175,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     let UITextFieldHostObject {
         text_label,
+        backgrounds,
+        background_view,
         placeholder,
         input_accessory,
         superclass,
@@ -150,6 +185,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     // Preserve inherited ownership until the corresponding superclass dealloc.
     env.objc.borrow_mut::<UITextFieldHostObject>(this).superclass = superclass;
 
+    release(env, background_view);
+    for image in backgrounds { release(env, image); }
     release(env, input_accessory);
     release(env, text_label);
     release(env, placeholder);
@@ -160,6 +197,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     let text_label = env.objc.borrow_mut::<UITextFieldHostObject>(this).text_label;
     let bounds: CGRect = msg![env; this bounds];
 
+    let background = env.objc.borrow::<UITextFieldHostObject>(this).background_view;
+    if background != nil { () = msg![env; background setFrame:bounds]; }
     () = msg![env; text_label setFrame:bounds];
 }
 
@@ -274,7 +313,27 @@ pub const CLASSES: ClassExports = objc_classes! {
     todo_objc_setter!(this, type_);
 }
 - (())setBorderStyle:(NSInteger)style {
-    todo_objc_setter!(this, style);
+    env.objc.borrow_mut::<UITextFieldHostObject>(this).border_style = style;
+    refresh_background(env, this);
+}
+- (NSInteger)borderStyle {
+    env.objc.borrow::<UITextFieldHostObject>(this).border_style
+}
+- (id)background {
+    env.objc.borrow::<UITextFieldHostObject>(this).backgrounds[0]
+}
+- (())setBackground:(id)image {
+    set_field_background(env, this, image, 0);
+}
+- (id)disabledBackground {
+    env.objc.borrow::<UITextFieldHostObject>(this).backgrounds[1]
+}
+- (())setDisabledBackground:(id)image {
+    set_field_background(env, this, image, 1);
+}
+- (())setEnabled:(bool)enabled {
+    () = msg_super![env; this setEnabled:enabled];
+    refresh_background(env, this);
 }
 - (bool)enablesReturnKeyAutomatically {
     env.objc.borrow::<UITextFieldHostObject>(this).automatic_return
@@ -301,6 +360,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (bool)becomeFirstResponder {
     log_dbg!("becomeFirstResponder");
+    let enabled: bool = msg![env; this isEnabled];
+    if !enabled { return false; }
 
     if env.objc.borrow::<UITextFieldHostObject>(this).editing {
         return true;

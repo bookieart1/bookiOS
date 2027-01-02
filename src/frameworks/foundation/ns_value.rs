@@ -17,6 +17,7 @@ use crate::frameworks::core_foundation::cf_number::{
     kCFNumberLongLongType, kCFNumberLongType, kCFNumberNSIntegerType, kCFNumberSInt16Type,
     kCFNumberSInt32Type, kCFNumberSInt64Type, kCFNumberSInt8Type, kCFNumberShortType, CFNumberType,
 };
+use crate::frameworks::core_graphics::cg_affine_transform::CGAffineTransform;
 use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_keyed_archiver::get_value_to_encode_for_current_key;
 use crate::frameworks::foundation::NSInteger;
@@ -56,9 +57,18 @@ pub(super) enum NSValueHostObject {
     CGPoint(CGPoint),
     CGSize(CGSize),
     CGRect(CGRect),
+    CGAffineTransform(CGAffineTransform),
     CATransform3D(CATransform3D),
     NSRange(NSRange),
 }
+fn cached_encoding(env: &mut crate::Environment, encoding: &[u8]) -> ConstPtr<u8> {
+    let cache = &mut env.framework_state.foundation.ns_value.raw_objc_type_encodings;
+    if let Some(&stored) = cache.get(encoding) { return stored; }
+    let stored = env.mem.alloc_and_write_cstr(encoding).cast_const();
+    cache.insert(encoding.to_vec(), stored);
+    stored
+}
+
 impl HostObject for NSValueHostObject {}
 
 macro_rules! impl_AsValue {
@@ -299,23 +309,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let (_, size, _) = super::ns_method_signature::parse_type_layout(env, obj_c_type);
     let stored_bytes = env.mem.bytes_at(bytes.cast(), size).to_vec();
     let type_bytes = env.mem.cstr_at(obj_c_type).to_vec();
-    let stored_type = if let Some(&stored) = env
-        .framework_state
-        .foundation
-        .ns_value
-        .raw_objc_type_encodings
-        .get(&type_bytes)
-    {
-        stored
-    } else {
-        let stored = env.mem.alloc_and_write_cstr(&type_bytes).cast_const();
-        env.framework_state
-            .foundation
-            .ns_value
-            .raw_objc_type_encodings
-            .insert(type_bytes, stored);
-        stored
-    };
+    let stored_type = cached_encoding(env, &type_bytes);
     let host_object = Box::new(NSValueHostObject::Raw {
         bytes: stored_bytes,
         obj_c_type: stored_type,
@@ -350,6 +344,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)valueWithCGRect:(CGRect)value {
     let host_object = Box::new(NSValueHostObject::CGRect(value));
     let new = env.objc.alloc_object(this, host_object, &mut env.mem);
+    autorelease(env, new)
+}
+
++ (id)valueWithCGAffineTransform:(CGAffineTransform)value {
+    let host = Box::new(NSValueHostObject::CGAffineTransform(value));
+    let new = env.objc.alloc_object(this, host, &mut env.mem);
     autorelease(env, new)
 }
 
@@ -389,39 +389,57 @@ pub const CLASSES: ClassExports = objc_classes! {
         CGPoint(v) => env.mem.write(buffer.cast(), *v),
         CGSize(v) => env.mem.write(buffer.cast(), *v),
         CGRect(v) => env.mem.write(buffer.cast(), *v),
+        CGAffineTransform(v) => env.mem.write(buffer.cast(), *v),
         CATransform3D(v) => env.mem.write(buffer.cast(), *v),
         NSRange(v) => env.mem.write(buffer.cast(), *v),
     }
 }
 
 - (ConstPtr<u8>)objCType {
+    use NSValueHostObject::*;
+    // Guest CGFloat and NSUInteger are both 32 bits.
+    let encoding: &[u8] = match env.objc.borrow::<NSValueHostObject>(this) {
+        Raw { obj_c_type, .. } => return *obj_c_type,
+        NonretainedObject(_) => b"@",
+        CGPoint(_) => b"{CGPoint=ff}",
+        CGSize(_) => b"{CGSize=ff}",
+        CGRect(_) => b"{CGRect={CGPoint=ff}{CGSize=ff}}",
+        CGAffineTransform(_) => b"{CGAffineTransform=ffffff}",
+        CATransform3D(_) => b"{CATransform3D=ffffffffffffffff}",
+        NSRange(_) => b"{_NSRange=II}",
+    };
+    cached_encoding(env, encoding)
+}
+
+- (CGAffineTransform)CGAffineTransformValue {
     match env.objc.borrow::<NSValueHostObject>(this) {
-        NSValueHostObject::Raw { obj_c_type, .. } => *obj_c_type,
-        _ => unimplemented!("objCType for specialized NSValue"),
+        NSValueHostObject::CGAffineTransform(v) => *v,
+        NSValueHostObject::Raw {bytes, obj_c_type} if bytes.len() == 24 &&
+            env.mem.cstr_at(*obj_c_type) == b"{CGAffineTransform=ffffff}" => {
+            let v = |i: usize| f32::from_le_bytes(bytes[i..i+4].try_into().unwrap());
+            CGAffineTransform { a:v(0), b:v(4), c:v(8), d:v(12), tx:v(16), ty:v(20) }
+        }
+        _ => unimplemented!("CGAffineTransformValue for unrelated NSValue"),
     }
 }
 
 - (CGPoint)CGPointValue {
-    let host_object = env.objc.borrow::<NSValueHostObject>(this);
-    match host_object {
-        NSValueHostObject::CGPoint(cg_point) => *cg_point,
-        _ => unimplemented!()
-    }
+    super::ns_object::unbox_point(env, this).expect("CGPointValue requires a matching point")
 }
 
 - (CGSize)CGSizeValue {
-    let host_object = env.objc.borrow::<NSValueHostObject>(this);
-    match host_object {
-        NSValueHostObject::CGSize(cg_size) => *cg_size,
-        _ => unimplemented!()
-    }
+    super::ns_object::unbox_size(env, this).expect("CGSizeValue requires a matching size")
 }
 
 - (CGRect)CGRectValue {
-    let host_object = env.objc.borrow::<NSValueHostObject>(this);
-    match host_object {
-        NSValueHostObject::CGRect(cg_rect) => *cg_rect,
-        _ => unimplemented!()
+    match env.objc.borrow::<NSValueHostObject>(this) {
+        NSValueHostObject::CGRect(rect) => *rect,
+        NSValueHostObject::Raw { bytes, obj_c_type } if bytes.len() == 16 &&
+            env.mem.cstr_at(*obj_c_type) == b"{CGRect={CGPoint=ff}{CGSize=ff}}" => {
+            let f = |i: usize| f32::from_le_bytes(bytes[i..i+4].try_into().unwrap());
+            CGRect { origin: CGPoint { x: f(0), y: f(4) }, size: CGSize { width: f(8), height: f(12) } }
+        }
+        _ => unimplemented!("CGRectValue requires a matching rectangle")
     }
 }
 
@@ -1198,6 +1216,42 @@ mod tests {
         assert_eq!(env.mem.cstr_at(saved), b"{GLPoint=fff}");
         release(env, pool);
         env.mem.free(bytes);
+    }
+
+    #[test]
+    fn phase33_affine_value_survives_type_and_byte_roundtrip() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(4096);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 4096;
+        let t = CGAffineTransform { a:0.0, b:1.0, c:-1.0, d:0.0, tx:4.25, ty:-9.0 };
+        let boxed: id = msg_class![env; NSValue valueWithCGAffineTransform:t];
+        let kind: ConstPtr<u8> = msg![env; boxed objCType];
+        let output = env.mem.alloc(24);
+        () = msg![env; boxed getValue:output];
+        let copy: id = msg_class![env; NSValue valueWithBytes:(output.cast_const()) objCType:kind];
+        let actual: CGAffineTransform = msg![env; copy CGAffineTransformValue];
+        assert_eq!(actual, t);
+        let second: ConstPtr<u8> = msg![env; copy objCType];
+        assert_eq!(second, kind);
+        let rect = CGRect { origin: CGPoint { x: 3.25, y: -9.5 }, size: CGSize { width: 320.0, height: 480.0 } };
+        let boxed: id = msg_class![env; NSValue valueWithCGRect:rect];
+        let kind: ConstPtr<u8> = msg![env; boxed objCType];
+        () = msg![env; boxed getValue:output];
+        let copy: id = msg_class![env; NSValue valueWithBytes:(output.cast_const()) objCType:kind];
+        let actual: CGRect = msg![env; copy CGRectValue];
+        assert_eq!(actual, rect);
+        let label: id = msg_class![env; UILabel new];
+        let key = crate::frameworks::foundation::ns_string::get_static_str(env, "frame");
+        () = msg![env; label setValue:copy forKey:key];
+        let observed: CGRect = msg![env; label frame];
+        assert_eq!(observed, rect);
+        let boxed_again: id = msg![env; label valueForKey:key];
+        let readback: CGRect = msg![env; boxed_again CGRectValue];
+        assert_eq!(readback, rect);
+        crate::objc::release(env, label);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+        env.mem.free(output);
     }
 
     #[test]

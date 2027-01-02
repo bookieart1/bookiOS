@@ -44,8 +44,10 @@ def validate(data,defaults,commit,run,version,resources,face_files):
   for marker in [('Codemagic build '+run if len(run)==24 else run),'display-trace swap=','display diagnostic enabled',version]:
    check(marker.encode() in exe,'missing executable evidence '+marker)
   check(b'--phase1=' not in exe,'desktop harness linked')
-  if version=='2.64':
+  if version=='2.65':
    verify_names(exe)
+   for token in [b'--disable-opengl-es2', b'OpenGL ES 2', b'_glGetAttribLocation', b'_glCreateShader', b'EAGLSharegroup', b'_glLinkProgram']:
+    check(token in exe, 'missing graphics feature '+token.decode())
    for name in b"_AudioConverterFillComplexBuffer _AudioUnitSetParameter _NSHTTPCookieName _kCFNull _NSUnderlyingErrorKey _CFStringCreateWithCharacters _CGRectDivide scanInteger: encodeInt32:forKey: animateWithDuration:delay:options:animations:completion: operatingSystemName rangeOfComposedCharacterSequencesForRange: _touchHLE_cancelUnavailable:".split():
     check(name in exe,'missing new API '+name.decode())
    check(b'Guest reported unhandled exception type=' in exe,'guest error diagnostic')
@@ -56,7 +58,7 @@ def validate(data,defaults,commit,run,version,resources,face_files):
   return dict(version=version,source=commit,run=run,ipa=sha256(data).hexdigest(),binary=sha256(exe).hexdigest(),defaults=sha256(defaults).hexdigest())
 if __name__=='__main__':
  file,commit,run,version=sys.argv[1:]
- check(version=='2.64','update marker expectations before next release')
+ check(version=='2.65','update marker expectations before next release')
  check(subprocess.check_output(['git','rev-parse','HEAD']).decode().strip()==commit,'checkout')
  expected=subprocess.check_output(['git','show',commit+':touchHLE_default_options.txt'])
  print(json.dumps(validate(Path(file).read_bytes(),expected,commit,run,version,embedded(lambda path:subprocess.check_output(['git','show',commit+':'+path])),fonts('.',commit))))

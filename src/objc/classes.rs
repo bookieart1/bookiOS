@@ -1555,10 +1555,16 @@ fn dynamic_class_pair_registration_and_fields() {
 }
 
 pub(super) fn objc_getClass(env: &mut Environment, name: ConstPtr<u8>) -> id {
-    let name_str = env.mem.cstr_at_utf8(name).unwrap();
-    env.objc
-        .get_class(name_str, false, &env.mem)
-        .unwrap_or_else(|| panic!("objc_getClass() for unimplemented class {name_str}"))
+    if name.is_null() { return nil; }
+    let Ok(name) = env.mem.cstr_at_utf8(name) else { return nil };
+    let name = name.to_owned();
+    env.objc.lookup_class(&name, &mut env.mem).unwrap_or(nil)
+}
+
+// There is no separate missing-class handler in the guest runtime.
+#[allow(non_snake_case)]
+pub(super) fn objc_lookUpClass(env: &mut Environment, name: ConstPtr<u8>) -> id {
+    objc_getClass(env, name)
 }
 
 pub(super) fn objc_getMetaClass(env: &mut Environment, name: ConstPtr<u8>) -> Class {

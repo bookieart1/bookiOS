@@ -488,7 +488,7 @@ impl HeapAllocator {
         self.external_chunks.get_size_with_base(base).is_some()
     }
 
-    pub(super) fn live_size(&self, base: VAddr) -> Option<u32> {
+    pub(crate) fn live_size(&self, base: VAddr) -> Option<u32> {
         self.used_chunks.get_size_with_base(base)
             .or_else(|| self.external_chunks.get_size_with_base(base)).map(|size| size.get())
     }

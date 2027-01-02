@@ -37,6 +37,7 @@ pub const DYLIB: HostDylib = HostDylib {
 pub struct State {
     devices: HashMap<MutPtr<GuestALCdevice>, *mut ALCdevice>,
     contexts: HashMap<MutPtr<GuestALCcontext>, OpenALContext>,
+    device_strings: HashMap<(bool, ALenum), ConstPtr<u8>>,
     strings_cache: HashMap<ALenum, ConstPtr<u8>>,
     current_ctx: MutPtr<GuestALCcontext>,
     warned_invalid_contexts: HashSet<MutPtr<GuestALCcontext>>,
@@ -45,7 +46,7 @@ pub struct State {
     warned_null_device: bool,
     warned_mixer_rate: bool,
     warned_mixer_get_rate: bool,
-    warned_mixer_output_rate_proc: bool,
+    warned_missing_proc: bool,
     warned_invalid_host_devices: HashSet<*mut ALCdevice>,
     zombie_crisis_lifetime_diagnostic_events: u8,
 }
@@ -146,16 +147,17 @@ fn alcOpenDevice(env: &mut Environment, devicename: ConstPtr<u8>) -> MutPtr<Gues
         // And if not, we return NULL.
 
         let d_name = alcGetString(env, Ptr::null(), ALC_DEVICE_SPECIFIER);
+        if d_name.is_null() {
+            return Ptr::null();
+        }
         if strcmp(env, d_name, devicename) != 0 {
             log!(
                 "Unsupported device name {:?}, supported is {:?}. Returning NULL",
                 env.mem.cstr_at_utf8(devicename),
                 env.mem.cstr_at_utf8(d_name)
             );
-            env.mem.free(d_name.cast_mut().cast());
             return Ptr::null();
         }
-        env.mem.free(d_name.cast_mut().cast());
     }
 
     let res = unsafe { al::alcOpenDevice(std::ptr::null()) };
@@ -166,6 +168,7 @@ fn alcOpenDevice(env: &mut Environment, devicename: ConstPtr<u8>) -> MutPtr<Gues
 
     let guest_res = env.mem.alloc_and_write(GuestALCdevice { _filler: 0 });
     let state = State::get(env);
+    state.query_errors.remove(&guest_res);
     state.devices.insert(guest_res, res);
     state.warned_invalid_devices.remove(&guest_res);
     // Remove from host-side device warnings as host pointer is reused.
@@ -191,6 +194,7 @@ fn alcCloseDevice(env: &mut Environment, device: MutPtr<GuestALCdevice>) -> bool
         }
         return false;
     };
+    State::get(env).query_errors.remove(&device);
     env.mem.free(device.cast());
     let res = unsafe { al::alcCloseDevice(host_device) };
     log_dbg!("alcCloseDevice({:?}) => {:?}", device, res,);
@@ -224,13 +228,44 @@ fn alcGetString(
     device: MutPtr<GuestALCdevice>,
     param: ALenum,
 ) -> ConstPtr<u8> {
-    assert!(device.is_null());
-
-    let res = unsafe { al::alcGetString(std::ptr::null_mut(), param) };
-    let s = unsafe { CStr::from_ptr(res) };
-    log_dbg!("alcGetString({:?}) => {:?}", param, s);
-    log!("TODO: alcGetString({}) leaks memory", param);
-    env.mem.alloc_and_write_cstr(s.to_bytes()).cast_const()
+    let state = State::get(env);
+    let host = if device.is_null() {
+        std::ptr::null_mut()
+    } else if let Some(&host) = state.devices.get(&device) {
+        host
+    } else {
+        // alcGetError already identifies unregistered handles.
+        return Ptr::null();
+    };
+    // The mixer exposes a single device. Keep borrowed strings alive for
+    // the session, including across repeated opens using a returned name.
+    let list = device.is_null() && param == ALC_DEVICE_SPECIFIER;
+    let key = (list, param);
+    if let Some(&ptr) = state.device_strings.get(&key) {
+        return ptr;
+    }
+    let bytes: &[u8] = match param {
+        ALC_DEVICE_SPECIFIER | al::ALC_DEFAULT_DEVICE_SPECIFIER | al::ALC_EXTENSIONS => {
+            let name = unsafe { al::alcGetString(host, param) };
+            if name.is_null() {
+                return Ptr::null();
+            }
+            let s = unsafe { CStr::from_ptr(name) };
+            if list { s.to_bytes_with_nul() } else { s.to_bytes() }
+        }
+        al::ALC_INVALID_DEVICE => b"Invalid Device",
+        al::ALC_INVALID_CONTEXT => b"Invalid Context",
+        al::ALC_INVALID_ENUM => b"Invalid Enum",
+        al::ALC_INVALID_VALUE => b"Invalid Value",
+        al::ALC_OUT_OF_MEMORY => b"Out of Memory",
+        _ => {
+            state.query_errors.entry(device).or_insert(al::ALC_INVALID_ENUM);
+            return Ptr::null();
+        }
+    };
+    let ptr = env.mem.alloc_and_write_cstr(bytes).cast_const();
+    State::get(env).device_strings.insert(key, ptr);
+    ptr
 }
 
 const STANDARD_CONTEXT_ATTRIBUTES: [ALCint; 5] = [
@@ -448,26 +483,27 @@ fn alcGetProcAddress(
     _device: ConstPtr<GuestALCdevice>,
     func_name: ConstPtr<u8>,
 ) -> MutVoidPtr {
-    let mangled_func_name = format!("_{}", env.mem.cstr_at_utf8(func_name).unwrap());
-    assert!(mangled_func_name.starts_with("_al"));
-
-    if let Ok(ptr) = env
-        .dyld
-        .create_proc_address(&mut env.mem, &mut env.cpu, &mangled_func_name)
-    {
-        Ptr::from_bits(ptr.addr_with_thumb_bit())
-    } else {
-        if mangled_func_name == "_alcMacOSMixerOutputRate" {
+    if func_name.is_null() {
+        return Ptr::null();
+    }
+    let Ok(name) = env.mem.cstr_at_utf8(func_name) else {
+        return Ptr::null();
+    };
+    if !name.starts_with("al") {
+        return Ptr::null();
+    }
+    let symbol = format!("_{name}");
+    match env.dyld.create_proc_address(&mut env.mem, &mut env.cpu, &symbol) {
+        Ok(ptr) => Ptr::from_bits(ptr.addr_with_thumb_bit()),
+        Err(()) => {
+            // An unavailable extension is an optional lookup, not a required import.
             let state = State::get(env);
-            if !state.warned_mixer_output_rate_proc {
-                log!("Tolerating nonexistent alcMacOSMixerOutputRate() func in alcGetProcAddress(), returning NULL.");
-                state.warned_mixer_output_rate_proc = true;
+            if !state.warned_missing_proc {
+                state.warned_missing_proc = true;
+                log!("OpenAL procedure {symbol} unavailable, returning NULL.");
             }
-            return Ptr::null();
+            Ptr::null()
         }
-        panic!(
-            "Request for procedure address for unimplemented OpenAL function {mangled_func_name}"
-        );
     }
 }
 
@@ -1193,3 +1229,41 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(alSourceRewindv(_, _)),
     export_c_func!(alSpeedOfSound(_)),
 ];
+
+#[test]
+fn phase33_optional_audio_extension_lookup() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    for name in ["alcMacOSXRenderingQuality", "alcMacOSMixerOutputRate", "alUnknown", "malloc"] {
+        let ptr = env.mem.alloc_and_write_cstr(name.as_bytes());
+        assert!(alcGetProcAddress(env, Ptr::null(), ptr.cast_const()).is_null());
+        assert!(alGetProcAddress(env, ptr.cast_const()).is_null());
+        env.mem.free(ptr.cast());
+    }
+    let valid = env.mem.alloc_and_write_cstr(b"alGetError");
+    assert!(!alGetProcAddress(env, valid.cast_const()).is_null());
+    env.mem.free(valid.cast());
+}
+
+#[test]
+fn phase33_device_string_lifetime() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let list = alcGetString(env, Ptr::null(), ALC_DEVICE_SPECIFIER);
+    let len = env.mem.cstr_at(list).len() as u32;
+    assert!(len > 0);
+    assert_eq!(env.mem.read(list + (len + 1)), 0);
+    for _ in 0..2 {
+        let dev = alcOpenDevice(env, list);
+        assert!(!dev.is_null());
+        let name = alcGetString(env, dev, ALC_DEVICE_SPECIFIER);
+        assert_eq!(strcmp(env, name, list), 0);
+        assert_eq!(name, alcGetString(env, dev, ALC_DEVICE_SPECIFIER));
+        let extensions = alcGetString(env, dev, al::ALC_EXTENSIONS);
+        assert!(env.mem.cstr_at(extensions).is_empty());
+        assert!(alcGetString(env, dev, -1).is_null());
+        assert_eq!(alcGetError(env, dev), al::ALC_INVALID_ENUM);
+        assert_eq!(alcGetError(env, dev), al::ALC_NO_ERROR);
+        assert!(alcCloseDevice(env, dev));
+        assert!(alcGetString(env, dev, ALC_DEVICE_SPECIFIER).is_null());
+        assert_eq!(alcGetError(env, dev), al::ALC_INVALID_DEVICE);
+    }
+}

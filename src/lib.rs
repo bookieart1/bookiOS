@@ -423,14 +423,15 @@ fn run_app(
     echo!();
 
     if let Some(version) = minimum_os_version {
-        let (major, minor_etc) = version.split_once('.').unwrap();
-        let minor = minor_etc
-            .split_once('.')
-            .map_or(minor_etc, |(minor, _etc)| minor);
-        let major: u32 = major.parse().unwrap();
-        let minor: u32 = minor.parse().unwrap();
-        if major > 4 || (major == 4 && minor > 0) {
-            echo!("Warning: app requires OS version {}. Only apps for iOS 4.0 and earlier are currently supported.", version);
+        let mut parts = version.split('.');
+        let major = parts.next().unwrap_or_default().parse::<u32>();
+        let minor = parts.next().unwrap_or("0").parse::<u32>();
+        if let (Ok(major), Ok(minor)) = (major, minor) {
+            if (major, minor) > (4, 0) {
+                echo!("Warning: app requires OS version {}. Only apps for iOS 4.0 and earlier are currently supported.", version);
+            }
+        } else {
+            echo!("Warning: could not interpret minimum OS version {:?}", version);
         }
     }
 

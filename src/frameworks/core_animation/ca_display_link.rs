@@ -90,6 +90,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     let interval = frameInterval as f64 / 60.0;
     let ns_timer = env.objc.borrow::<CADisplayLinkHostObject>(this).ns_timer;
+    if ns_timer == nil { return; }
     set_time_interval(env, ns_timer, interval);
     env.objc.borrow_mut::<CADisplayLinkHostObject>(this).frame_interval = frameInterval;
 }
@@ -101,6 +102,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())addToRunLoop:(id)run_loop forMode:(NSRunLoopMode)mode {
     log_dbg!("[(CADisplayLink*){:?} addToRunLoop:{:?} forMode:{:?}]", this, run_loop, mode);
     let ns_timer = env.objc.borrow::<CADisplayLinkHostObject>(this).ns_timer;
+    if ns_timer == nil { return; }
     env.diagnostic_campaign_event(
         "display-link",
         "schedule display-link,run-loop,mode,timer",
@@ -111,8 +113,15 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())invalidate {
     log_dbg!("[(CADisplayLink*){:?} invalidate]", this);
-    let ns_timer = env.objc.borrow::<CADisplayLinkHostObject>(this).ns_timer;
-    () = msg![env; ns_timer invalidate];
+    // Detach first. Invalidating the timer can release the link, and
+    // releasing the target can call back into invalidate.
+    let host = env.objc.borrow_mut::<CADisplayLinkHostObject>(this);
+    let ns_timer = std::mem::replace(&mut host.ns_timer, nil);
+    let target = std::mem::replace(&mut host.target, nil);
+    if ns_timer != nil {
+        () = msg![env; ns_timer invalidate];
+    }
+    release(env, target);
 }
 
 - (())dealloc {
@@ -129,7 +138,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         paused,
         ..
     } = env.objc.borrow::<CADisplayLinkHostObject>(this);
-    assert_eq!(ns_timer, timer);
+    if ns_timer == nil || ns_timer != timer { return; }
     if paused {
         env.diagnostic_campaign_event(
             "display-link",
@@ -149,7 +158,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     );
     env.objc.borrow_mut::<CADisplayLinkHostObject>(this).timestamp = timestamp;
     // Signature is `- (void) selector:(CADisplayLink *)sender;`
+    retain(env, target);
     () = msg_send(env, (target, selector.unwrap(), this));
+    release(env, target);
 }
 
 @end
@@ -160,6 +171,27 @@ pub const CLASSES: ClassExports = objc_classes! {
 mod tests {
     use super::*;
     use crate::Environment;
+
+    #[test]
+    fn phase33_display_link_invalidation_detaches_once() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let target: id = msg_class![env; NSObject new];
+        let timer: id = msg_class![env; NSTimer new];
+        let link: id = msg_class![env; CADisplayLink new];
+        retain(env, target);
+        let host = env.objc.borrow_mut::<CADisplayLinkHostObject>(link);
+        host.target = target;
+        host.ns_timer = timer;
+        () = msg![env; link invalidate];
+        release(env, timer);
+        () = msg![env; link invalidate];
+        () = msg![env; link setFrameInterval:2i32];
+        () = msg![env; link _touchHLE_displayLinkTimerDidFire:timer];
+        assert_eq!(env.objc.refcount_for_diagnostics(target), Some(1));
+        release(env, link);
+        assert_eq!(env.objc.refcount_for_diagnostics(target), Some(1));
+        release(env, target);
+    }
 
     #[test]
     fn development_256_display_link_exposes_default_and_updated_frame_interval() {

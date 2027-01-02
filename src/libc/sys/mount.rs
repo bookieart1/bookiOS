@@ -46,7 +46,7 @@ pub struct statfs {
 }
 unsafe impl SafeRead for statfs {}
 
-fn fake_statfs() -> statfs {
+pub(crate) fn fake_statfs() -> statfs {
     // Values are taken from a test run of iOS 4.3 Simulator
     let mut statfs = statfs {
         f_bsize: 4096,

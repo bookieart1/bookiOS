@@ -103,7 +103,7 @@ fn point_setter(types: &str) -> bool {
     types.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with("{CGPoint=ff}")
 }
 
-fn unbox_point(env: &Environment, value: id) -> Option<crate::frameworks::core_graphics::CGPoint> {
+pub(super) fn unbox_point(env: &Environment, value: id) -> Option<crate::frameworks::core_graphics::CGPoint> {
     use super::ns_value::NSValueHostObject;
     use crate::frameworks::core_graphics::CGPoint;
     match env.objc.get_host_object(value)?.as_any().downcast_ref::<NSValueHostObject>()? {
@@ -136,7 +136,7 @@ fn size_setter(types: &str) -> bool {
     types.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with("{CGSize=ff}")
 }
 
-fn unbox_size(env: &Environment, value: id) -> Option<crate::frameworks::core_graphics::CGSize> {
+pub(super) fn unbox_size(env: &Environment, value: id) -> Option<crate::frameworks::core_graphics::CGSize> {
     use super::ns_value::NSValueHostObject;
     use crate::frameworks::core_graphics::CGSize;
     match env.objc.get_host_object(value)?.as_any().downcast_ref::<NSValueHostObject>()? {
@@ -613,9 +613,27 @@ pub const CLASSES: ClassExports = objc_classes! {
     });
 
     if let Some(sel) = getter {
-        let return_type = env.objc.class_get_method_types(class, sel)
-            .and_then(|types| types.chars().next())
-            .unwrap_or(TYPE_UNDEF);
+        // Preserve the full return encoding for structure-valued getters.
+        // The getter may carry stack offsets after the return type.
+        let encoding = env.objc.class_get_method_types(class, sel).unwrap_or("");
+        if encoding.starts_with("{CGRect={CGPoint=ff}{CGSize=ff}}") {
+            let rect: crate::frameworks::core_graphics::CGRect = msg_send(env, (this, sel));
+            return msg_class![env; NSValue valueWithCGRect:rect];
+        }
+        if encoding.starts_with("{CGAffineTransform=ffffff}") {
+            let transform: crate::frameworks::core_graphics::cg_affine_transform::CGAffineTransform =
+                msg_send(env, (this, sel));
+            return msg_class![env; NSValue valueWithCGAffineTransform:transform];
+        }
+        if encoding.starts_with("{CGPoint=ff}") {
+            let point: crate::frameworks::core_graphics::CGPoint = msg_send(env, (this, sel));
+            return msg_class![env; NSValue valueWithCGPoint:point];
+        }
+        if encoding.starts_with("{CGSize=ff}") {
+            let size: crate::frameworks::core_graphics::CGSize = msg_send(env, (this, sel));
+            return msg_class![env; NSValue valueWithCGSize:size];
+        }
+        let return_type = encoding.chars().next().unwrap_or(TYPE_UNDEF);
         return match return_type {
             TYPE_ID | TYPE_CLASS => msg_send(env, (this, sel)),
             TYPE_BOOL => {
@@ -807,8 +825,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     let class: Class = ObjC::read_isa(this, &env.mem);
     let class_name_string = env.objc.get_class_name(class).to_owned();
     let key_string = to_rust_string(env, key);
-    panic!("Object {:?} of class {:?} ({:?}) does not have a value for {} ({:?})",
-        this, class_name_string, class, key_string, key);
+    let mut fields = env.objc.debug_all_class_ivars_as_strings(class);
+    fields.sort_unstable();
+    fields.truncate(32);
+    panic!("Object {:?} of class {:?} ({:?}) does not have a value for {} ({:?}), declared fields (first 32): {:?}",
+        this, class_name_string, class, key_string, key, fields);
 }
 
 - (())setValue:(id)value
@@ -925,6 +946,15 @@ pub const CLASSES: ClassExports = objc_classes! {
                         _ => None,
                     }.expect("expected a matching unsigned pair");
                     () = msg_send(env,(this,sel,a,b));
+                }
+                '{' if types.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with("{CGRect={CGPoint=ff}{CGSize=ff}}") => {
+                    let rect: crate::frameworks::core_graphics::CGRect = msg![env; value CGRectValue];
+                    () = msg_send(env, (this, sel, rect));
+                }
+                '{' if types.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with("{CGAffineTransform=ffffff}") => {
+                    let affine: crate::frameworks::core_graphics::cg_affine_transform::CGAffineTransform =
+                        msg![env; value CGAffineTransformValue];
+                    () = msg_send(env, (this, sel, affine));
                 }
                 '{' if point_setter(&types) => {
                     let point = unbox_point(env, value).expect("CGPoint setter requires a matching point value");
@@ -1120,6 +1150,11 @@ forUndefinedKey:(id)key { // NSString*
 - (())performSelectorInBackground:(SEL)sel
                        withObject:(id)arg {
     detach_new_thread_inner(env, sel, this, arg, /* tolerate_type_mismatch: */ true)
+}
+
+- (())performSelector:(SEL)sel withObject:(id)arg afterDelay:(NSTimeInterval)delay inModes:(id)modes {
+    let run_loop: id = msg_class![env; NSRunLoop currentRunLoop];
+    super::ns_run_loop::schedule_in_modes(env, run_loop, this, sel, arg, delay, 0, modes);
 }
 
 - (())performSelector:(SEL)sel withObject:(id)arg afterDelay:(NSTimeInterval)delay {

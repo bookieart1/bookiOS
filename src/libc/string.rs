@@ -15,6 +15,7 @@ use super::generic_char::GenericChar;
 #[derive(Default)]
 pub struct State {
     strtok: Option<MutPtr<u8>>,
+    path_buffers: [Option<MutPtr<u8>>; 2],
 }
 
 fn strtok(env: &mut Environment, s: MutPtr<u8>, sep: ConstPtr<u8>) -> MutPtr<u8> {
@@ -192,6 +193,10 @@ fn memcmp(env: &mut Environment, a: ConstVoidPtr, b: ConstVoidPtr, size: GuestUS
     GenericChar::<u8>::memcmp(env, a.cast(), b.cast(), size)
 }
 pub(crate) fn strlen(env: &mut Environment, s: ConstPtr<u8>) -> GuestUSize {
+    #[cfg(windows)]
+    if s.is_null() && env.quit_deadline.is_some() && env.options.display_trace && crate::phase1::automated() {
+        crate::objc::dump_quit_calls();
+    }
     GenericChar::<u8>::strlen(env, s)
 }
 pub(super) fn strcpy(env: &mut Environment, dest: MutPtr<u8>, src: ConstPtr<u8>) -> MutPtr<u8> {
@@ -393,7 +398,51 @@ fn strlcpy(
     GenericChar::<u8>::strlcpy(env, dst, src, size)
 }
 
+// Darwin libgen uses separate static storage. Preserve bytes and internal
+// separators, including non-UTF-8 names. Never convert via a host Path.
+fn path_component(env: &mut Environment, path: ConstPtr<u8>, parent: bool) -> MutPtr<u8> {
+    const CAPACITY: u32 = 1024;
+    let bytes = if path.is_null() { &[][..] } else { env.mem.cstr_at(path) };
+    let part: &[u8] = match bytes.iter().rposition(|&b| b != b'/') {
+        None if bytes.is_empty() => b".",
+        None => b"/",
+        Some(last) => {
+            let trimmed = &bytes[..=last];
+            match trimmed.iter().rposition(|&b| b == b'/') {
+                None if parent => b".",
+                None => trimmed,
+                Some(i) if parent => match trimmed[..i].iter().rposition(|&b| b != b'/') {
+                    Some(end) => &trimmed[..=end],
+                    None => b"/",
+                },
+                Some(i) => &trimmed[i + 1..],
+            }
+        }
+    };
+    if part.len() >= CAPACITY as usize {
+        super::errno::set_errno(env, super::errno::ENAMETOOLONG);
+        return Ptr::null();
+    }
+    // The input can itself be a previous result.
+    let part = part.to_vec();
+    let slot = &mut env.libc_state.string.path_buffers[parent as usize];
+    let result = *slot.get_or_insert_with(|| env.mem.alloc(CAPACITY).cast());
+    let out = env.mem.bytes_at_mut(result, part.len() as u32 + 1);
+    out[..part.len()].copy_from_slice(&part);
+    out[part.len()] = 0;
+    result
+}
+
+fn basename(env: &mut Environment, path: ConstPtr<u8>) -> MutPtr<u8> {
+    path_component(env, path, false)
+}
+fn dirname(env: &mut Environment, path: ConstPtr<u8>) -> MutPtr<u8> {
+    path_component(env, path, true)
+}
+
 pub const FUNCTIONS: FunctionExports = &[
+    export_c_func!(basename(_)),
+    export_c_func!(dirname(_)),
     export_c_func!(strtok(_, _)),
     export_c_func!(bzero(_, _)),
     export_c_func!(bcopy(_, _, _)),

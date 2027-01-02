@@ -152,11 +152,13 @@ const CONSTANTS: ConstantExports = &[
     (
         "_kCFCoreFoundationVersionNumber",
         HostConstant::Custom(|env| {
-            let version_number_ptr = env.mem.alloc_and_write(478.26f64); // iPhoneOS 2.1
-            env.mem
-                .alloc_and_write(version_number_ptr)
-                .cast()
-                .cast_const()
+            // A C double, not a pointer-valued export. Keep the existing
+            // profile value until the legacy OS profiles are reconciled.
+            let slot = env.mem.alloc_and_write(478.26f64);
+            if env.options.display_trace && !env.options.direct_memory_access {
+                env.mem.cf_version_read_probe = Some(slot.to_bits());
+            }
+            slot.cast().cast_const()
         }),
     ),
 ];

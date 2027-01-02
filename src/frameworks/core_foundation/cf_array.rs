@@ -111,7 +111,8 @@ fn CFArrayCreateMutable(
             (!equal.to_ptr().is_null()).then_some(equal),
         );
     }
-    ns_array::set_fixed_capacity(env, array, capacity.try_into().unwrap());
+    // Apple CF-550.43 CFArray.c uses growable deque storage even for
+    // positive capacities. Let Vec allocate lazily as elements arrive.
     array
 }
 
@@ -196,7 +197,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn positive_capacity_is_a_fixed_bound_and_reopens_after_removal() {
+    fn positive_capacity_permits_removal_and_reinsertion() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let array = CFArrayCreateMutable(&mut env, kCFAllocatorDefault, 2, ConstVoidPtr::null());
         let first = ConstVoidPtr::from_bits(0x10);
@@ -215,13 +216,17 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "fixed-capacity CFMutableArray cannot exceed capacity 2")]
-    fn positive_capacity_rejects_growth_past_the_bound() {
+    fn phase33_positive_capacity_allows_growth() {
         let mut env = Environment::new_fake_for_test_with_thread();
-        let array = CFArrayCreateMutable(&mut env, kCFAllocatorDefault, 2, ConstVoidPtr::null());
-        CFArrayAppendValue(&mut env, array, ConstVoidPtr::from_bits(0x10));
-        CFArrayAppendValue(&mut env, array, ConstVoidPtr::from_bits(0x20));
-        CFArrayAppendValue(&mut env, array, ConstVoidPtr::from_bits(0x30));
+        let array = CFArrayCreateMutable(&mut env, kCFAllocatorDefault, 10, ConstVoidPtr::null());
+        for i in 1..=33 {
+            CFArrayAppendValue(&mut env, array, ConstVoidPtr::from_bits(i));
+        }
+        assert_eq!(CFArrayGetCount(&mut env, array), 33);
+        for i in 0..33 {
+            assert_eq!(CFArrayGetValueAtIndex(&mut env, array, i), ConstVoidPtr::from_bits(i as u32 + 1));
+        }
+        crate::objc::release(&mut env, array);
     }
 
     #[test]

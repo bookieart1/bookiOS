@@ -48,6 +48,7 @@ struct NSThreadHostObject {
     finished: bool,
     /// Set by `cancel`. The thread itself checks this with `isCancelled`.
     cancelled: bool,
+    name: id,
     stack_size: NSUInteger,
     tolerate_type_mismatch: bool,
     before_start: Vec<(id, SEL, id)>,
@@ -142,6 +143,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         execution_retained: false,
         finished: false,
         cancelled: false,
+        name: nil,
         stack_size: Mem::SECONDARY_THREAD_DEFAULT_STACK_SIZE,
         tolerate_type_mismatch: false,
         before_start: Vec::new(),
@@ -196,6 +198,14 @@ pub const CLASSES: ClassExports = objc_classes! {
                      toTarget:(id)target
                    withObject:(id)object {
     detach_new_thread_inner(env, selector, target, object, /* tolerate_type_mismatch: */ false)
+}
+
++ (())_touchHLE_dispatchDeadlines:(id)_unused {
+    crate::libc::dispatch::dispatch_deadlines(env);
+}
+
++ (())_touchHLE_dispatchWorker:(id)_unused {
+    crate::libc::dispatch::worker(env);
 }
 
 + (())exit {
@@ -298,7 +308,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())setName:(id)name { // NSString *
-    todo_objc_setter!(this, name);
+    let copy: id = msg![env; name copy];
+    let old = std::mem::replace(&mut env.objc.borrow_mut::<NSThreadHostObject>(this).name, copy);
+    release(env, old);
+}
+
+- (id)name {
+    env.objc.borrow::<NSThreadHostObject>(this).name
 }
 
 // "To change the stack size, you must set this property before starting your
@@ -353,6 +369,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, target);
     release(env, object);
     release(env, thread_dictionary);
+    let name = env.objc.borrow::<NSThreadHostObject>(this).name;
+    release(env, name);
     env.objc.dealloc_object(this, &mut env.mem)
 }
 

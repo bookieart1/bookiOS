@@ -162,15 +162,11 @@ mod tests {
         let sheet: id = msg_class![env; UIActionSheet alloc];
         let sheet: id = msg![env; sheet init];
         let destructive_index = add_button(env, sheet, destructive);
-        env.objc
-            .borrow_mut::<UIAlertViewHostObject>(sheet)
-            .destructive_button_index = destructive_index;
+        () = msg![env; sheet setDestructiveButtonIndex:destructive_index];
         add_button(env, sheet, other);
         let cancel = ns_string::get_static_str(env, "Cancel");
         let cancel_index = add_button(env, sheet, cancel);
-        env.objc
-            .borrow_mut::<UIAlertViewHostObject>(sheet)
-            .cancel_button_index = cancel_index;
+        () = msg![env; sheet setCancelButtonIndex:cancel_index];
         let destructive_index: NSInteger = msg![env; sheet destructiveButtonIndex];
         let cancel_index: NSInteger = msg![env; sheet cancelButtonIndex];
         let button_count: NSInteger = msg![env; sheet numberOfButtons];
@@ -726,6 +722,9 @@ destructiveButtonTitle:(id)destructive_title
     this
 }
 
+- (())setDestructiveButtonIndex:(NSInteger)index {
+    env.objc.borrow_mut::<UIAlertViewHostObject>(this).destructive_button_index = index;
+}
 - (NSInteger)destructiveButtonIndex {
     env.objc.borrow::<UIAlertViewHostObject>(this).destructive_button_index
 }

@@ -394,6 +394,21 @@ pub fn lookup_imp_for_class(
     }
 }
 
+// Preserve the end of long teardown sequences without logging guest values.
+#[cfg(windows)]
+thread_local! {
+    static QUIT_CALLS: std::cell::RefCell<std::collections::VecDeque<(usize, id, String, u32)>> =
+        std::cell::RefCell::new(std::collections::VecDeque::new());
+}
+#[cfg(windows)]
+pub(crate) fn dump_quit_calls() {
+    QUIT_CALLS.with(|calls| {
+        for (thread, receiver, selector, caller) in calls.borrow().iter() {
+            log!("quit-call t={thread} {receiver:?} {selector} lr={caller:#x}");
+        }
+    });
+}
+
 /// The core implementation of `objc_msgSend`, the main function of Objective-C.
 ///
 /// Note that while only two parameters (usually receiver and selector) are
@@ -418,6 +433,16 @@ fn objc_msgSend_inner(
     #[cfg(windows)]
     if crate::phase1::load_trace::active() {
         crate::phase1::load_trace::note(env.current_thread, selector.as_str(&env.mem), env.cpu.regs()[14]);
+    }
+    #[cfg(windows)]
+    if env.quit_deadline.is_some() && env.options.display_trace && crate::phase1::automated() {
+        QUIT_CALLS.with(|calls| {
+            let mut calls = calls.borrow_mut();
+            if calls.len() == 48 {
+                calls.pop_front();
+            }
+            calls.push_back((env.current_thread, receiver, selector.as_str(&env.mem).to_string(), env.cpu.regs()[14]));
+        });
     }
     let diagnostic_call = env.diagnostic_objc_begin(
         receiver.to_bits(),

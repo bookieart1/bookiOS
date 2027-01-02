@@ -27,6 +27,34 @@ pub(super) struct NSDataHostObject {
 }
 impl HostObject for NSDataHostObject {}
 
+// All mutable growth paths must detach from caller-owned storage before
+// growing it. Reallocating a borrowed pointer may free another object's data.
+fn reserve_bytes(env: &mut Environment, data: id, required: NSUInteger) {
+    let host = env.objc.borrow_mut::<NSDataHostObject>(data);
+    if required <= host.capacity { return; }
+    if env.options.display_trace && !host.free_when_done && !host.bytes.is_null() { log_once!("reach33 detached borrowed bytes"); }
+    if host.free_when_done && !host.bytes.is_null() {
+        host.bytes = env.mem.realloc(host.bytes, required);
+    } else {
+        let owned = env.mem.alloc(required);
+        if host.length != 0 {
+            env.mem.memmove(owned, host.bytes.cast_const(), host.length);
+        }
+        host.bytes = owned;
+        host.free_when_done = true;
+    }
+    host.capacity = required;
+}
+
+fn resize_bytes(env: &mut Environment, data: id, length: NSUInteger) {
+    reserve_bytes(env, data, length);
+    let host = env.objc.borrow_mut::<NSDataHostObject>(data);
+    if length > host.length {
+        env.mem.bytes_at_mut(host.bytes.cast(), length)[host.length as usize..].fill(0);
+    }
+    host.length = length;
+}
+
 const NS_DATA_READING_MAPPED_IF_SAFE: NSUInteger = 1 << 0;
 const NS_DATA_READING_UNCACHED: NSUInteger = 1 << 1;
 const NS_DATA_READING_MAPPED_ALWAYS: NSUInteger = 1 << 3;
@@ -596,21 +624,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())increaseLengthBy:(NSUInteger)add_len {
-    let &NSDataHostObject { bytes, length, capacity, .. } = env.objc.borrow(this);
-    let new_len = length.checked_add(add_len).unwrap();
-    let (new_bytes, new_capacity) = if new_len > capacity {
-        (env.mem.realloc(bytes, new_len), new_len)
-    } else {
-        (bytes, capacity)
-    };
-    if new_len > length {
-        env.mem.bytes_at_mut(new_bytes.cast(), new_len)[length as usize..].fill(0);
-    }
-    let host = env.objc.borrow_mut::<NSDataHostObject>(this);
-    host.length = new_len;
-    host.bytes = new_bytes;
-    host.capacity = new_capacity;
-    log_dbg!("increaseLengthBy bytes {:?}, new_bytes {:?}; length {}, new_len {}", bytes, new_bytes, length, new_len);
+    let length = env.objc.borrow::<NSDataHostObject>(this).length;
+    resize_bytes(env, this, length.checked_add(add_len).unwrap());
 }
 
 - (())appendData:(id)other_data { // NSData *
@@ -622,13 +637,20 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())appendBytes:(ConstPtr<u8>)append_bytes length:(NSUInteger)append_length {
-    let old_len = env.objc.borrow::<NSDataHostObject>(this).length;
-    let old_bytes = env.objc.borrow::<NSDataHostObject>(this).bytes;
-    () = msg![env; this increaseLengthBy:append_length];
-    let &NSDataHostObject { bytes, length, .. } = env.objc.borrow(this);
-    log_dbg!("appendBytes old_len {}, append_length {}, length {}", old_len, append_length, length);
-    log_dbg!("appendBytes old_bytes {:?}, append_bytes {:?}, bytes {:?}", old_bytes, append_bytes, bytes);
-    env.mem.memmove(bytes + old_len, append_bytes.cast(), append_length);
+    if append_length == 0 { return; }
+    let host = env.objc.borrow::<NSDataHostObject>(this);
+    let old_len = host.length;
+    // An append may refer to a subrange of our own buffer. Carry its
+    // offset across reallocation instead of reading the released block.
+    let offset = append_bytes.to_bits().checked_sub(host.bytes.to_bits())
+        .filter(|&start| start <= old_len && append_length <= old_len - start);
+    let total = old_len.checked_add(append_length).unwrap();
+    if env.options.display_trace && offset.is_some() && total > host.capacity { log_once!("reach33 aliased append across growth"); }
+    reserve_bytes(env, this, total);
+    let host = env.objc.borrow_mut::<NSDataHostObject>(this);
+    let source = offset.map_or(append_bytes.cast(), |start| (host.bytes + start).cast_const());
+    env.mem.memmove(host.bytes + old_len, source, append_length);
+    host.length = total;
 }
 
 - (())replaceBytesInRange:(NSRange)range withBytes:(ConstVoidPtr)source length:(NSUInteger)count {
@@ -642,19 +664,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     } else {
         env.mem.bytes_at(source.cast(), count).to_vec()
     };
-    if new_len > host.capacity {
-        if host.free_when_done && !host.bytes.is_null() {
-            host.bytes = env.mem.realloc(host.bytes, new_len);
-        } else {
-            let owned = env.mem.alloc(new_len);
-            if host.length != 0 {
-                env.mem.memmove(owned, host.bytes.cast_const(), host.length);
-            }
-            host.bytes = owned;
-            host.free_when_done = true;
-        }
-        host.capacity = new_len;
-    }
+    reserve_bytes(env, this, new_len);
+    let host = env.objc.borrow_mut::<NSDataHostObject>(this);
     if new_len != 0 {
         let bytes = env.mem.bytes_at_mut(host.bytes.cast(), new_len.max(host.length));
         let start = range.location as usize;
@@ -673,20 +684,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())setLength:(NSUInteger)new_length {
-    let &NSDataHostObject {bytes, length, capacity, .. } = env.objc.borrow(this);
-    let (new_bytes, new_capacity) = if new_length > capacity {
-        (env.mem.realloc(bytes, new_length), new_length)
-    } else {
-        (bytes, capacity)
-    };
-    if new_length > length {
-        env.mem.bytes_at_mut(new_bytes.cast(), new_length)[length as usize..].fill(0);
-    }
-    let host = env.objc.borrow_mut::<NSDataHostObject>(this);
-    host.length = new_length;
-    host.bytes = new_bytes;
-    host.capacity = new_capacity;
-    log_dbg!("setLength bytes {:?}, new_bytes {:?}; length {}, new_len {}", bytes, new_bytes, length, new_length);
+    resize_bytes(env, this, new_length);
 }
 
 @end

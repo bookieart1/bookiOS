@@ -18,7 +18,6 @@ use crate::Environment;
 use std::collections::HashSet;
 
 struct PointerSet {
-    capacity: usize,
     values: HashSet<ConstVoidPtr>,
 }
 impl HostObject for PointerSet {}
@@ -39,7 +38,7 @@ fn CFSetCreateMutable(
     callbacks: ConstPtr<SetCallbacks>,
 ) -> CFTypeRef {
     assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default());
-    let capacity = usize::try_from(capacity).expect("negative CFSet capacity");
+    assert!(capacity >= 0, "negative CFSet capacity");
     if !callbacks.is_null() {
         let table = env.mem.read(callbacks);
         assert!(table.version == 0);
@@ -48,7 +47,7 @@ fn CFSetCreateMutable(
     }
     let class = env.objc.get_known_class("_touchHLE_CFPointerSet", &mut env.mem);
     env.objc.alloc_object(class, Box::new(PointerSet {
-        capacity, values: HashSet::new(),
+        values: HashSet::new(),
     }), &mut env.mem)
 }
 
@@ -58,10 +57,8 @@ fn CFSetAddValue(env: &mut Environment, set: CFTypeRef, value: ConstVoidPtr) {
         () = msg![env; set addObject:object]; return;
     }
     let host = env.objc.borrow_mut::<PointerSet>(set);
-    if !host.values.contains(&value) {
-        assert!(host.capacity == 0 || host.values.len() < host.capacity, "CFSet capacity exceeded");
-        host.values.insert(value);
-    }
+    // CF-550.43 CFSetCreateMutable does not impose a membership limit.
+    host.values.insert(value);
 }
 
 fn CFSetContainsValue(env: &mut Environment, set: CFTypeRef, value: ConstVoidPtr) -> bool {
@@ -129,6 +126,22 @@ mod tests {
     use super::*;
     use crate::objc::{id, msg, msg_class};
     use crate::frameworks::core_foundation::{CFRelease, CFRetain};
+
+    #[test]
+    fn phase33_pointer_set_grows_and_preserves_identity() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let set = CFSetCreateMutable(env, kCFAllocatorDefault, 1, ConstPtr::null());
+        for i in 1..=32 {
+            let p = ConstVoidPtr::from_bits(i);
+            CFSetAddValue(env, set, p);
+            CFSetAddValue(env, set, p);
+        }
+        assert_eq!(CFSetGetCount(env, set), 32);
+        CFSetRemoveValue(env, set, ConstVoidPtr::from_bits(1));
+        assert_eq!(CFSetGetCount(env, set), 31);
+        assert!(CFSetContainsValue(env, set, ConstVoidPtr::from_bits(32)));
+        crate::objc::release(env, set);
+    }
 
     #[test]
     fn phase28_cf_set_bridges_foundation_equality_and_borrowed_values() {

@@ -28,6 +28,7 @@ struct NSTimerHostObject {
     user_info: id,
     repeats: bool,
     due_by: Option<Instant>,
+    invalidated: bool,
     /// If the timer is currently running its callback, this is set so that the
     /// re-entering the run loop from inside the callback doesn't cause an
     /// infinite loop.
@@ -36,6 +37,25 @@ struct NSTimerHostObject {
     run_loop: id,
 }
 impl HostObject for NSTimerHostObject {}
+
+// Keep distant dates dormant even on hosts with a narrower Instant range.
+fn timer_duration(seconds: f64) -> Duration {
+    Duration::from_secs_f64(seconds.max(0.0).min(1.0e11))
+}
+
+fn next_tick(now: Instant, overdue: Duration, interval: Duration) -> Instant {
+    // Advance strictly past now, including exact multiples and long suspensions.
+    let period = interval.as_nanos().max(1);
+    let delta = period - overdue.as_nanos() % period;
+    now + Duration::new((delta / 1_000_000_000) as u64, (delta % 1_000_000_000) as u32)
+}
+
+pub(crate) fn set_delay(env: &mut Environment, timer: id, seconds: f64) {
+    let host = env.objc.borrow_mut::<NSTimerHostObject>(timer);
+    if !host.invalidated {
+        host.due_by = Some(Instant::now() + timer_duration(seconds));
+    }
+}
 
 /// Caller owns the timer. Only the convenience factories autorelease it.
 pub(crate) fn new_timer(
@@ -52,7 +72,7 @@ pub(crate) fn new_timer(
     if crate::phase1::probe("audioFlow") {
         log!("audioFlow timer target={target:?} selector={selector:?} interval={ns_interval} repeats={repeats}");
     }
-    let rust_interval = Duration::from_secs_f64(ns_interval);
+    let rust_interval = timer_duration(ns_interval);
     let due_by = Instant::now().checked_add(rust_interval).unwrap();
 
     retain(env, target);
@@ -68,6 +88,7 @@ pub(crate) fn new_timer(
         repeats,
         due_by: Some(due_by),
         run_loop: nil,
+        invalidated: false,
         is_running_callback: false,
     });
     env.objc.alloc_object(class, host_object, &mut env.mem)
@@ -92,6 +113,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         repeats: false,
         due_by: None,
         run_loop: nil,
+        invalidated: false,
         is_running_callback: false,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
@@ -163,15 +185,13 @@ pub const CLASSES: ClassExports = objc_classes! {
               userInfo:(id)user_info
                repeats:(bool)repeats {
     let delay: NSTimeInterval = msg![env; fire_date timeIntervalSinceNow];
-    let due_by = Instant::now()
-        .checked_add(Duration::from_secs_f64(delay.max(0.0)))
-        .unwrap();
+    let due_by = Instant::now() + timer_duration(delay);
     let interval = interval.max(0.0001);
     retain(env, target);
     retain(env, user_info);
     let new_host_object = NSTimerHostObject {
         ns_interval: interval,
-        rust_interval: Duration::from_secs_f64(interval),
+        rust_interval: timer_duration(interval.max(0.0001)),
         target,
         selector,
         invokes_invocation: false,
@@ -179,6 +199,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         repeats,
         due_by: Some(due_by),
         run_loop: nil,
+        invalidated: false,
         is_running_callback: false,
     };
     let old_host_object = std::mem::replace(
@@ -218,46 +239,47 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())invalidate {
     let timer = env.objc.borrow_mut::<NSTimerHostObject>(this);
-    // Timer might already be invalid, don't try to remove it twice.
-    if timer.due_by.take().is_some() {
-        let run_loop = timer.run_loop;
-        if run_loop != nil {
-            ns_run_loop::remove_timer(env, run_loop, this);
-        }
+    if timer.invalidated { return; }
+    timer.invalidated = true;
+    timer.due_by = None;
+    let run_loop = timer.run_loop;
+    let target = std::mem::replace(&mut timer.target, nil);
+    let info = std::mem::replace(&mut timer.user_info, nil);
+    retain(env, this);
+    if run_loop != nil {
+        ns_run_loop::remove_timer(env, run_loop, this);
     }
+    release(env, target);
+    release(env, info);
+    release(env, this);
 }
 
 - (())fire {
-    let &NSTimerHostObject {
-        target,
-        selector,
-        repeats,
-        invokes_invocation,
-        ..
-    } = env.objc.borrow(this);
-
+    let host = env.objc.borrow_mut::<NSTimerHostObject>(this);
+    if host.due_by.is_none() || host.is_running_callback { return; }
+    host.is_running_callback = true;
+    let (target, selector, repeats, invocation) =
+        (host.target, host.selector, host.repeats, host.invokes_invocation);
+    retain(env, this);
+    retain(env, target);
     let pool: id = msg_class![env; NSAutoreleasePool new];
-
-    // Signature should be `- (void)timerDidFire:(NSTimer *)which`.
-    if invokes_invocation {
+    if invocation {
         let _: () = msg![env; target invoke];
     } else {
         let _: () = msg_send(env, (target, selector, this));
     }
-
-    release(env, pool);
-
     if !repeats {
         () = msg![env; this invalidate];
     }
+    env.objc.borrow_mut::<NSTimerHostObject>(this).is_running_callback = false;
+    release(env, target);
+    release(env, this);
+    release(env, pool);
 }
 
 - (())setFireDate:(id)fire_date {
     let delay: NSTimeInterval = msg![env; fire_date timeIntervalSinceNow];
-    let due_by = Instant::now()
-        .checked_add(Duration::from_secs_f64(delay.max(0.0)))
-        .unwrap();
-    env.objc.borrow_mut::<NSTimerHostObject>(this).due_by = Some(due_by);
+    set_delay(env, this, delay);
 }
 
 // TODO: more constructors
@@ -271,7 +293,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 pub fn set_time_interval(env: &mut Environment, timer: id, interval: NSTimeInterval) {
     let host_object = env.objc.borrow_mut::<NSTimerHostObject>(timer);
     host_object.ns_interval = interval;
-    host_object.rust_interval = Duration::from_secs_f64(interval);
+    host_object.rust_interval = timer_duration(interval.max(0.0001));
 }
 
 /// For use by `NSRunLoop`
@@ -327,6 +349,7 @@ pub(super) fn handle_timer(env: &mut Environment, timer: id) -> Option<Instant> 
     // Timer may be released when it's invalidated, so we need to retain it so
     // it's still around to pass to the timer target.
     retain(env, timer);
+    retain(env, target);
 
     // Advancing the timer before sending its message seems like a good idea
     // considering this function is potentially re-entrant.
@@ -343,15 +366,7 @@ pub(super) fn handle_timer(env: &mut Environment, timer: id) -> Option<Instant> 
         // should not try to catch up. For example, if the first firing is
         // scheduled for 01:00 but happens at 02:30, then the next firing should
         // be scheduled for 03:00.
-        // TODO: Use `.div_duration_f64()` once that is stabilized.
-        let advance_by = (overdue_by.as_secs_f64() / ns_interval).max(1.0).ceil();
-        assert!(advance_by == (advance_by as u32) as f64);
-        let advance_by = advance_by as u32;
-        if advance_by > 1 {
-            log_dbg!("Warning: Timer {:?} is lagging. It is overdue by {}s and has missed {} interval(s)!", timer, overdue_by.as_secs_f64(), advance_by - 1);
-        }
-        let advance_by = rust_interval.checked_mul(advance_by).unwrap();
-        Some(due_by.checked_add(advance_by).unwrap())
+        Some(next_tick(now, overdue_by, rust_interval))
     } else {
         ns_run_loop::remove_timer(env, run_loop, timer);
         None
@@ -390,10 +405,15 @@ pub(super) fn handle_timer(env: &mut Environment, timer: id) -> Option<Instant> 
         .borrow_mut::<NSTimerHostObject>(timer)
         .is_running_callback = false;
 
+    if !repeats {
+        () = msg![env; timer invalidate];
+    }
+    release(env, target);
+    let next = env.objc.borrow::<NSTimerHostObject>(timer).due_by;
     release(env, timer);
     release(env, pool);
 
-    new_due_by
+    next
 }
 
 #[cfg(test)]
@@ -423,4 +443,32 @@ mod tests {
         release(env, timer);
         release(env, date);
     }
+}
+
+#[test]
+fn phase33_timer_invalidation_is_final() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let class = env.objc.get_known_class("NSTimer", &mut env.mem);
+    let target: id = msg_class![env; NSObject new];
+    let selector = env.objc.lookup_selector("fire").unwrap();
+    let timer = new_timer(env, class, f64::INFINITY, target, selector, target, true);
+    assert_eq!(env.objc.get_refcount(target).get(), 3);
+    () = msg![env; timer invalidate];
+    assert_eq!(env.objc.get_refcount(target).get(), 1);
+    set_delay(env, timer, 0.);
+    () = msg![env; timer fire];
+    () = msg![env; timer invalidate];
+    let valid: bool = msg![env; timer isValid];
+    assert!(!valid);
+    release(env, timer);
+    release(env, target);
+    let now = Instant::now();
+    let period = Duration::from_micros(100);
+    assert_eq!(next_tick(now, Duration::from_secs(600000), period), now + period);
+    assert_eq!(next_tick(now, Duration::from_micros(151), period), now + Duration::from_micros(49));
+}
+
+#[cfg(test)]
+pub(crate) fn test_deadline(env: &Environment, timer: id) -> Option<Instant> {
+    env.objc.borrow::<NSTimerHostObject>(timer).due_by
 }

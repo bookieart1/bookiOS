@@ -24,11 +24,22 @@ use crate::Environment;
 #[derive(Default)]
 pub struct State {
     main_queue: Option<id>,
+    executing: Vec<(usize, id)>,
 }
 impl State {
     fn get(env: &mut Environment) -> &mut State {
         &mut env.framework_state.foundation.ns_operation
     }
+}
+
+// The cooperative scheduler may switch guest threads inside a callback.
+pub(crate) fn with_current_queue(env: &mut Environment, queue: id, f: impl FnOnce(&mut Environment)) {
+    let tid = env.current_thread;
+    State::get(env).executing.push((tid, queue));
+    f(env);
+    let stack = &mut State::get(env).executing;
+    let i = stack.iter().rposition(|&(owner, _)| owner == tid).unwrap();
+    stack.remove(i);
 }
 
 fn single_integer_argument(types: &str) -> bool {
@@ -272,6 +283,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 + (id)currentQueue {
+    let tid = env.current_thread;
+    if let Some(&(_, queue)) = State::get(env).executing.iter().rev().find(|&&(owner, _)| owner == tid) {
+        return queue;
+    }
     msg![env; this mainQueue]
 }
 

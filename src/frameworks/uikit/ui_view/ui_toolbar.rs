@@ -32,6 +32,7 @@ pub struct UIToolbarHostObject {
     /// Internal views (UIControl*) corresponding to each item,
     item_views: Vec<id>,
     bar_style: UIBarStyle,
+    tint_color: id,
 }
 impl_HostObject_with_superclass!(UIToolbarHostObject);
 
@@ -42,6 +43,7 @@ impl Default for UIToolbarHostObject {
             items: Vec::new(),
             item_views: Vec::new(),
             bar_style: UIBarStyleDefault,
+            tint_color: nil,
         }
     }
 }
@@ -306,6 +308,9 @@ fn size_to_draw(env: &mut Environment, view: id) -> Option<(u32, u32, f32)> {
 }
 
 fn draw_background(env: &mut Environment, this: id) {
+    if env.objc.borrow::<UIToolbarHostObject>(this).tint_color != nil {
+        return;
+    }
     let Some((width, height, scale)) = size_to_draw(env, this) else {
         return;
     };
@@ -370,7 +375,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         items,
         item_views,
         bar_style: _,
+        tint_color,
     } = std::mem::take(env.objc.borrow_mut(this));
+    release(env, tint_color);
     // Preserve inherited ownership until the corresponding superclass dealloc.
     env.objc.borrow_mut::<UIToolbarHostObject>(this).superclass = superclass;
 
@@ -439,6 +446,23 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, res)
 }
 
+- (id)tintColor {
+    env.objc.borrow::<UIToolbarHostObject>(this).tint_color
+}
+
+- (())setTintColor:(id)color {
+    retain(env, color);
+    let old = std::mem::replace(&mut env.objc.borrow_mut::<UIToolbarHostObject>(this).tint_color, color);
+    release(env, old);
+    let layer: id = msg![env; this layer];
+    () = msg![env; layer setContents:nil];
+    // Match the navigation bar's flat tint approximation. Restore the
+    // generated background when the application clears its custom tint.
+    let background = if color != nil { color } else { msg_class![env; UIColor clearColor] };
+    () = msg![env; this setBackgroundColor:background];
+    draw_background(env, this);
+}
+
 - (())setBarStyle:(UIBarStyle)style {
     match style {
         UIBarStyleDefault | UIBarStyleBlack | UIBarStyleBlackTranslucent => {}
@@ -447,8 +471,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<UIToolbarHostObject>(this).bar_style = style;
 
     // The background is drawn as an image (see draw_background).
-    let clear: id = msg_class![env; UIColor clearColor];
-    () = msg![env; this setBackgroundColor:clear];
+    if env.objc.borrow::<UIToolbarHostObject>(this).tint_color == nil {
+        let clear: id = msg_class![env; UIColor clearColor];
+        () = msg![env; this setBackgroundColor:clear];
+    }
     // Redraw the background and the buttons (not apps' custom views).
     let host = env.objc.borrow::<UIToolbarHostObject>(this);
     let (items, views) = (host.items.clone(), host.item_views.clone());

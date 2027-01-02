@@ -120,6 +120,33 @@ fn log_pang_lifetime(env: &mut Environment, this: id, event: &str) {
     );
 }
 
+// AVAudioPlayer.stop releases resources but keeps the audible cursor.
+// Natural completion can precede the drain callback by one run-loop turn.
+fn playback_position(env: &mut Environment, this: id, stopping: bool) -> NSTimeInterval {
+    let host_object = env.objc.borrow::<AVAudioPlayerHostObject>(this);
+    // current_packet is the read-ahead cursor, often several buffers ahead.
+    let start = host_object.set_current_time;
+    let loops = host_object.num_of_loops;
+    let (Some(desc), Some(queue), Some(file)) =
+        (host_object.audio_desc, host_object.audio_queue, host_object.audio_file_id)
+        else { return start; };
+    if host_object.drained || desc.sample_rate <= 0.0 { return start; }
+    let frames = super::super::audio_toolbox::audio_queue::played_frames(env, queue).unwrap_or(0);
+    let length = audio_file::State::get(&mut env.framework_state).audio_files
+        .get(&file).unwrap().audio_file.estimated_duration() * desc.sample_rate;
+    let position = start * desc.sample_rate + frames as f64;
+    if length > 0.0 && loops != 0 && (loops < 0 || position < length * (loops as f64 + 1.0)) {
+        (position % length) / desc.sample_rate
+    } else if length > 0.0 {
+        if stopping && position >= length * (loops.max(0) as f64 + 1.0) {
+            return 0.0;
+        }
+        position.min(length) / desc.sample_rate
+    } else {
+        position / desc.sample_rate
+    }
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -407,6 +434,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         log_pang_lifetime(env, this, "stop-no-queue");
         return;
     }
+    let resume_time = playback_position(env, this, true);
     AudioQueueDispose(env, audio_queue.unwrap(), true);
     env.mem.free(audio_queue_buffers.unwrap().cast());
 
@@ -424,12 +452,23 @@ pub const CLASSES: ClassExports = objc_classes! {
         audio_queue_buffers: None,
         num_packets_to_read: 0,
         current_packet: 0,
-        set_current_time: 0.0,
+        set_current_time: resume_time,
         volume,
         is_playing: false,
         drained: false,
     };
     log_pang_lifetime(env, this, "stop-complete");
+}
+
+// Channel count belongs to the source, even before a queue is prepared
+// and after stop discards the output format.
+- (NSUInteger)numberOfChannels {
+    let Some(file) = env.objc.borrow::<AVAudioPlayerHostObject>(this).audio_file_id else {
+        return 0;
+    };
+    audio_file::State::get(&mut env.framework_state)
+        .audio_files.get(&file)
+        .map_or(0, |entry| entry.audio_file.audio_description().channels_per_frame)
 }
 
 - (NSInteger)numberOfLoops {
@@ -457,25 +496,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (NSTimeInterval)currentTime {
-    let host_object = env.objc.borrow::<AVAudioPlayerHostObject>(this);
-    // current_packet is the read-ahead cursor, often several buffers ahead.
-    let start = host_object.set_current_time;
-    let loops = host_object.num_of_loops;
-    let (Some(desc), Some(queue), Some(file)) =
-        (host_object.audio_desc, host_object.audio_queue, host_object.audio_file_id)
-        else { return start; };
-    if host_object.drained || desc.sample_rate <= 0.0 { return start; }
-    let frames = super::super::audio_toolbox::audio_queue::played_frames(env, queue).unwrap_or(0);
-    let length = audio_file::State::get(&mut env.framework_state).audio_files
-        .get(&file).unwrap().audio_file.estimated_duration() * desc.sample_rate;
-    let position = start * desc.sample_rate + frames as f64;
-    if length > 0.0 && loops != 0 && (loops < 0 || position < length * (loops as f64 + 1.0)) {
-        (position % length) / desc.sample_rate
-    } else if length > 0.0 {
-        position.min(length) / desc.sample_rate
-    } else {
-        position / desc.sample_rate
-    }
+    playback_position(env, this, false)
 }
 - (())setCurrentTime:(NSTimeInterval)currentTime {
     let currentTime = if currentTime.is_finite() && currentTime >= 0.0 { currentTime } else { 0.0 };
@@ -1007,6 +1028,19 @@ mod tests {
         env.openal_manager.mix_for_test(&mut seek_output);
         assert!(seek_output[0] > 0.1, "live seek did not replace stale audio");
         () = msg![env; player stop];
+        // Stop after one source frame. A new queue must start on the
+        // second frame and cross the polarity change one frame later.
+        let stopped: f64 = msg![env; player currentTime];
+        assert!((stopped - 1.0 / 22050.0).abs() < 1e-8, "{stopped}");
+        let started: bool = msg![env; player play];
+        assert!(started);
+        let mut restart = [0.0; 8];
+        env.openal_manager.mix_for_test(&mut restart);
+        assert!(restart[0] > 0.1 && restart[4] < -0.1, "{restart:?}");
+        () = msg![env; player stop];
+        () = msg![env; player setCurrentTime:0.0f64];
+        let rewound: f64 = msg![env; player currentTime];
+        assert_eq!(rewound, 0.0);
         let url: id = msg![env; player url];
         assert_eq!(url, nil);
         release(env, player);

@@ -10,7 +10,7 @@ use crate::frameworks::foundation::ns_string;
 use crate::mem::MutPtr;
 use crate::frameworks::audio_toolbox::audio_session;
 use crate::frameworks::core_audio_types::fourcc;
-use crate::objc::{id, objc_classes, ClassExports, TrivialHostObject};
+use crate::objc::{id, msg_class, nil, objc_classes, ClassExports, TrivialHostObject};
 use crate::todo_objc_setter;
 
 type AVAudioSessionCategory = id; // NSString *
@@ -19,6 +19,17 @@ type AVAudioSessionCategory = id; // NSString *
 pub struct State {
     /// [AVAudioSession sharedInstance]
     shared_instance: Option<id>,
+}
+
+fn session_result(env: &mut crate::Environment, error: MutPtr<id>, ok: bool) -> bool {
+    if !error.is_null() {
+        let value = if ok { nil } else {
+            let domain = ns_string::get_static_str(env, crate::frameworks::foundation::ns_error::NSOSStatusErrorDomain);
+            msg_class![env; NSError errorWithDomain:domain code:(-50i32) userInfo:nil]
+        };
+        env.mem.write(error, value);
+    }
+    ok
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -51,8 +62,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     todo_objc_setter!(this, delegate);
 }
 
-- (bool)setPreferredHardwareSampleRate:(f64)rate error:(MutPtr<id>)_error {
-    audio_session::set_sample_rate(env, rate)
+- (f64)IOBufferDuration {
+    audio_session::buffer_duration(env, false)
+}
+
+- (f64)preferredIOBufferDuration {
+    audio_session::buffer_duration(env, true)
+}
+
+- (bool)setPreferredIOBufferDuration:(f64)seconds error:(MutPtr<id>)error {
+    let ok = audio_session::prefer_buffer_duration(env, seconds as f32);
+    session_result(env, error, ok)
+}
+
+- (bool)setPreferredHardwareSampleRate:(f64)rate error:(MutPtr<id>)error {
+    let ok = audio_session::set_sample_rate(env, rate);
+    session_result(env, error, ok)
 }
 
 - (f64)currentHardwareSampleRate {

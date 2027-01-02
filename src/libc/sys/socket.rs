@@ -33,7 +33,7 @@ use crate::libc::errno::{
     ENETUNREACH, ENOTCONN, ENOTSUP, EPROTONOSUPPORT, ETIMEDOUT,
 };
 use crate::libc::posix_io::{
-    close, find_or_create_socket, is_nonblocking, is_socket, FileDescriptor,
+    close, find_or_create_socket, is_nonblocking, FileDescriptor,
 };
 use crate::libc::time::timeval;
 use crate::mem::{
@@ -762,256 +762,249 @@ fn select(
         return -1;
     }
 
-    if n_fds == 0 {
-        // Apparently, this is a portable way of using select() as usleep()
-        // https://stackoverflow.com/questions/3125645/why-use-select-instead-of-sleep
-        // Â¯\_(ãƒ„)_/Â¯
-        assert!(read_fds.is_null());
-        assert!(write_fds.is_null());
-        assert!(error_fds.is_null());
-        let timeval = env.mem.read(timeout);
-        let duration = Duration::from_secs(timeval.tv_sec.try_into().unwrap())
-            + Duration::from_micros(timeval.tv_usec.try_into().unwrap());
-        log_dbg!("select() used as sleep for {:?}", duration);
-        env.sleep(duration);
-        return 0;
-    }
-
-    let should_block = if !timeout.is_null() {
-        let timeval = env.mem.read(timeout);
-        let tv_sec = timeval.tv_sec;
-        let tv_usec = timeval.tv_usec;
-        if tv_sec == 0 && tv_usec == 0 {
-            // Happy path, just polling once
-            false
-        } else {
-            log_dbg!("TODO: Ignore non-zero timeout {:?} in select()", timeval);
-            true
-        }
+    let timeout = if timeout.is_null() {
+        None
     } else {
-        true
+        let t = env.mem.read(timeout);
+        let (secs, micros) = (t.tv_sec, t.tv_usec);
+        if secs < 0 || !(0..1_000_000).contains(&micros) {
+            set_errno(env, EINVAL);
+            return -1;
+        }
+        Some(Duration::new(secs as u64, micros as u32 * 1000))
     };
+    let start = std::time::Instant::now();
+    // Keep original interest sets across cooperative sleeps. Only publish
+    // results when ready or timed out, and revalidate after other threads run.
+    let read_input = (!read_fds.is_null()).then(|| env.mem.read(read_fds));
+    let write_input = (!write_fds.is_null()).then(|| env.mem.read(write_fds));
+    let error_input = (!error_fds.is_null()).then(|| env.mem.read(error_fds));
+    loop {
+        for mut interest in [read_input, write_input, error_input].into_iter().flatten() {
+            if process_set(env, &mut interest, n_fds, |env, fd, _, _| {
+                !State::get(env).sockets.contains_key(&fd)
+            }) != 0 {
+                set_errno(env, EBADF);
+                return -1;
+            }
+        }
+        let mut count = 0;
 
-    let mut count = 0;
+        let mut read_result = read_input;
+        if let Some(ref mut read_set) = read_result {
+            log_dbg!("select: read_set before {:?}", read_set);
+            count += process_set(env, read_set, n_fds, |env, fd, bits, bit_index| {
+                log_dbg!("select: bit set in read_set at fd: {}", fd);
+                // Only sockets for now
+                // Clean bit in the set for the current socket
+                *bits &= !(1 << bit_index);
+                let socket_host_object = State::get(env).sockets.get(&fd).unwrap();
+                let type_ = socket_host_object.type_;
+                match type_ {
+                    SOCK_DGRAM => {
+                        let Some(udp_socket) = socket_host_object.udp_socket.as_ref() else { return false };
+                        // Peek just one byte to check if we have some data
+                        let mut buf = [0; 1];
+                        match udp_socket.peek(&mut buf) {
+                            Ok(received) => {
+                                log_dbg!("select: Socket {} peeked {} bytes", fd, received);
+                                // Set bit back
+                                *bits |= 1 << bit_index;
+                                true
+                            }
+                            // On Windows, if we receive more bytes than we peek,
+                            // it will error, but it means that there is some data!
+                            Err(ref e)
+                                if cfg!(target_os = "windows") && e.raw_os_error() == Some(10040) =>
+                            {
+                                // 10040 code is WSAEMSGSIZE
+                                log_dbg!(
+                                    "[Windows case] select: received {} bytes (at least)",
+                                    buf.len()
+                                );
+                                // Set bit back
+                                *bits |= 1 << bit_index;
+                                true
+                            }
+                            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                log_dbg!("select: Socket {} would block on peeking, continue.", fd);
 
-    if !read_fds.is_null() {
-        let mut read_set = env.mem.read(read_fds);
-        log_dbg!("select: read_set before {:?}", read_set);
-        count += process_set(env, &mut read_set, n_fds, |env, fd, bits, bit_index| {
-            log_dbg!("select: bit set in read_set at fd: {}", fd);
-            // Only sockets for now
-            assert!(is_socket(env, fd));
-            // Clean bit in the set for the current socket
-            *bits &= !(1 << bit_index);
-            let socket_host_object = State::get(env).sockets.get(&fd).unwrap();
-            let type_ = socket_host_object.type_;
-            match type_ {
-                SOCK_DGRAM => {
-                    let udp_socket = socket_host_object.udp_socket.as_ref().unwrap();
-                    // Peek just one byte to check if we have some data
-                    let mut buf = [0; 1];
-                    match udp_socket.peek(&mut buf) {
-                        Ok(received) => {
-                            log_dbg!("select: Socket {} peeked {} bytes", fd, received);
-                            // Set bit back
-                            *bits |= 1 << bit_index;
-                            true
-                        }
-                        // On Windows, if we receive more bytes than we peek,
-                        // it will error, but it means that there is some data!
-                        Err(ref e)
-                            if cfg!(target_os = "windows") && e.raw_os_error() == Some(10040) =>
-                        {
-                            // 10040 code is WSAEMSGSIZE
-                            log_dbg!(
-                                "[Windows case] select: received {} bytes (at least)",
-                                buf.len()
-                            );
-                            // Set bit back
-                            *bits |= 1 << bit_index;
-                            true
-                        }
-                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            log_dbg!("select: Socket {} would block on peeking, continue.", fd);
-                            assert!(!should_block); // TODO
-                            false
-                        }
-                        Err(e) => {
-                            panic!("select: Peek for socket {fd} failed: {e:?}")
+                                false
+                            }
+                            Err(e) => {
+                                panic!("select: Peek for socket {fd} failed: {e:?}")
+                            }
                         }
                     }
-                }
-                SOCK_STREAM => {
-                    if socket_host_object.tcp_stream.is_none() {
-                        // If we don't have a TCP stream it probably means
-                        // that a listener is waiting for connection
-                        let listener = socket_host_object.tcp_listener.as_ref().unwrap();
-                        // The listener is non-blocking,
-                        // so we can try to accept
-                        match listener.accept() {
-                            Ok((stream, addr)) => {
-                                log!("select: New client: {}", addr);
-                                // We set host socket as non-blocking in order
-                                // to have more control of how and when it's
-                                // used
-                                stream.set_nonblocking(true).unwrap();
-                                // We already accepted the connection on
-                                // the host, but we need to postpone new
-                                // guest fd creation up until guest calls
-                                // accept()
-                                assert!(socket_host_object.pending_tcp_stream.is_none());
-                                State::get_mut(env)
-                                    .sockets
-                                    .get_mut(&fd)
-                                    .unwrap()
-                                    .pending_tcp_stream = Some(stream);
-                                // Set bit back
+                    SOCK_STREAM => {
+                        if socket_host_object.tcp_stream.is_none() {
+                            // If we don't have a TCP stream it probably means
+                            // that a listener is waiting for connection
+                            if socket_host_object.pending_tcp_stream.is_some() {
                                 *bits |= 1 << bit_index;
                                 return true;
                             }
+                            let Some(listener) = socket_host_object.tcp_listener.as_ref() else { return false };
+                            // The listener is non-blocking,
+                            // so we can try to accept
+                            match listener.accept() {
+                                Ok((stream, addr)) => {
+                                    log!("select: New client: {}", addr);
+                                    // We set host socket as non-blocking in order
+                                    // to have more control of how and when it's
+                                    // used
+                                    stream.set_nonblocking(true).unwrap();
+                                    // We already accepted the connection on
+                                    // the host, but we need to postpone new
+                                    // guest fd creation up until guest calls
+                                    // accept()
+                                    assert!(socket_host_object.pending_tcp_stream.is_none());
+                                    State::get_mut(env)
+                                        .sockets
+                                        .get_mut(&fd)
+                                        .unwrap()
+                                        .pending_tcp_stream = Some(stream);
+                                    // Set bit back
+                                    *bits |= 1 << bit_index;
+                                    return true;
+                                }
+                                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    // No incoming connection is ready
+                                    log_dbg!("select: TCP listener for socket {} would block on accepting, continue.", fd);
+
+                                    return false;
+                                }
+                                Err(e) => {
+                                    panic!("select: Socket {fd} has error accepting connection: {e}");
+                                }
+                            }
+                        }
+                        let stream = socket_host_object.tcp_stream.as_ref().unwrap();
+                        // Peek just one byte to check if we have some data
+                        let mut buf = [0; 1];
+                        match stream.peek(&mut buf) {
+                            Ok(received) => {
+                                log_dbg!("select: received {} bytes (at least)", received);
+                                // Set bit back
+                                *bits |= 1 << bit_index;
+                                true
+                            }
+                            // On Windows, if we receive more bytes than we peek,
+                            // it will error, but it means that there is some data!
+                            Err(ref e)
+                                if cfg!(target_os = "windows") && e.raw_os_error() == Some(10040) =>
+                            {
+                                // 10040 code is WSAEMSGSIZE
+                                log_dbg!(
+                                    "[Windows case] select: received {} bytes (at least)",
+                                    buf.len()
+                                );
+                                // Set bit back
+                                *bits |= 1 << bit_index;
+                                true
+                            }
+                            // As tested on macOS, this marks socket as readable
+                            Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                                log!("select: Peek for socket {}: ConnectionReset", fd);
+                                // Set bit back
+                                *bits |= 1 << bit_index;
+                                true
+                            }
                             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                // No incoming connection is ready
-                                log_dbg!("select: TCP listener for socket {} would block on accepting, continue.", fd);
-                                assert!(!should_block); // TODO
-                                return false;
+                                log_dbg!(
+                                    "select: TCP stream for socket {} would block on peeking, continue.",
+                                    fd
+                                );
+
+                                false
                             }
                             Err(e) => {
-                                panic!("select: Socket {fd} has error accepting connection: {e}");
+                                panic!("select: Peek for socket {fd} failed: {e}")
                             }
                         }
                     }
-                    let stream = socket_host_object.tcp_stream.as_ref().unwrap();
-                    // Peek just one byte to check if we have some data
-                    let mut buf = [0; 1];
-                    match stream.peek(&mut buf) {
-                        Ok(received) => {
-                            log_dbg!("select: received {} bytes (at least)", received);
+                    _ => unimplemented!(),
+                }
+            });
+            log_dbg!("select: read_set after {:?}", read_set);
+
+        }
+
+        let mut write_result = write_input;
+        if let Some(ref mut write_set) = write_result {
+            log_dbg!("select: write_set before {:?}", write_set);
+            count += process_set(env, write_set, n_fds, |env, fd, bits, bit_index| {
+                log_dbg!("select: bit set in write_set at fd: {}", fd);
+                // Only sockets for now
+                // Clean bit in the set for the current socket
+                *bits &= !(1 << bit_index);
+                let socket_host_object = State::get(env).sockets.get(&fd).unwrap();
+                let type_ = socket_host_object.type_;
+                match type_ {
+                    SOCK_STREAM => {
+
+                        // As we cannot "peek" on write, we just check
+                        // if TCP stream exist or not
+                        // TODO: find a better way
+                        if socket_host_object.tcp_stream.is_some() {
                             // Set bit back
                             *bits |= 1 << bit_index;
                             true
-                        }
-                        // On Windows, if we receive more bytes than we peek,
-                        // it will error, but it means that there is some data!
-                        Err(ref e)
-                            if cfg!(target_os = "windows") && e.raw_os_error() == Some(10040) =>
-                        {
-                            // 10040 code is WSAEMSGSIZE
-                            log_dbg!(
-                                "[Windows case] select: received {} bytes (at least)",
-                                buf.len()
-                            );
-                            // Set bit back
-                            *bits |= 1 << bit_index;
-                            true
-                        }
-                        // As tested on macOS, this marks socket as readable
-                        Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset => {
-                            log!("select: Peek for socket {}: ConnectionReset", fd);
-                            // Set bit back
-                            *bits |= 1 << bit_index;
-                            true
-                        }
-                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            log_dbg!(
-                                "select: TCP stream for socket {} would block on peeking, continue.",
-                                fd
-                            );
-                            assert!(!should_block); // TODO
+                        } else {
+
                             false
                         }
-                        Err(e) => {
-                            panic!("select: Peek for socket {fd} failed: {e}")
-                        }
                     }
-                }
-                _ => unimplemented!(),
-            }
-        });
-        log_dbg!("select: read_set after {:?}", read_set);
-        env.mem.write(read_fds, read_set);
-    }
+                    SOCK_DGRAM => {
+                        // As we cannot "peek" on write, we just check
+                        // if UDP socket exist or not
+                        // TODO: find a better way
+                        if socket_host_object.udp_socket.is_some() {
+                            // Set bit back
+                            *bits |= 1 << bit_index;
+                            true
+                        } else {
 
-    if !write_fds.is_null() {
-        let mut write_set = env.mem.read(write_fds);
-        log_dbg!("select: write_set before {:?}", write_set);
-        count += process_set(env, &mut write_set, n_fds, |env, fd, bits, bit_index| {
-            log_dbg!("select: bit set in write_set at fd: {}", fd);
-            // Only sockets for now
-            assert!(is_socket(env, fd));
-            // Clean bit in the set for the current socket
-            *bits &= !(1 << bit_index);
-            let socket_host_object = State::get(env).sockets.get(&fd).unwrap();
-            let type_ = socket_host_object.type_;
-            match type_ {
-                SOCK_STREAM => {
-                    assert!(socket_host_object.tcp_listener.is_none());
-                    // As we cannot "peek" on write, we just check
-                    // if TCP stream exist or not
-                    // TODO: find a better way
-                    if socket_host_object.tcp_stream.is_some() {
-                        // Set bit back
-                        *bits |= 1 << bit_index;
-                        true
-                    } else {
-                        assert!(!should_block); // TODO
-                        false
-                    }
-                }
-                SOCK_DGRAM => {
-                    // As we cannot "peek" on write, we just check
-                    // if UDP socket exist or not
-                    // TODO: find a better way
-                    if socket_host_object.udp_socket.is_some() {
-                        // Set bit back
-                        *bits |= 1 << bit_index;
-                        true
-                    } else {
-                        assert!(!should_block); // TODO
-                        false
-                    }
-                }
-                _ => unimplemented!(),
-            }
-        });
-        log_dbg!("select: write_set after {:?}", write_set);
-        env.mem.write(write_fds, write_set);
-    }
-
-    if !error_fds.is_null() {
-        let mut error_set = env.mem.read(error_fds);
-        log_dbg!("select: error_set before {:?}", error_set);
-        count += process_set(env, &mut error_set, n_fds, |env, fd, bits, bit_index| {
-            log_dbg!("select: bit set in error_set at fd: {}", fd);
-            // Only sockets for now
-            assert!(is_socket(env, fd));
-            // Clean bit in the set for the current socket
-            *bits &= !(1 << bit_index);
-            let socket_host_object = State::get(env).sockets.get(&fd).unwrap();
-            let type_ = socket_host_object.type_;
-            match type_ {
-                SOCK_STREAM => {
-                    assert!(socket_host_object.tcp_listener.is_none());
-                    let stream = socket_host_object.tcp_stream.as_ref().unwrap();
-                    match stream.take_error() {
-                        Ok(None) => {
-                            log_dbg!("No error on TCP socket {}", fd);
                             false
                         }
-                        Ok(Some(error)) => unimplemented!("TCP socket {} error: {:?}", fd, error),
-                        Err(error) => panic!("TCP socket {fd} take_error failed: {error:?}"),
                     }
+                    _ => unimplemented!(),
                 }
-                SOCK_DGRAM => {
-                    todo!()
-                }
-                _ => unimplemented!(),
-            }
-        });
-        log_dbg!("select: error_set after {:?}", error_set);
-        env.mem.write(error_fds, error_set);
-    }
+            });
+            log_dbg!("select: write_set after {:?}", write_set);
 
-    count
+        }
+
+        let mut error_result = error_input;
+        if let Some(ref mut error_set) = error_result {
+            log_dbg!("select: error_set before {:?}", error_set);
+            count += process_set(env, error_set, n_fds, |_env, fd, bits, bit_index| {
+                log_dbg!("select: bit set in error_set at fd: {}", fd);
+                // Only sockets for now
+                // Clean bit in the set for the current socket
+                *bits &= !(1 << bit_index);
+                // No urgent-data support. SO_ERROR is not an exceptional
+                // condition and must not be consumed while polling.
+                false
+            });
+            log_dbg!("select: error_set after {:?}", error_set);
+
+        }
+
+        let left = timeout.map(|limit| limit.saturating_sub(start.elapsed()));
+        if count != 0 || left == Some(Duration::ZERO) {
+            if let Some(set) = read_result { env.mem.write(read_fds, set); }
+            if let Some(set) = write_result { env.mem.write(write_fds, set); }
+            if let Some(set) = error_result { env.mem.write(error_fds, set); }
+            return count;
+        }
+        let poll = Duration::from_millis(5);
+        env.sleep(match left {
+            Some(wait) if n_fds == 0 => wait,
+            Some(wait) => wait.min(poll),
+            None => poll,
+        });
+    }
 }
 
 fn process_set<F: Fn(&mut Environment, FileDescriptor, &mut i32, i32) -> bool>(
@@ -1025,7 +1018,7 @@ fn process_set<F: Fn(&mut Environment, FileDescriptor, &mut i32, i32) -> bool>(
     'outer: for (i, bits) in fds_bits.iter_mut().enumerate() {
         for bit_index in 0..32i32 {
             let fd: FileDescriptor = (i as i32) * 32 + bit_index;
-            if fd > n_fds {
+            if fd >= n_fds {
                 break 'outer;
             }
             if (*bits & (1 << bit_index)) != 0 && process_bit(env, fd, bits, bit_index) {

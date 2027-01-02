@@ -91,36 +91,34 @@ pub const CLASSES: ClassExports = objc_classes! {
           mutabilityOption:(NSPropertyListMutabilityOptions)opt
                     format:(MutPtr<NSPropertyListFormat>)format
           errorDescription:(MutPtr<id>)error_string { // NSString **
+    let result = parse_owned(env, data, opt, format, error_string);
+    if result == nil { nil } else { autorelease(env, result) }
+}
+
+@end
+
+};
+
+// The general plist APIs accept a scalar root. Only collection-specific
+// file loaders require an array or dictionary. CF Create returns +1.
+pub(crate) fn parse_owned(env: &mut Environment, data: id, opt: NSUInteger,
+    format: MutPtr<NSUInteger>, error_string: MutPtr<id>) -> id {
     clear_error_description(env, error_string);
-    if data == nil {
-        // Missing input is outside the documented data contract. Do not
-        // invent a valid save or write an unknown format to the caller.
-        if !error_string.is_null() {
-            let error = ns_string::from_rust_string(env, "No property-list data supplied".to_owned());
-            env.mem.write(error_string, error);
+    if data != nil && opt <= NSPropertyListMutableContainersAndLeaves {
+        let slice = ns_data::to_rust_slice(env, data);
+        let kind = if slice.starts_with(b"bplist") {
+            NSPropertyListBinaryFormat_v1_0
+        } else {
+            NSPropertyListXMLFormat_v1_0
+        };
+        if let Ok(root) = Value::from_reader(Cursor::new(slice)) {
+            if supported_graph(&root) {
+                if env.options.display_trace && root.as_array().is_none() && root.as_dictionary().is_none() { log_once!("reach33 standalone plist"); }
+                if !format.is_null() { env.mem.write(format, kind); }
+                return deserialize_plist(env, &root, opt);
+            }
         }
-        return nil;
     }
-    let slice = ns_data::to_rust_slice(env, data);
-
-    if let Ok(root) = Value::from_reader_xml(Cursor::new(slice)) {
-        assert!(root.as_array().is_some() || root.as_dictionary().is_some());
-        if !format.is_null() {
-            env.mem.write(format, NSPropertyListXMLFormat_v1_0);
-        }
-        let property_list = deserialize_plist(env, &root, opt);
-        return autorelease(env, property_list)
-    }
-
-    if let Ok(root) = Value::from_reader(Cursor::new(slice)) {
-        assert!(root.as_array().is_some() || root.as_dictionary().is_some());
-        if !format.is_null() {
-            env.mem.write(format, NSPropertyListBinaryFormat_v1_0);
-        }
-        let property_list = deserialize_plist(env, &root, opt);
-        return autorelease(env, property_list)
-    }
-
     if !error_string.is_null() {
         let error_message = ns_string::from_rust_string(env, String::from("Failed to parse plist"));
         env.mem.write(error_string, error_message);
@@ -129,9 +127,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     nil
 }
 
-@end
-
-};
+// UID records belong to keyed archives, not generic NSNumber values.
+fn supported_graph(value: &Value) -> bool {
+    match value {
+        Value::Uid(_) => false,
+        Value::Array(a) => a.iter().all(supported_graph),
+        Value::Dictionary(d) => d.values().all(supported_graph),
+        _ => true,
+    }
+}
 
 // The legacy property-list methods are unusual. Their NSString error
 // output is caller-owned, including on write failures. This does not
@@ -181,6 +185,7 @@ pub(super) fn deserialize_plist_from_file_with_mutability(
         }
     };
 
+    if !supported_graph(&root) { return nil; }
     if array_expected && root.as_array().is_none() {
         log_dbg!("Plist root is not array, returning nil.");
         return nil;

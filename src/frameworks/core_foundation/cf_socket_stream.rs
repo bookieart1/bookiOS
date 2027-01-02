@@ -3,9 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 //! Socket streams in the emulator's offline environment. Creation succeeds;
 //! opening fails with ENETUNREACH, never an open-completed or writable event.
-//! The finite error notification uses the existing default/common run loop.
+//! The finite error notification uses the registered loops and modes.
 use crate::abi::{CallFromHost, GuestFunction};
-use crate::frameworks::foundation::ns_run_loop::add_perform_request;
+use crate::frameworks::foundation::ns_run_loop::{cancel_perform_requests, schedule_in_mode_ids};
 use crate::frameworks::foundation::ns_string::{get_static_str, to_rust_string};
 use crate::libc::errno::ENETUNREACH;
 use crate::mem::{MutPtr, MutVoidPtr, SafeRead};
@@ -47,7 +47,7 @@ struct SocketStream {
     /// Historical NSStream delegates are assigned, not retained.
     delegate: id,
     schedules: Vec<(id, id)>,
-    queued: bool,
+    queued: Vec<id>,
     cf_delivered: bool,
     objc_delivered: bool,
     closed: bool,
@@ -138,19 +138,34 @@ pub fn set_client(
     true
 }
 
+fn cancel_error(env: &mut Environment, stream: id) {
+    let queued = std::mem::take(&mut env.objc.borrow_mut::<SocketStream>(stream).queued);
+    for run_loop in queued {
+        let selector = env.objc.lookup_selector("_deliverOfflineError:").unwrap();
+        cancel_perform_requests(env, run_loop, stream, selector, run_loop);
+    }
+}
+
 fn queue_error(env: &mut Environment, stream: id) {
+    // Refresh on registration changes. One request per loop covers all of its modes.
+    // The first delivery cancels the other requests before calling client code.
+    cancel_error(env, stream);
     let state = env.objc.borrow_mut::<SocketStream>(stream);
     let cf_pending = !state.cf_delivered && state.client.is_some_and(|c| c.events & 8 != 0);
     let objc_pending = !state.objc_delivered && state.delegate != nil;
-    if state.closed || state.status != 7 || state.queued || (!cf_pending && !objc_pending) {
+    if state.closed || state.status != 7 || (!cf_pending && !objc_pending) {
         return;
     }
-    let Some(&(run_loop, _)) = state.schedules.first() else {
-        return;
-    };
-    state.queued = true;
-    let selector = env.objc.lookup_selector("_deliverOfflineError:").unwrap();
-    add_perform_request(env, run_loop, stream, selector, run_loop, Some(0.0), false);
+    let schedules = state.schedules.clone();
+    for &(run_loop, _) in &schedules {
+        let state = env.objc.borrow_mut::<SocketStream>(stream);
+        if state.queued.contains(&run_loop) { continue; }
+        state.queued.push(run_loop);
+        let modes: Vec<_> = schedules.iter().filter(|(r, _)| *r == run_loop)
+            .map(|&(_, mode)| mode).collect();
+        let selector = env.objc.lookup_selector("_deliverOfflineError:").unwrap();
+        schedule_in_mode_ids(env, run_loop, stream, selector, run_loop, 0.0, 0, &modes);
+    }
 }
 
 pub fn error(env: &mut Environment, stream: id) -> StreamError {
@@ -210,12 +225,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     let state = env.objc.borrow_mut::<SocketStream>(this);
     state.closed = true;
     if state.status != 7 { state.status = 6; }
-    // A queued request checks status before delivery. No successful events.
+    cancel_error(env, this);
 }
 - (())scheduleInRunLoop:(id)run_loop forMode:(id)mode {
     assert_ne!(run_loop, nil);
     // Custom modes are names, not an enumeration. Preserve them for
-    // removal. Offline errors still use the existing run-loop queue.
+    // removal and for event delivery.
     assert_ne!(mode, nil);
     let mode_name = to_rust_string(env, mode).into_owned();
     let schedules = env.objc.borrow::<SocketStream>(this).schedules.clone();
@@ -231,12 +246,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     let schedules = env.objc.borrow::<SocketStream>(this).schedules.clone();
     if let Some(index) = schedules.iter().position(|&(r, m)| r == run_loop && to_rust_string(env, m) == mode_name) {
         let (r, m) = env.objc.borrow_mut::<SocketStream>(this).schedules.remove(index);
+        queue_error(env, this);
         release(env, r); release(env, m);
     }
 }
 - (())_deliverOfflineError:(id)run_loop {
+    cancel_error(env, this);
     let state = env.objc.borrow_mut::<SocketStream>(this);
-    state.queued = false;
     if state.closed || state.status != 7 { return; }
     if !state.schedules.iter().any(|&(r, _)| r == run_loop) {
         queue_error(env, this);
@@ -267,7 +283,13 @@ pub const CLASSES: ClassExports = objc_classes! {
             let _: () = release_callback.call_from_host(env, (info,));
         }
     }
-    if delegate != nil {
+    // The CF callback (including its context cleanup) can close this stream
+    // or unregister the assigned delegate. A fresh setDelegate: resets
+    // objc_delivered and queues its own request even at the same address.
+    let state = env.objc.borrow::<SocketStream>(this);
+    if delegate != nil && !state.closed && state.objc_delivered && state.delegate == delegate
+        && state.schedules.iter().any(|&(r, _)| r == run_loop)
+    {
         log!("Offline socket NSStream error delivered: stream={this:?}, delegate={delegate:?}, event=8, POSIX ENETUNREACH");
         let _: () = msg![env; delegate stream:this handleEvent:8u32];
     }

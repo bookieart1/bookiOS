@@ -71,16 +71,18 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 + (id)unarchiveObjectWithFile:(id)path { // NSString *
-    let data: id = msg_class![env; NSData dataWithContentsOfFile:path];
-    if data == nil {
-        return nil;
-    }
-    // initWithCoder: may ask a singleton to load the very same archive
-    // before its root exists. A second unarchiver cannot share the first
-    // UID cache. Fail only the recursive file read on this guest thread.
-    let key = (env.current_thread, to_rust_string(env, path).into_owned());
+    if path == nil { return nil; }
+    // Use the same lexical resolution as the guest filesystem. A recursive
+    // initWithCoder: can reopen a relative save via an absolute spelling.
+    let file = to_rust_string(env, path);
+    let key = (env.current_thread, archive_path(&file, env.fs.working_directory()));
     if !env.framework_state.foundation.decoding_files.insert(key.clone()) {
         log_once!("Prevented recursive keyed file decode on the same guest thread");
+        return nil;
+    }
+    let data: id = msg_class![env; NSData dataWithContentsOfFile:path];
+    if data == nil {
+        env.framework_state.foundation.decoding_files.remove(&key);
         return nil;
     }
     if env.options.display_trace { log_once!("Begin decoding existing keyed file"); }
@@ -317,6 +319,23 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+fn archive_path(file: &str, cwd: &crate::fs::GuestPath) -> String {
+    use crate::fs::{resolve_path, GuestPath};
+    let base = if cwd.as_str().is_empty() { GuestPath::new("/") } else { cwd };
+    resolve_path(GuestPath::new(file), Some(base)).join("/")
+}
+
+#[test]
+fn phase33_recursive_save_paths_match_filesystem() {
+    let cwd = crate::fs::GuestPath::new("/app/Documents");
+    let key = archive_path("save", cwd);
+    for path in ["./save", "/app//Documents/save", "../Documents/save", "level/../save"] {
+        assert_eq!(key, archive_path(path, cwd));
+    }
+    assert_ne!(key, archive_path("other/save", cwd));
+    assert_ne!(key, archive_path("Save", cwd));
+}
 
 fn borrow_host_obj(env: &mut Environment, unarchiver: id) -> &mut NSKeyedUnarchiverHostObject {
     env.objc.borrow_mut(unarchiver)

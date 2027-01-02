@@ -52,6 +52,7 @@ enum ClientConversion {
     #[default]
     Identity,
     Unsigned8ToSigned16,
+    Signed16ToSigned8,
 }
 
 #[repr(C, packed)]
@@ -283,6 +284,8 @@ fn ExtAudioFileSetProperty(
         ClientConversion::Identity
     } else if supports_unsigned8_to_signed16(audio_desc, client_audio_desc) {
         ClientConversion::Unsigned8ToSigned16
+    } else if supports_signed16_to_signed8(audio_desc, client_audio_desc) {
+        ClientConversion::Signed16ToSigned8
     } else {
         panic!(
             "Unsupported ExtAudioFile conversion {:?} -> {:?}",
@@ -445,11 +448,14 @@ fn ExtAudioFileRead(
         .checked_div(source_format.bytes_per_frame)
         .unwrap();
     let destination_bytes_read = frames_read * client_format.bytes_per_frame;
-    if conversion == ClientConversion::Unsigned8ToSigned16 {
-        let converted = convert_unsigned8_to_signed16(
-            env.mem
-                .bytes_at(source_buffer.cast_const().cast(), number_of_bytes_read),
-        );
+    if conversion != ClientConversion::Identity {
+        let whole_bytes = frames_read * source_format.bytes_per_frame;
+        let input = env.mem.bytes_at(source_buffer.cast_const().cast(), whole_bytes);
+        let converted = match conversion {
+            ClientConversion::Unsigned8ToSigned16 => convert_unsigned8_to_signed16(input),
+            ClientConversion::Signed16ToSigned8 => convert_signed16_to_signed8(input),
+            ClientConversion::Identity => unreachable!(),
+        };
         env.mem
             .bytes_at_mut(audio_buffer_list.buffers[0].data.cast(), destination_bytes_read)
             .copy_from_slice(&converted);
@@ -491,6 +497,30 @@ fn supports_unsigned8_to_signed16(
             == (kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked)
 }
 
+fn supports_signed16_to_signed8(src: AudioStreamBasicDescription, dst: AudioStreamBasicDescription) -> bool {
+    let flags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    src.format_id == kAudioFormatLinearPCM && dst.format_id == kAudioFormatLinearPCM
+        && src.format_flags == flags && dst.format_flags == flags
+        && (src.sample_rate - dst.sample_rate).abs() < 0.01
+        && src.channels_per_frame == dst.channels_per_frame
+        && src.bits_per_channel == 16 && dst.bits_per_channel == 8
+        && src.bytes_per_frame == src.channels_per_frame * 2
+        && dst.bytes_per_frame == dst.channels_per_frame
+}
+
+fn convert_signed16_to_signed8(src: &[u8]) -> Vec<u8> {
+    // Little-endian packed two's complement. Preserve the sign and upper
+    // seven magnitude bits in interleaved order, without unsigned bias.
+    src.chunks_exact(2).map(|sample| sample[1]).collect()
+}
+
+#[test]
+fn phase33_signed_pcm_preserves_sign_and_interleaved_order() {
+    assert_eq!(convert_signed16_to_signed8(&[0,128,255,255,0,0,255,127]), [128,255,0,127]);
+    assert_eq!(pcm_read_span(4, 8, 4, 2, 4), Some(8));
+    assert_eq!(pcm_read_span(4, 8, 4, 2, 3), None);
+}
+
 fn convert_unsigned8_to_signed16(source: &[u8]) -> Vec<u8> {
     source
         .iter()
@@ -517,27 +547,15 @@ fn ExtAudioFileSeek(
         .get(&in_ext_audio_file)
         .unwrap();
     let guest_audio_file = host_object.guest_audio_file;
-    // Reading is by byte, and the client format has to match the file's (see
-    // ExtAudioFileSetProperty), so either gives the size of a frame.
-    let bytes_per_frame = match host_object.client_data_format {
-        Some(format) => format.bytes_per_frame,
-        None => {
-            let audio_file = &env
-                .framework_state
-                .audio_toolbox
-                .audio_file
-                .audio_files
-                .get(&guest_audio_file)
-                .unwrap()
-                .audio_file;
-            AudioStreamBasicDescription::from_audio_description(audio_file.audio_description())
-                .bytes_per_frame
-        }
+    // current_bytes_read indexes the source, even after client conversion.
+    let source = &env.framework_state.audio_toolbox.audio_file.audio_files
+        .get(&guest_audio_file).unwrap().audio_file;
+    let bytes_per_frame = AudioStreamBasicDescription::from_audio_description(
+        source.audio_description()).bytes_per_frame;
+    if in_frame_offset < 0 || bytes_per_frame == 0 { return paramErr; }
+    let Some(byte_offset) = in_frame_offset.checked_mul(i64::from(bytes_per_frame)) else {
+        return paramErr;
     };
-    assert!(
-        bytes_per_frame != 0,
-        "Can't seek in a compressed audio file"
-    );
 
     log_dbg!(
         "ExtAudioFileSeek({:?}, {})",
@@ -548,7 +566,7 @@ fn ExtAudioFileSeek(
         .extended_audio_files
         .get_mut(&in_ext_audio_file)
         .unwrap()
-        .current_bytes_read = in_frame_offset * i64::from(bytes_per_frame);
+        .current_bytes_read = byte_offset;
 
     0 // success
 }

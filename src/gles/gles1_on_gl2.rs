@@ -498,6 +498,8 @@ pub struct GLES1OnGL2Context {
 fn load_desktop_gl(mut get: impl FnMut(&'static str) -> *const std::ffi::c_void) {
     #[cfg(windows)]
     {
+        // Use the same ES2 core entry points as a native shader context.
+        touchHLE_gl_bindings::gles20::load_with(&mut get);
         let apple = [
             "glBindVertexArrayAPPLE", "glDeleteVertexArraysAPPLE",
             "glGenVertexArraysAPPLE", "glIsVertexArrayAPPLE",
@@ -2261,7 +2263,7 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::IsTexture(texture)
     }
     unsafe fn BindTexture(&mut self, target: GLenum, texture: GLuint) {
-        if target != gl21::TEXTURE_2D {
+        if !matches!(target, gl21::TEXTURE_2D | gl21::TEXTURE_CUBE_MAP) {
             log!(
                 "Tolerating unhandled texture target 0x{:x} in glBindTexture",
                 target
@@ -2288,7 +2290,7 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::BindTexture(target, texture)
     }
     unsafe fn TexParameteri(&mut self, target: GLenum, pname: GLenum, param: GLint) {
-        assert!(target == gl21::TEXTURE_2D);
+        assert!(matches!(target, gl21::TEXTURE_2D | gl21::TEXTURE_CUBE_MAP));
         if UNSUPPORTED_TEX_PARAMS.contains(pname) {
             log_dbg!(
                 "Tolerating TexParameteri({:#x}, {:#x}) of parameter",
@@ -2301,12 +2303,12 @@ impl GLES for GLES1OnGL2<'_> {
         gl21::TexParameteri(target, pname, param);
     }
     unsafe fn TexParameterf(&mut self, target: GLenum, pname: GLenum, param: GLfloat) {
-        assert!(target == gl21::TEXTURE_2D);
+        assert!(matches!(target, gl21::TEXTURE_2D | gl21::TEXTURE_CUBE_MAP));
         TEX_PARAMS.assert_known_param(pname);
         gl21::TexParameterf(target, pname, param);
     }
     unsafe fn TexParameterx(&mut self, target: GLenum, pname: GLenum, param: GLfixed) {
-        assert!(target == gl21::TEXTURE_2D);
+        assert!(matches!(target, gl21::TEXTURE_2D | gl21::TEXTURE_CUBE_MAP));
         TEX_PARAMS.setx(
             |param| gl21::TexParameterf(target, pname, param),
             |param| gl21::TexParameteri(target, pname, param),
@@ -2315,17 +2317,17 @@ impl GLES for GLES1OnGL2<'_> {
         )
     }
     unsafe fn TexParameteriv(&mut self, target: GLenum, pname: GLenum, params: *const GLint) {
-        assert!(target == gl21::TEXTURE_2D);
+        assert!(matches!(target, gl21::TEXTURE_2D | gl21::TEXTURE_CUBE_MAP));
         TEX_PARAMS.assert_known_param(pname);
         gl21::TexParameteriv(target, pname, params);
     }
     unsafe fn TexParameterfv(&mut self, target: GLenum, pname: GLenum, params: *const GLfloat) {
-        assert!(target == gl21::TEXTURE_2D);
+        assert!(matches!(target, gl21::TEXTURE_2D | gl21::TEXTURE_CUBE_MAP));
         TEX_PARAMS.assert_known_param(pname);
         gl21::TexParameterfv(target, pname, params);
     }
     unsafe fn TexParameterxv(&mut self, target: GLenum, pname: GLenum, params: *const GLfixed) {
-        assert!(target == gl21::TEXTURE_2D);
+        assert!(matches!(target, gl21::TEXTURE_2D | gl21::TEXTURE_CUBE_MAP));
         TEX_PARAMS.setxv(
             |params| gl21::TexParameterfv(target, pname, params),
             |params| gl21::TexParameteriv(target, pname, params),
@@ -2334,7 +2336,7 @@ impl GLES for GLES1OnGL2<'_> {
         )
     }
     unsafe fn GetTexParameteriv(&mut self, target: GLenum, pname: GLenum, params: *mut GLint) {
-        assert!(target == gl21::TEXTURE_2D);
+        assert!(matches!(target, gl21::TEXTURE_2D | gl21::TEXTURE_CUBE_MAP));
         TEX_PARAMS.assert_known_param(pname);
         gl21::GetTexParameteriv(target, pname, params);
     }
@@ -2350,7 +2352,7 @@ impl GLES for GLES1OnGL2<'_> {
         type_: GLenum,
         pixels: *const GLvoid,
     ) {
-        assert!(target == gl21::TEXTURE_2D);
+        assert!(matches!(target, gl21::TEXTURE_2D | gl21::TEXTURE_CUBE_MAP_POSITIVE_X..=gl21::TEXTURE_CUBE_MAP_NEGATIVE_Z));
         assert!(level >= 0);
         // Desktop GL accepts BGRA input but requires RGBA storage, like
         // the iOS native path. Keep input byte order intact.
@@ -2405,7 +2407,7 @@ impl GLES for GLES1OnGL2<'_> {
         type_: GLenum,
         pixels: *const GLvoid,
     ) {
-        assert!(target == gl21::TEXTURE_2D);
+        assert!(matches!(target, gl21::TEXTURE_2D | gl21::TEXTURE_CUBE_MAP_POSITIVE_X..=gl21::TEXTURE_CUBE_MAP_NEGATIVE_Z));
         assert!(level >= 0);
         assert!(
             format == gl21::ALPHA
@@ -2530,7 +2532,7 @@ impl GLES for GLES1OnGL2<'_> {
         height: GLsizei,
         border: GLint,
     ) {
-        assert!(target == gl21::TEXTURE_2D);
+        assert!(matches!(target, gl21::TEXTURE_2D | gl21::TEXTURE_CUBE_MAP_POSITIVE_X..=gl21::TEXTURE_CUBE_MAP_NEGATIVE_Z));
         assert!(level >= 0);
         assert!(
             internalformat as GLenum == gl21::ALPHA
@@ -2553,7 +2555,7 @@ impl GLES for GLES1OnGL2<'_> {
         width: GLsizei,
         height: GLsizei,
     ) {
-        assert!(target == gl21::TEXTURE_2D);
+        assert!(matches!(target, gl21::TEXTURE_2D | gl21::TEXTURE_CUBE_MAP_POSITIVE_X..=gl21::TEXTURE_CUBE_MAP_NEGATIVE_Z));
         assert!(level >= 0);
         gl21::CopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height)
     }
@@ -2979,6 +2981,11 @@ impl GLES for GLES1OnGL2<'_> {
     }
     unsafe fn GetBufferParameteriv(&mut self, target: GLenum, pname: GLenum, params: *mut GLint) {
         gl21::GetBufferParameteriv(target, pname, params)
+    }
+    unsafe fn CurrentMapPointer(&mut self, target: GLenum) -> *mut GLvoid {
+        let mut ptr = std::ptr::null_mut();
+        gl21::GetBufferPointerv(target, 0x88bd, &mut ptr);
+        ptr
     }
     unsafe fn MapBufferOES(&mut self, target: GLenum, access: GLenum) -> *mut GLvoid {
         gl21::MapBuffer(target, access)

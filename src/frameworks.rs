@@ -32,6 +32,7 @@ pub mod core_foundation;
 pub mod core_graphics;
 pub mod core_bluetooth;
 pub mod core_location;
+pub mod core_media;
 pub mod core_motion;
 pub mod core_telephony;
 pub mod foundation;
@@ -59,6 +60,7 @@ pub struct State {
     core_animation: core_animation::State,
     core_foundation: core_foundation::State,
     core_graphics: core_graphics::State,
+    core_motion: core_motion::State,
     foundation: foundation::State,
     game_kit: game_kit::State,
     media_player: media_player::State,

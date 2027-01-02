@@ -290,6 +290,52 @@ fn dispatch_sample(env: &mut Environment, event: Event, timestamp: NSTimeInterva
     }
 }
 
+// Preserve changed subsets separately from allTouches (including stationary
+// fingers). Each override gets one opportunity to forward the event to super.
+fn route_changes(env: &mut Environment, event: id, groups: HashMap<id, id>, phase: UITouchPhase) {
+    if groups.is_empty() { return; }
+    for (view, touches) in groups {
+        let touch: id = msg![env; touches anyObject];
+        let window = env.objc.borrow::<UITouchHostObject>(touch).window;
+        env.objc.borrow_mut::<ui_event::UIEventHostObject>(event)
+            .delivery.push((window, view, touches, phase));
+    }
+    let app: id = msg_class![env; UIApplication sharedApplication];
+    if app == nil {
+        send_to_windows(env, event);
+    } else {
+        () = msg![env; app sendEvent:event];
+    }
+    env.objc.borrow_mut::<ui_event::UIEventHostObject>(event).delivery.clear();
+}
+
+pub(super) fn send_to_windows(env: &mut Environment, event: id) {
+    if event == nil { return; }
+    let mut windows = Vec::new();
+    for &(window, ..) in &env.objc.borrow::<ui_event::UIEventHostObject>(event).delivery {
+        if !windows.contains(&window) { windows.push(window); }
+    }
+    for window in windows {
+        () = msg![env; window sendEvent:event];
+    }
+}
+
+pub(super) fn send_to_views(env: &mut Environment, window: id, event: id) {
+    if event == nil { return; }
+    let changes = env.objc.borrow::<ui_event::UIEventHostObject>(event).delivery.clone();
+    for (owner, view, touches, phase) in changes {
+        if owner != window { continue; }
+        super::ui_gesture_recognizer::process_touches(env, view, event, phase);
+        if phase == UITouchPhaseBegan {
+            () = msg![env; view touchesBegan:touches withEvent:event];
+        } else if phase == UITouchPhaseMoved {
+            () = msg![env; view touchesMoved:touches withEvent:event];
+        } else if phase == UITouchPhaseEnded {
+            () = msg![env; view touchesEnded:touches withEvent:event];
+        }
+    }
+}
+
 fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>, timestamp: NSTimeInterval) {
     // A repeated down is movement of the existing finger. Split before
     // allocating new UITouches so map iteration order cannot discard a
@@ -552,17 +598,7 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>, ti
         );
     }
 
-    for (view, touches) in view_touches {
-        super::ui_gesture_recognizer::process_touches(env, view, event, UITouchPhaseBegan);
-        log_dbg!(
-            "Sending [{:?} touchesBegan:{:?} withEvent:{:?}]",
-            view,
-            touches,
-            event
-        );
-        let _: () = msg![env; view touchesBegan:touches withEvent:event];
-    }
-
+    route_changes(env, event, view_touches, UITouchPhaseBegan);
     release(env, pool);
 }
 
@@ -660,17 +696,7 @@ fn handle_touches_move(env: &mut Environment, map: HashMap<FingerId, Coords>, ti
     let event = ui_event::new_event(env, all_touches, timestamp);
     autorelease(env, event);
 
-    for (view, touches) in view_touches {
-        super::ui_gesture_recognizer::process_touches(env, view, event, UITouchPhaseMoved);
-        log_dbg!(
-            "Sending [{:?} touchesMoved:{:?} withEvent:{:?}]",
-            view,
-            touches,
-            event
-        );
-        let _: () = msg![env; view touchesMoved:touches withEvent:event];
-    }
-
+    route_changes(env, event, view_touches, UITouchPhaseMoved);
     release(env, pool);
 }
 
@@ -764,17 +790,7 @@ fn handle_touches_up(env: &mut Environment, map: HashMap<FingerId, Coords>, time
     let event = ui_event::new_event(env, all_touches, timestamp);
     autorelease(env, event);
 
-    for (view, touches) in view_touches {
-        super::ui_gesture_recognizer::process_touches(env, view, event, UITouchPhaseEnded);
-        log_dbg!(
-            "Sending [{:?} touchesEnded:{:?} withEvent:{:?}]",
-            view,
-            touches,
-            event
-        );
-        let _: () = msg![env; view touchesEnded:touches withEvent:event];
-    }
-
+    route_changes(env, event, view_touches, UITouchPhaseEnded);
     release(env, pool);
 }
 

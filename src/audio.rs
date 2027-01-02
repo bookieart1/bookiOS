@@ -714,6 +714,11 @@ impl AudioFile {
     }
 
     pub fn from_packet_source(bytes: Vec<u8>) -> Result<Self, AudioFileOpenError> {
+        if let Some((info, mut stream)) = symphonia_formats::m4a_stream(&bytes) {
+            if stream.fill(1, info).is_ok() {
+                return Ok(Self(AudioFileInner::PendingMusic { stream: Box::new(stream), info }, Some(*b"m4af")));
+            }
+        }
         if let Some((info, mut stream)) = pending_caf(&bytes).or_else(|| pending_mp3(&bytes)) {
             let file_type = if info.format == CompressedFormat::Aac { Some(*b"caff") } else { sniff_file_type(&bytes) };
             stream.source = bytes;
@@ -1018,6 +1023,49 @@ mod tests {
         assert_eq!((buf[0],buf[33],buf[34]),(34,67,0));
         bytes.pop();
         assert!(AudioFile::ima_packets(&bytes).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn phase33_deferred_m4a_matches_eager_pcm_and_packet_counts() {
+        use std::io::Read;
+        use sha2::{Digest, Sha256};
+        let root = std::path::Path::new("C:/Users/booki/Documents/Codex/iDared-IPAs/Full Library");
+        for (file, name, hash) in [
+            ("NyxQuest 1.02.ipa","Payload/NyxQuest_IPHONE.app/content2/Musics/Track4.m4a","74e0aca5b032fc171444b5491dc1cb5e02a09fde1c47cdee9d9493e392ae042c"),
+            ("Catacombs - Below IOS 7.ipa","Payload/Catacombs.app/Medieval-DarkHymn.m4a","18d5664812bf7fdc3e99bb4b29a52711ef13a62c9acd7ca840e5cfc8d5cbb9e5"),
+            ("NinJump (2010).ipa","Payload/NinJump.app/music/shared/main.m4a","74cbb194044104dd58370395ae00bde6723f9d3752c22e58142bda37dcfce8fa"),
+        ] {
+            if !root.join(file).is_file() { continue; }
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(root.join(file)).unwrap()).unwrap();
+            let mut bytes = Vec::new();
+            archive.by_name(name).unwrap().read_to_end(&mut bytes).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), hash);
+            assert!(symphonia_formats::m4a_stream(&bytes).is_some(), "{name}");
+            assert!(symphonia_formats::m4a_stream(&bytes[..bytes.len()/2]).is_none());
+            let mut eager = AudioFile::read_from_vec(bytes.clone()).unwrap();
+            let mut lazy = AudioFile::from_packet_source(bytes).unwrap();
+            let AudioFileInner::PendingMusic { stream, .. } = &lazy.0 else { panic!("{name}") };
+            assert_eq!(stream.next, 1);
+            for offset in [8192, 3, 4097] {
+                let mut a = [0; 33];
+                let mut b = [0; 33];
+                assert_eq!(lazy.read_bytes(offset, &mut a), eager.read_bytes(offset, &mut b));
+                assert_eq!(a, b);
+            }
+            assert_eq!(lazy.byte_count(), eager.byte_count(), "{name}");
+            assert_eq!(lazy.compressed_packet_count(), eager.compressed_packet_count());
+            assert_eq!(lazy.estimated_duration(), eager.estimated_duration());
+            let mut a = vec![0; 8191];
+            let mut b = vec![0; 8191];
+            assert_eq!(lazy.read_bytes(lazy.byte_count(), &mut a), Ok(0));
+            assert!(matches!(lazy.0, AudioFileInner::PendingMusic { .. }));
+            for offset in (0..eager.byte_count()).step_by(8191) {
+                let count = eager.read_bytes(offset, &mut a).unwrap();
+                assert_eq!(lazy.read_bytes(offset, &mut b), Ok(count), "{name}");
+                assert_eq!(a[..count], b[..count]);
+            }
+        }
     }
 
     #[cfg(windows)]

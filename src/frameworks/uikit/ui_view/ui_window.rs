@@ -244,6 +244,16 @@ fn phase28_launch_reversal_preserves_custom_and_unowned_transforms() {
     assert_eq!(reversed_launch_turn(Portrait, LandscapeRight, Some(r), r), None);
 }
 
+fn landscape_query_reversed(
+    initial: crate::window::DeviceOrientation,
+    observed: crate::window::DeviceOrientation,
+    supports: [bool; 4],
+) -> bool {
+    use crate::window::DeviceOrientation::{LandscapeLeft, LandscapeRight};
+    supports == [false, false, true, true]
+        && matches!((initial, observed), (LandscapeLeft, LandscapeRight) | (LandscapeRight, LandscapeLeft))
+}
+
 fn restore_self_rotation(
     initial: crate::window::DeviceOrientation,
     requested: Option<crate::window::DeviceOrientation>,
@@ -513,7 +523,7 @@ fn mount_window_child(
     }
 
     let view_controller = env.objc.borrow::<UIViewHostObject>(view).view_controller;
-    if env.bundle.bundle_identifier() == "com.majesticsoftware.blot" {
+    if env.bundle.bundle_identifier_optional() == Some("com.majesticsoftware.blot") {
         let window_frame: CGRect = msg![env; this frame];
         let view_frame: CGRect = msg![env; view frame];
         let view_bounds: CGRect = msg![env; view bounds];
@@ -613,6 +623,19 @@ fn mount_window_child(
                 echo!("display-trace rotation-query vc={vc:?} asked={orientation} accepted={accepted} from={before:?} to={after:?}");
             }
             if !mounted(env) { return; }
+        }
+        // Asking about the other landscape can change the guest's own
+        // projection and status bar. Finish on the accepted launch side
+        // before applying a transform computed from that same side.
+        if landscape_query_reversed(device, env.window().current_rotation(), supports) {
+            let original = controller_orientation(device, true, supports);
+            let _: bool = msg![env; vc shouldAutorotateToInterfaceOrientation:original];
+            if !mounted(env) { return; }
+            if env.window().current_rotation() != device {
+                let application: id = msg_class![env; UIApplication sharedApplication];
+                () = msg![env; application setStatusBarOrientation:original];
+                if !mounted(env) { return; }
+            }
         }
         // Some portrait controllers rotate their own GL content inside a
         // rejected orientation query. Undo the speculative turn through the
@@ -878,6 +901,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 (env, this, _cmd);
 
 @implementation UIWindow: UIView
+
+- (())sendEvent:(id)event {
+    crate::frameworks::uikit::ui_touch::send_to_views(env, this, event);
+}
 
 // TODO: more?
 
@@ -1297,6 +1324,12 @@ mod tests {
         use crate::window::DeviceOrientation::{LandscapeLeft as L, LandscapeRight as R, Portrait as P};
         let policy = [true, false, false, false];
         for (a,b) in [(L,R),(R,L)] {
+            let both = [false, false, true, true];
+            assert!(landscape_query_reversed(a, b, both));
+            assert!(!landscape_query_reversed(a, a, both));
+            assert!(!landscape_query_reversed(a, P, both));
+            assert!(!landscape_query_reversed(a, b, [false,false,true,false]));
+            assert!(!landscape_query_reversed(a, b, policy));
             assert!(restore_self_rotation(a, Some(a), b, policy));
             assert!(!restore_self_rotation(a, None, b, policy));
             assert!(!restore_self_rotation(a, Some(a), a, policy));

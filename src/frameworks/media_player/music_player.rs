@@ -19,6 +19,7 @@ pub const MPMusicPlayerControllerVolumeDidChangeNotification: &str =
 
 /// `NSNotificationName` values.
 pub const CONSTANTS: ConstantExports = &[
+    ("_MPMediaLibraryDidChangeNotification", HostConstant::NSString("MPMediaLibraryDidChangeNotification")),
     (
         "_MPMusicPlayerControllerNowPlayingItemDidChangeNotification",
         HostConstant::NSString(MPMusicPlayerControllerNowPlayingItemDidChangeNotification),

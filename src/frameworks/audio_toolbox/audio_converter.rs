@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::frameworks::carbon_core::{paramErr, OSStatus};
 use crate::frameworks::core_audio_types::{fourcc, AudioStreamBasicDescription};
-use crate::mem::{ConstPtr, MutPtr, MutVoidPtr, Ptr};
+use crate::mem::{ConstVoidPtr, ConstPtr, MutPtr, MutVoidPtr, Ptr};
 use crate::Environment;
 
 type AudioConverterRef = MutVoidPtr;
@@ -21,16 +21,25 @@ const K_AUDIO_CONVERTER_ERR_FORMAT_NOT_SUPPORTED: OSStatus = fourcc(b"fmt?") as 
 
 #[derive(Default)]
 pub struct State {
+    revision: u64,
     converters: HashMap<AudioConverterRef, AudioConverterHostObject>,
+}
+
+impl State {
+    fn is_current(&self, key: AudioConverterRef, revision: u64) -> bool {
+        self.converters.get(&key).is_some_and(|host| host.revision == revision)
+    }
 }
 
 #[derive(Copy, Clone)]
 struct AudioConverterHostObject {
+    revision: u64,
     source: AudioStreamBasicDescription,
     destination: AudioStreamBasicDescription,
     phase: f64,
     held: Option<f32>,
     packet: Packet,
+    channel_map: [i32; 2],
 }
 
 fn AudioConverterNew(
@@ -57,6 +66,9 @@ fn AudioConverterNew(
     }
 
     let converter = env.mem.alloc(1);
+    let registry = &mut env.framework_state.audio_toolbox.audio_converter;
+    registry.revision = registry.revision.wrapping_add(1);
+    let revision = registry.revision;
     let previous = env
         .framework_state
         .audio_toolbox
@@ -65,11 +77,13 @@ fn AudioConverterNew(
         .insert(
             converter,
             AudioConverterHostObject {
+                revision,
                 source,
                 destination,
                 phase: 0.0,
                 held: None,
                 packet: Packet::empty(),
+                channel_map: [0, 0],
             },
         );
     assert!(previous.is_none());
@@ -77,16 +91,42 @@ fn AudioConverterNew(
     0
 }
 
+// AudioConverter.h kAudioConverterChannelMap. A reset flushes buffered
+// data but preserves channel assignments.
+fn AudioConverterSetProperty(
+    env: &mut Environment, converter: AudioConverterRef, property: u32,
+    size: u32, data: ConstVoidPtr,
+) -> OSStatus {
+    let Some(host) = env.framework_state.audio_toolbox.audio_converter.converters.get_mut(&converter)
+        else { return paramErr };
+    if property != fourcc(b"chmp") {
+        log_once!("Unsupported converter property {property:#x}");
+        return fourcc(b"prop") as i32;
+    }
+    let channels = host.destination.channels_per_frame;
+    if host.source.channels_per_frame != 1 || !(1..=2).contains(&channels) {
+        return K_AUDIO_CONVERTER_ERR_FORMAT_NOT_SUPPORTED;
+    }
+    if size != channels * 4 { return fourcc(b"!siz") as i32; }
+    if data.is_null() { return paramErr; }
+    let mut map = [0; 2];
+    for i in 0..channels {
+        let index = env.mem.read(data.cast::<i32>() + i);
+        if !matches!(index, -1 | 0) { return paramErr; }
+        map[i as usize] = index;
+    }
+    host.channel_map = map;
+    0
+}
+
 fn AudioConverterReset(env: &mut Environment, converter: AudioConverterRef) -> OSStatus {
-    let Some(host) = env
-        .framework_state
-        .audio_toolbox
-        .audio_converter
-        .converters
-        .get_mut(&converter)
+    let registry = &mut env.framework_state.audio_toolbox.audio_converter;
+    let Some(host) = registry.converters.get_mut(&converter)
     else {
         return paramErr;
     };
+    registry.revision = registry.revision.wrapping_add(1);
+    host.revision = registry.revision;
     host.phase = 0.0;
     host.held = None;
     host.packet = Packet::empty();
@@ -111,17 +151,18 @@ fn AudioConverterDispose(env: &mut Environment, converter: AudioConverterRef) ->
 fn mono_pcm(src: AudioStreamBasicDescription, dst: AudioStreamBasicDescription) -> bool {
     [src, dst].iter().all(|f| {
         f.format_id == fourcc(b"lpcm")
-            && f.channels_per_frame == 1
+            && f.channels_per_frame > 0
             && f.frames_per_packet == 1
             && f.bytes_per_packet == f.bytes_per_frame
             && f.sample_rate.is_finite()
             && f.sample_rate > 0.0
-    }) && src.bits_per_channel == 16
+    }) && src.channels_per_frame == 1
+        && src.bits_per_channel == 16
         && src.bytes_per_frame == 2
         && src.format_flags == 12
-        && dst.bits_per_channel == 32
         && dst.bytes_per_frame == 4
-        && dst.format_flags & 3 == 1
+        && ((dst.channels_per_frame == 1 && dst.bits_per_channel == 32 && dst.format_flags & 3 == 1)
+            || (dst.channels_per_frame == 2 && dst.bits_per_channel == 16 && dst.format_flags == 12))
         && src.sample_rate <= dst.sample_rate
 }
 
@@ -217,6 +258,69 @@ fn expand_pcm(
     written
 }
 
+// Both accepted destinations have four bytes per frame. The internal
+// float is an exact representation of each decoded signed 16-bit value.
+fn interleave_mono_i16(data: &mut [u8], map: [i32; 2]) {
+    for frame in data.chunks_exact_mut(4) {
+        let sample = (f32::from_le_bytes((*frame).try_into().unwrap()) * 32768.0) as i16;
+        let [lo, hi] = sample.to_le_bytes();
+        for (out, index) in frame.chunks_exact_mut(2).zip(map) {
+            out.copy_from_slice(&if index == -1 { [0, 0] } else { [lo, hi] });
+        }
+    }
+}
+
+#[test]
+fn phase33_stereo_expansion_across_callback_slices() {
+    let src = AudioStreamBasicDescription {
+        sample_rate: 22050.0, format_id: fourcc(b"lpcm"), format_flags: 12,
+        bytes_per_frame: 2, bytes_per_packet: 2, frames_per_packet: 1,
+        bits_per_channel: 16, channels_per_frame: 1, _reserved: 0,
+    };
+    let dst = AudioStreamBasicDescription { sample_rate: 44100.0, bytes_per_frame: 4,
+        bytes_per_packet: 4, channels_per_frame: 2, ..src };
+    assert!(mono_pcm(src, dst));
+    assert!(!mono_pcm(src, AudioStreamBasicDescription { format_flags: 14, ..dst }));
+    let mut phase = 0.0;
+    let mut held = None;
+    let mut bytes = [0; 24];
+    assert_eq!(expand_pcm(&[0, 128, 255, 127], &mut bytes[..12], 0.5, &mut phase, &mut held), 3);
+    assert_eq!(expand_pcm(&[5, 0], &mut bytes[12..], 0.5, &mut phase, &mut held), 3);
+    interleave_mono_i16(&mut bytes, [0, 0]);
+    assert_eq!(bytes.as_slice(), [i16::MIN, i16::MAX, 5].map(|x| x.to_le_bytes().repeat(4)).concat());
+    let mut env = Environment::new_fake_for_test_with_thread();
+    let source = env.mem.alloc_and_write(src).cast_const();
+    let dest = env.mem.alloc_and_write(dst).cast_const();
+    let handle = env.mem.alloc_and_write(MutVoidPtr::null());
+    assert_eq!(AudioConverterNew(&mut env, source, dest, handle), 0);
+    let c = env.mem.read(handle);
+    let map = env.mem.alloc(8).cast::<i32>();
+    env.mem.write(map, -1);
+    env.mem.write(map + 1, 0);
+    let prop = fourcc(b"chmp");
+    let ptr = map.cast_const().cast();
+    assert_eq!(AudioConverterSetProperty(&mut env, c, prop, 8, ptr), 0);
+    env.mem.write(map + 1, 1);
+    assert_ne!(AudioConverterSetProperty(&mut env, c, prop, 8, ptr), 0);
+    assert_ne!(AudioConverterSetProperty(&mut env, c, prop, 4, ptr), 0);
+    let prior = env.framework_state.audio_toolbox.audio_converter.converters[&c].revision;
+    assert_eq!(AudioConverterReset(&mut env, c), 0);
+    let registry = &env.framework_state.audio_toolbox.audio_converter;
+    assert!(!registry.is_current(c, prior));
+    let current = registry.converters[&c].revision;
+    assert!(registry.is_current(c, current));
+    let routing = env.framework_state.audio_toolbox.audio_converter.converters[&c].channel_map;
+    let mut sample = 0.5f32.to_le_bytes();
+    interleave_mono_i16(&mut sample, routing);
+    assert_eq!(sample, [0, 0, 0, 64]);
+    assert_eq!(AudioConverterDispose(&mut env, c), 0);
+    assert!(!env.framework_state.audio_toolbox.audio_converter.is_current(c, current));
+    assert_eq!(AudioConverterNew(&mut env, source, dest, handle), 0);
+    let next = env.mem.read(handle);
+    assert!(!env.framework_state.audio_toolbox.audio_converter.is_current(next, current));
+    assert_eq!(AudioConverterDispose(&mut env, next), 0);
+}
+
 fn AudioConverterFillComplexBuffer(
     env: &mut Environment,
     converter: AudioConverterRef,
@@ -283,6 +387,12 @@ fn AudioConverterFillComplexBuffer(
         let src = env.mem.read(input);
         env.mem.free(input.cast_void());
         env.mem.free(size.cast_void());
+        // Guest code can reset or dispose the converter and reuse its
+        // address. Check before consuming callback data or writing output.
+        let registry = &env.framework_state.audio_toolbox.audio_converter;
+        if !registry.is_current(converter, state.revision) {
+            return paramErr;
+        }
         if status != 0 || n == 0 {
             break;
         }
@@ -301,10 +411,16 @@ fn AudioConverterFillComplexBuffer(
             expand_pcm(input, &mut data[done * 4..], step, &mut state.phase, &mut state.held)
         };
     }
+    if state.destination.channels_per_frame == 2 {
+        interleave_mono_i16(&mut data[..done * 4], state.channel_map);
+    } else if state.channel_map[0] == -1 {
+        data[..done * 4].fill(0);
+    }
     let bytes = done as u32 * 4;
     env.mem
         .bytes_at_mut(dest.cast(), bytes)
         .copy_from_slice(&data[..done * 4]);
+    list.buffers[0].number_channels = state.destination.channels_per_frame;
     list.buffers[0].data_byte_size = bytes;
     env.mem.write(output, list);
     env.mem.write(count, done as u32);
@@ -315,7 +431,10 @@ fn AudioConverterFillComplexBuffer(
         .converters
         .get_mut(&converter)
     {
-        *host = state
+        // Channel mapping may have changed inside the callback.
+        host.phase = state.phase;
+        host.held = state.held;
+        host.packet = state.packet;
     }
     status
 }
@@ -347,5 +466,6 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(AudioConverterFillComplexBuffer(_, _, _, _, _, _)),
     export_c_func!(AudioConverterNew(_, _, _)),
     export_c_func!(AudioConverterReset(_)),
+    export_c_func!(AudioConverterSetProperty(_, _, _, _)),
     export_c_func!(AudioConverterDispose(_)),
 ];

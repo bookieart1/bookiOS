@@ -151,6 +151,58 @@ pub(super) fn send_actions(
     any
 }
 
+// A bar item is the public sender even when a child control receives the touch.
+pub(in crate::frameworks::uikit) fn dispatch_control_action(
+    env: &mut Environment,
+    control: id,
+    sender: id,
+    action: SEL,
+    target: id,
+    event: id,
+) {
+    let target = control_action_target(env, control, action, target);
+    if target == nil { return; }
+
+    let sel_str = action.as_str(&env.mem);
+    let colon_count = sel_str.bytes().filter(|&b| b == b':').count();
+    match colon_count {
+        // - (IBAction)action;
+        0 => {
+            log_dbg!(
+                "Sending {:?} ({:?}) message to {:?} (no args)",
+                action,
+                sel_str,
+                target
+            );
+            () = msg_send(env, (target, action));
+        }
+        // - (IBAction)action:(id)sender;
+        1 => {
+            log_dbg!(
+                "Sending {:?} ({:?}) message to {:?} (one arg: {:?})",
+                action,
+                sel_str,
+                target,
+                sender
+            );
+            () = msg_send(env, (target, action, sender));
+        }
+        // - (IBAction)action:(id)sender forEvent:(UIEvent*)event;
+        2 => {
+            log_dbg!(
+                "Sending {:?} ({:?}) message to {:?} (two args: {:?}, {:?})",
+                action,
+                sel_str,
+                target,
+                sender,
+                event
+            );
+            () = msg_send(env, (target, action, sender, event));
+        }
+        _ => panic!(),
+    };
+}
+
 fn control_action_target(env: &mut Environment, this: id, action: SEL, target: id) -> id {
     if target != nil {
         target
@@ -529,47 +581,7 @@ forControlEvents:(UIControlEvents)events {
 - (())sendAction:(SEL)action
               to:(id)target
         forEvent:(id)event { // UIEvent*
-    let target = control_action_target(env, this, action, target);
-    if target == nil { return; }
-
-    let sel_str = action.as_str(&env.mem);
-    let colon_count = sel_str.bytes().filter(|&b| b == b':').count();
-    match colon_count {
-        // - (IBAction)action;
-        0 => {
-            log_dbg!(
-                "Sending {:?} ({:?}) message to {:?} (no args)",
-                action,
-                sel_str,
-                target
-            );
-            () = msg_send(env, (target, action));
-        }
-        // - (IBAction)action:(id)sender;
-        1 => {
-            log_dbg!(
-                "Sending {:?} ({:?}) message to {:?} (one arg: {:?})",
-                action,
-                sel_str,
-                target,
-                this
-            );
-            () = msg_send(env, (target, action, this));
-        }
-        // - (IBAction)action:(id)sender forEvent:(UIEvent*)event;
-        2 => {
-            log_dbg!(
-                "Sending {:?} ({:?}) message to {:?} (two args: {:?}, {:?})",
-                action,
-                sel_str,
-                target,
-                this,
-                event
-            );
-            () = msg_send(env, (target, action, this, event));
-        }
-        _ => panic!(),
-    };
+    dispatch_control_action(env, this, this, action, target, event);
 }
 
 // TODO: more triggers/targets/actions stuff

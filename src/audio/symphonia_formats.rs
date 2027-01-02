@@ -397,6 +397,50 @@ impl PacketStreamDecoder {
     }
 }
 
+/// Demux once, retaining compressed packets instead of decoding an entire
+/// long track at open. Admit only single-track AAC-LC with complete frames.
+/// Decline edits, trim and unknown durations rather than changing seek offsets.
+pub(super) fn m4a_stream(bytes: &[u8]) -> Option<(super::MusicInfo, super::MusicStream)> {
+    use super::{MusicInfo, MusicStream, MusicDecoder};
+    if bytes.len() < 131072 || bytes.get(4..12)? != b"ftypM4A " { return None; }
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+    let mut reader = symphonia::default::get_probe()
+        .probe(&Default::default(), mss, Default::default(), Default::default()).ok()?;
+    let [track] = reader.tracks() else { return None; };
+    let params = track.codec_params.as_ref()?.audio()?;
+    let config = params.extra_data.as_deref()?;
+    if params.codec != CODEC_ID_AAC || config.len() < 2 { return None; }
+    let flags = u16::from_be_bytes([config[0], config[1]]);
+    let rate = params.sample_rate?;
+    let freq = match rate { 48000 => 3, 44100 => 4, 32000 => 5, 22050 => 7, _ => return None };
+    let channels = u32::from((flags >> 3) & 15);
+    if !matches!(channels, 1 | 2) || flags != (2 << 11) | (freq << 7) | ((channels as u16) << 3) {
+        return None;
+    }
+    let frames = track.num_frames?;
+    if frames % 1024 != 0 || !(2..=65536).contains(&(frames / 1024)) { return None; }
+    let decoder = MusicDecoder::Aac(PacketStreamDecoder::with_params(params)?);
+    let id = track.id;
+    let mut packets = Vec::new();
+    let mut source = Vec::with_capacity(bytes.len());
+    while let Some(pkt) = reader.next_packet().ok()? {
+        let len = pkt.data.len();
+        if pkt.track_id != id || pkt.trim_start != Duration::ZERO || pkt.trim_end != Duration::ZERO
+            || pkt.dur.get() != 1024 || len == 0 || len > 65535
+            || source.len().checked_add(len)? > bytes.len() || packets.len() >= 65536 {
+            return None;
+        }
+        packets.push((source.len() as u64, len as u32));
+        source.extend_from_slice(&pkt.data);
+    }
+    if packets.len() as u64 * 1024 != frames { return None; }
+    let info = MusicInfo { format: CompressedFormat::Aac, rate, channels,
+        pcm_bytes: frames * u64::from(channels) * 2 };
+    Some((info, MusicStream {
+        decoder, packets, source, next: 0, failed: false, skip_bytes: 0, pcm: Vec::new(),
+    }))
+}
+
 /// The AudioSpecificConfig in an AAC magic cookie, which on iOS is an MPEG-4
 /// ES descriptor, maybe in an `esds` atom.
 pub(super) fn audio_specific_config(cookie: &[u8]) -> Option<&[u8]> {

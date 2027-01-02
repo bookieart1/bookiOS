@@ -63,10 +63,18 @@ pub struct stat {
 unsafe impl SafeRead for stat {}
 
 fn mkdir(env: &mut Environment, path: ConstPtr<u8>, mode: mode_t) -> i32 {
-    // TODO: handle errno properly
-    set_errno(env, 0);
-
-    let path_str = env.mem.cstr_at_utf8(path).unwrap();
+    if path.is_null() {
+        set_errno(env, crate::libc::errno::EFAULT);
+        return -1;
+    }
+    let Ok(path_str) = env.mem.cstr_at_utf8(path) else {
+        set_errno(env, EINVAL);
+        return -1;
+    };
+    if path_str.is_empty() {
+        set_errno(env, ENOENT);
+        return -1;
+    }
     // TODO: respect the mode
     match env.fs.create_dir(GuestPath::new(&path_str)) {
         Ok(()) => {
@@ -83,9 +91,10 @@ fn mkdir(env: &mut Environment, path: ConstPtr<u8>, mode: mode_t) -> i32 {
             );
             match err {
                 FsError::AlreadyExist => set_errno(env, EEXIST),
-                FsError::NonexistentParentDir => set_errno(env, ENOENT),
-                FsError::ReadonlyParentDir => set_errno(env, EACCES),
-                _ => unimplemented!(),
+                FsError::NonexistentParentDir | FsError::DoesNotExist => set_errno(env, ENOENT),
+                FsError::ReadonlyParentDir | FsError::AccessDenied => set_errno(env, EACCES),
+                FsError::InvalidParentDir => set_errno(env, crate::libc::errno::ENOTDIR),
+                _ => set_errno(env, EIO),
             }
             -1
         }

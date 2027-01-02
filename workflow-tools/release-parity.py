@@ -31,7 +31,7 @@ def boundaries(files):
 def signature(seen):
     return hashlib.sha256(repr(sorted(seen.items())).encode()).hexdigest()
 
-REVIEWED_HOST_SIGNATURE='19b0a2d7f8a49646ccffc1d6054b4ec5114e1ed76861327662187585cdba7d5c'
+REVIEWED_HOST_SIGNATURE='430299532380894e22c358e2d3ff0d67ffee8af5372a20b5852f4b5b7e29b8dc'
 def read(ref,file):
     return subprocess.check_output(['git','-C',repo,'show',ref+':src/frameworks/foundation/ns_'+file+'.rs'],text=True)
 def shared_first_layout(win,app):
@@ -84,11 +84,23 @@ def motion_schedule(s):
         and 'motion-input samples=' in s and 'motion-delivery callbacks_returned=' in sent
         and 'summary.observe([x, y, z])' in s and 'if self.count >= 1024' in s)
 
+def guarded_parse(r):
+    call=r.partition('propertyListFromData:(id)data')[2].partition('\n}')[0]
+    helper=r.partition('pub(crate) fn parse_owned(')[2].partition('\n}')[0]
+    return ('let result = parse_owned(env, data, opt, format, error_string);' in call
+            and 'ns_data::' not in call and '#[cfg' not in call+helper
+            and helper.count('ns_data::to_rust_slice')==1
+            and 'if data != nil && opt <= NSPropertyListMutableContainersAndLeaves {\n        let slice = ns_data::to_rust_slice(env, data);' in helper
+            and helper.rstrip().endswith('\n    nil'))
+
+def default_es2(options,picker):
+    choice=picker.partition('label: "OpenGL ES 2",')[2].partition('QuickOption {')[0]
+    return all(x in choice for x in ('default: true,','desktop_only: false,','off: Some("--disable-opengl-es2")','on: None,')) and all(x in options for x in ('native_es2: true,','test_es2: true,','if arg == "--disable-opengl-es2" {\n            self.test_es2 = false;\n            self.native_es2 = false;'))
+
 def audit(ref):
     r=read(ref,'property_list_serialization')
     start=r.index('propertyListFromData:(id)data')
-    body=r[start:r.index('let slice = ns_data::to_rust_slice',start)]
-    checks={'Missing property list returns failure before data borrow':bool(re.search(r'if data == nil\s*\{.*?return nil;',body,re.S)) and '#[cfg' not in body,
+    checks={'Missing property list returns failure before data borrow':guarded_parse(r),
       'Property list write validates graph': 'validate_property_list_graph(' in r[r.index('dataFromPropertyList:(id)'):start]}
     for cls in ('array','dictionary'):
         s=read(ref,cls)
@@ -288,9 +300,10 @@ def audit(ref):
     streams=source('libc/zlib')
     checks['Common gzip stream for block and byte reads']=all(x in streams for x in ('export_c_func!(gzgetc(_))','export_c_func!(gzread(_, _, _))','stream.data.get(stream.position)','stream.position += 1;')) and 'zlib::FUNCTIONS' in source('libc')
     picker=source('environment/app_picker')
+    checks['Native ES2 default and phone override']=default_es2(source('options'),picker)
     priority=picker.partition('const DEVELOPMENT_VALIDATION_BUNDLE_IDENTIFIERS:')[2].partition('];')[0]
-    checks['Reviewed picker identities and preferred copies']=hashlib.sha256(priority.encode()).hexdigest()=='f42acfd919dcdace774ba77cf0dc7c35ce480f711c58454aba1603c93e82f504'
-    checks['Priority group in both library paths']=picker.count('sort_picker_apps(&mut apps, timing);')==2 and 'assert_eq!(campaign.len(), 102);' in picker and '(!promoted.contains(&app.path), app.display_name.to_uppercase())' in picker
+    checks['Reviewed picker identities and preferred copies']=hashlib.sha256(priority.encode()).hexdigest()=='e22ae1beeb929f38c18ab2110f962f1fc6b461e046f10253f87dc8881b512b55'
+    checks['Priority group in both library paths']=picker.count('sort_picker_apps(&mut apps, timing);')==2 and 'assert_eq!(campaign.len(), 306);' in picker and '(!promoted.contains(&app.path), app.display_name.to_uppercase())' in picker
     checks['Picker values independent of game identity']='settings.launchValues(input.quickOptions)' in swift and 'func launchValues(_ options: [PickerQuickOption]) -> [Int]' in preferences and 'options.map { value(for: $0) }' in preferences and 'identifier' not in preferences and 'comparison_games' not in picker+bridge and 'Experimental settings' not in swift and '.tests' not in swift
     ui=source('frameworks/uikit')
     loop=read(ref,'run_loop')

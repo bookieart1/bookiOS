@@ -7,6 +7,7 @@
 
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::frameworks::core_graphics::cg_context::{
+    paint_ui_rect, CGBlendMode, kCGBlendModeCopy,
     CGContextRef, CGContextRelease, CGContextRetain, CGContextScaleCTM,
 };
 use crate::frameworks::core_graphics::cg_bitmap_context::{
@@ -18,7 +19,7 @@ use crate::frameworks::core_graphics::cg_color_space::{
 use crate::frameworks::core_graphics::cg_image::{
     kCGImageAlphaPremultipliedLast, CGImageRelease,
 };
-use crate::frameworks::core_graphics::{CGFloat, CGSize};
+use crate::frameworks::core_graphics::{CGFloat, CGRect, CGSize};
 use crate::mem::Ptr;
 use crate::objc::{id, msg_class, nil};
 use crate::Environment;
@@ -87,6 +88,24 @@ pub fn UIGraphicsGetCurrentContext(env: &mut Environment) -> CGContextRef {
         log_focused_context_event(env, "get-nil", context);
     }
     context
+}
+
+fn UIRectFrame(env: &mut Environment, rect: CGRect) {
+    UIRectFrameUsingBlendMode(env, rect, kCGBlendModeCopy);
+}
+
+fn UIRectFrameUsingBlendMode(env: &mut Environment, rect: CGRect, mode: CGBlendMode) {
+    let context = UIGraphicsGetCurrentContext(env);
+    paint_ui_rect(env, context, rect, mode, true);
+}
+
+fn UIRectFill(env: &mut Environment, rect: CGRect) {
+    UIRectFillUsingBlendMode(env, rect, kCGBlendModeCopy);
+}
+
+fn UIRectFillUsingBlendMode(env: &mut Environment, rect: CGRect, mode: CGBlendMode) {
+    let context = UIGraphicsGetCurrentContext(env);
+    paint_ui_rect(env, context, rect, mode, false);
 }
 
 fn UIGraphicsBeginImageContext(env: &mut Environment, size: CGSize) {
@@ -174,6 +193,10 @@ fn UIGraphicsEndImageContext(env: &mut Environment) {
 }
 
 pub const FUNCTIONS: FunctionExports = &[
+    export_c_func!(UIRectFrame(_)),
+    export_c_func!(UIRectFrameUsingBlendMode(_, _)),
+    export_c_func!(UIRectFill(_)),
+    export_c_func!(UIRectFillUsingBlendMode(_, _)),
     export_c_func!(UIGraphicsPushContext(_)),
     export_c_func!(UIGraphicsPopContext()),
     export_c_func!(UIGraphicsGetCurrentContext()),

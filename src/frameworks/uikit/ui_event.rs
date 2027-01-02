@@ -16,6 +16,8 @@ use crate::Environment;
 pub(super) struct UIEventHostObject {
     /// `NSSet<UITouch*>*`
     pub(super) touches: id,
+    // Non-owning dispatch snapshot. Sets live in the input sample's pool.
+    pub(super) delivery: Vec<(id, id, id, super::ui_touch::UITouchPhase)>,
     pub(super) timestamp: NSTimeInterval,
 }
 impl HostObject for UIEventHostObject {}
@@ -29,6 +31,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::new(UIEventHostObject {
         touches: nil,
+        delivery: Vec::new(),
         timestamp: 0.0,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
@@ -64,6 +67,20 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     crate::objc::autorelease(env, touches_for_view);
     touches_for_view
+}
+
+- (id)touchesForWindow:(id)window {
+    let touches = env.objc.borrow::<UIEventHostObject>(this).touches;
+    let subset: id = msg_class![env; NSMutableSet allocWithZone:(MutVoidPtr::null())];
+    let array: id = msg![env; touches allObjects];
+    let count: NSUInteger = msg![env; array count];
+    for i in 0..count {
+        let touch: id = msg![env; array objectAtIndex:i];
+        if env.objc.borrow::<UITouchHostObject>(touch).window == window {
+            () = msg![env; subset addObject:touch];
+        }
+    }
+    crate::objc::autorelease(env, subset)
 }
 
 - (id)allTouches {

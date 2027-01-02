@@ -36,12 +36,27 @@ pub struct State {
 struct PasteboardHostObject {
     name: id,
     string: id,
-    /// Retained NSData values keyed by their pasteboard type string.
-    data: HashMap<String, id>,
+    // The single-item setters replace the whole item.
+    item: Option<(String, id, bool)>,
     persistent: bool,
     change_count: NSUInteger,
 }
 impl HostObject for PasteboardHostObject {}
+
+fn text_type(key: &str) -> bool {
+    matches!(key, "public.text" | "public.plain-text" | "public.utf8-plain-text")
+}
+
+// Transfer both owned references before releasing the previous item.
+// A guest release can re-enter this board. No host clipboard is involved.
+fn replace_item(env: &mut crate::Environment, board: id, string: id, item: Option<(String, id, bool)>) {
+    let host = env.objc.borrow_mut::<PasteboardHostObject>(board);
+    let previous = std::mem::replace(&mut host.item, item);
+    let old = std::mem::replace(&mut host.string, string);
+    host.change_count = host.change_count.wrapping_add(1);
+    release(env, old);
+    if let Some((_, object, _)) = previous { release(env, object); }
+}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -55,7 +70,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         Box::new(PasteboardHostObject {
             name: nil,
             string: nil,
-            data: HashMap::new(),
+            item: None,
             persistent: false,
             change_count: 0,
         }),
@@ -140,18 +155,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())setString:(id)string {
-    if string != nil {
-        retain(env, string);
-    }
-    let old = {
-        let host = env.objc.borrow_mut::<PasteboardHostObject>(this);
-        let old = std::mem::replace(&mut host.string, string);
-        host.change_count = host.change_count.wrapping_add(1);
-        old
-    };
-    if old != nil {
-        release(env, old);
-    }
+    let copy: id = msg![env; string copy];
+    replace_item(env, this, copy, None);
 }
 
 - (id)strings {
@@ -174,34 +179,51 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
     let key = ns_string::to_rust_string(env, pasteboard_type).into_owned();
-    env.objc
-        .borrow::<PasteboardHostObject>(this)
-        .data
-        .get(&key)
-        .copied()
-        .unwrap_or(nil)
+    let host = env.objc.borrow::<PasteboardHostObject>(this);
+    if let Some((ty, value, true)) = &host.item {
+        if *ty == key { return *value; }
+    }
+    let text = host.string;
+    if text != nil && text_type(&key) {
+        let encoding = ns_string::NSUTF8StringEncoding;
+        return msg![env; text dataUsingEncoding:encoding];
+    }
+    nil
 }
 
-// Historical UIPasteboard also exposed the typed value directly.  The
-// currently modelled pasteboard representation is NSData, so this is the same
-// retained value returned non-owningly rather than an invented conversion.
 - (id)valueForPasteboardType:(id)pasteboard_type {
-    msg![env; this dataForPasteboardType:pasteboard_type]
+    if pasteboard_type == nil { return nil; }
+    let key = ns_string::to_rust_string(env, pasteboard_type).into_owned();
+    let host = env.objc.borrow::<PasteboardHostObject>(this);
+    if host.string != nil && text_type(&key) { return host.string; }
+    host.item.as_ref().filter(|(ty, _, _)| *ty == key).map_or(nil, |(_, value, _)| *value)
+}
+
+- (())setValue:(id)value forPasteboardType:(id)pasteboard_type {
+    if pasteboard_type == nil || value == nil { return; }
+    let key = ns_string::to_rust_string(env, pasteboard_type).into_owned();
+    let string_class: id = msg_class![env; NSString class];
+    let is_string: bool = msg![env; value isKindOfClass:string_class];
+    if text_type(&key) {
+        if is_string { () = msg![env; this setString:value]; }
+        return;
+    }
+    let data_class: id = msg_class![env; NSData class];
+    let binary: bool = msg![env; value isKindOfClass:data_class];
+    let object: id = if is_string || binary { msg![env; value copy] } else { retain(env, value) };
+    replace_item(env, this, nil, Some((key, object, binary)));
 }
 
 - (())setData:(id)data forPasteboardType:(id)pasteboard_type {
-    assert_ne!(pasteboard_type, nil, "UIPasteboard type must not be nil");
-    assert_ne!(data, nil, "UIPasteboard data must not be nil");
+    if pasteboard_type == nil || data == nil { return; }
     let key = ns_string::to_rust_string(env, pasteboard_type).into_owned();
-    retain(env, data);
-    let old = {
-        let host = env.objc.borrow_mut::<PasteboardHostObject>(this);
-        host.change_count = host.change_count.wrapping_add(1);
-        host.data.insert(key, data)
-    };
-    if let Some(old) = old {
-        release(env, old);
-    }
+    let snapshot: id = msg![env; data copy];
+    let string = if key == "public.utf8-plain-text" {
+        let bytes = crate::frameworks::foundation::ns_data::to_rust_slice(env, snapshot);
+        let decoded = std::str::from_utf8(bytes).ok().map(str::to_owned);
+        decoded.map_or(nil, |s| ns_string::from_rust_string(env, s))
+    } else { nil };
+    replace_item(env, this, string, Some((key, snapshot, true)));
 }
 
 - (bool)containsPasteboardTypes:(id)pasteboard_types {
@@ -216,14 +238,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
         let key = ns_string::to_rust_string(env, pasteboard_type).into_owned();
         let host = env.objc.borrow::<PasteboardHostObject>(this);
-        if host.data.contains_key(&key) {
+        if host.item.as_ref().is_some_and(|(ty, _, _)| ty == &key) {
             return true;
         }
-        if host.string != nil
-            && matches!(
-                key.as_str(),
-                "public.text" | "public.plain-text" | "public.utf8-plain-text"
-            )
+        if host.string != nil && text_type(&key)
         {
             return true;
         }
@@ -234,7 +252,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())dealloc {
     let (name, string, data) = {
         let host = env.objc.borrow_mut::<PasteboardHostObject>(this);
-        (host.name, host.string, std::mem::take(&mut host.data))
+        (host.name, host.string, host.item.take())
     };
     if name != nil {
         release(env, name);
@@ -242,7 +260,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if string != nil {
         release(env, string);
     }
-    for value in data.into_values() {
+    if let Some((_, value, _)) = data {
         release(env, value);
     }
     env.objc.dealloc_object(this, &mut env.mem)

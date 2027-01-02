@@ -772,6 +772,25 @@ impl StringsFileParser {
     }
 }
 
+fn percent_escape_string(env: &mut Environment, string: id, encoding: NSStringEncoding, add: bool) -> id {
+    use crate::frameworks::core_foundation::{cf_string, cf_url};
+    let encoding = match encoding {
+        NSASCIIStringEncoding => cf_string::kCFStringEncodingASCII,
+        NSUTF8StringEncoding => cf_string::kCFStringEncodingUTF8,
+        NSISOLatin1StringEncoding => cf_string::kCFStringEncodingISOLatin1,
+        _ => return nil,
+    };
+    let text = to_rust_string(env, string);
+    let value = if add {
+        cf_url::encode_escapes(&text, "", "", encoding)
+    } else {
+        cf_url::decode_escapes(&text, "", encoding)
+    };
+    let Some(value) = value else { return nil; };
+    let result = from_rust_string(env, value);
+    autorelease(env, result)
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -1639,23 +1658,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)stringByAddingPercentEscapesUsingEncoding:(NSStringEncoding)encoding {
-    assert!(encoding == NSASCIIStringEncoding || encoding == NSUTF8StringEncoding); // TODO: other encodings
-    let str = to_rust_string(env, this);
-    // RFC 2396 unreserved and reserved characters are left as-is. Everything
-    // else is escaped byte-by-byte using the requested UTF-8/ASCII-compatible
-    // representation. This also preserves existing percent escapes.
-    const URL_SAFE: &[u8] = b"-_.~!*'();:@&=+$,/?%#";
-    let mut escaped = String::with_capacity(str.len());
-    for &byte in str.as_bytes() {
-        if byte.is_ascii_alphanumeric() || URL_SAFE.contains(&byte) {
-            escaped.push(byte as char);
-        } else {
-            use std::fmt::Write;
-            write!(&mut escaped, "%{byte:02X}").unwrap();
-        }
-    }
-    let escaped_string = from_rust_string(env, escaped);
-    autorelease(env, escaped_string)
+    percent_escape_string(env, this, encoding, true)
+}
+
+- (id)stringByReplacingPercentEscapesUsingEncoding:(NSStringEncoding)encoding {
+    percent_escape_string(env, this, encoding, false)
 }
 
 - (id)stringByAppendingPathComponent:(id)component { // NSString*
@@ -2316,8 +2323,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         encoding
     };
     let Some(host_object) = StringHostObject::try_decode(Cow::Owned(bytes), encoding) else {
-        // TODO: populate NSError when the caller requests it.
-        assert!(error.is_null());
+        populate_string_encoding_error(env, path, error);
         release(env, this);
         return nil;
     };

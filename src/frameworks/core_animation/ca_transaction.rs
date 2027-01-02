@@ -178,7 +178,14 @@ impl Transaction {
                 () = msg![env; animation setDuration: (self.animation_duration)];
                 () = msg![env; animation setTimingFunction: (self.animation_timing_function)];
                 ThreadLocalState::get_mut(env).installing.push(self.completion.clone());
-                () = msg![env; layer addAnimation: animation forKey: nil];
+                // Replace overlapping implicit geometry by property instead
+                // of applying competing updates in hash iteration order.
+                let path: id = msg![env; animation keyPath];
+                let key = match crate::frameworks::foundation::ns_string::to_rust_string(env, path).as_ref() {
+                    "transform" | "bounds" | "position" => path,
+                    _ => nil,
+                };
+                () = msg![env; layer addAnimation: animation forKey: key];
                 ThreadLocalState::get_mut(env).installing.pop();
             }
             release(env, layer);

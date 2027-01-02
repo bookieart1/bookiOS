@@ -19,12 +19,20 @@ const QUEUE_GLOBAL_OFFSET: u32 = 2;
 
 #[derive(Default)]
 pub struct State {
+    groups: HashMap<MutVoidPtr, Group>,
     semaphores: HashMap<MutVoidPtr, Semaphore>,
     main_queue: MutVoidPtr,
     global_queues: HashMap<i32, MutVoidPtr>,
     copied_blocks: HashMap<u32, OwnedBlock>,
     synchronous_queue_stack: Vec<(usize, MutVoidPtr)>,
-    delayed: Vec<(u64, MutVoidPtr, MutPtr<BlockLiteral>)>,
+    draining: bool,
+    workers: Vec<usize>,
+    waking: usize,
+    pending_work: VecDeque<Work>,
+    busy_serial: std::collections::HashSet<MutVoidPtr>,
+    delayed: Vec<(u64, Work)>,
+    background_deadlines: Vec<(u64, Work)>,
+    deadline_signal: MutVoidPtr,
 }
 
 struct OwnedBlock {
@@ -249,10 +257,67 @@ fn dispatch_queue_create(
     new_queue_object(env, false)
 }
 
+#[derive(Default)]
+struct Group {
+    count: usize,
+    waiters: Vec<MutVoidPtr>,
+    notifications: Vec<Work>,
+}
+
 fn dispatch_group_create(env: &mut Environment) -> MutVoidPtr {
-    // Dispatch objects are opaque. Group operations will be implemented when
-    // an app demonstrates which scheduling behaviour it needs.
-    new_queue_object(env, false)
+    let group = new_queue_object(env, false);
+    env.libc_state.dispatch.groups.insert(group, Group::default());
+    group
+}
+
+fn dispatch_group_enter(env: &mut Environment, group: MutVoidPtr) {
+    dispatch_retain(env, group);
+    let state = env.libc_state.dispatch.groups.get_mut(&group).unwrap();
+    state.count = state.count.checked_add(1).unwrap();
+}
+
+fn dispatch_group_leave(env: &mut Environment, group: MutVoidPtr) {
+    let state = env.libc_state.dispatch.groups.get_mut(&group).unwrap();
+    state.count = state.count.checked_sub(1).expect("unbalanced dispatch_group_leave");
+    if state.count == 0 {
+        // Detach this generation before a notification can reuse the group.
+        let batch = std::mem::take(state);
+        for waiter in batch.waiters {
+            dispatch_semaphore_signal(env, waiter);
+        }
+        for work in batch.notifications {
+            submit(env, work);
+        }
+    }
+    dispatch_release(env, group);
+}
+
+fn dispatch_group_wait(env: &mut Environment, group: MutVoidPtr, timeout: u64) -> i32 {
+    if env.libc_state.dispatch.groups[&group].count == 0 {
+        return 0;
+    }
+    if timeout == 0 {
+        return 1;
+    }
+    dispatch_retain(env, group);
+    let signal = dispatch_semaphore_create(env, 0);
+    env.libc_state.dispatch.groups.get_mut(&group).unwrap().waiters.push(signal);
+    let result = dispatch_semaphore_wait(env, signal, timeout);
+    let state = env.libc_state.dispatch.groups.get_mut(&group).unwrap();
+    state.waiters.retain(|&entry| entry != signal);
+    dispatch_release(env, signal);
+    dispatch_release(env, group);
+    result
+}
+
+fn dispatch_group_notify(env: &mut Environment, group: MutVoidPtr, queue: MutVoidPtr, block: MutPtr<BlockLiteral>) {
+    let work = copy_work(env, queue, block);
+    let state = env.libc_state.dispatch.groups.get_mut(&group).unwrap();
+    if state.count == 0 {
+        submit(env, work);
+    } else {
+        state.notifications.push(work);
+    }
 }
 
 fn dispatch_get_global_queue(
@@ -315,6 +380,7 @@ pub(crate) fn dispatch_release(env: &mut Environment, object: MutVoidPtr) {
     let count = env.mem.read(queue + QUEUE_RETAIN_COUNT_OFFSET);
     assert_ne!(count, 0);
     if count == 1 {
+        env.libc_state.dispatch.groups.remove(&object);
         if let Some(sem) = env.libc_state.dispatch.semaphores.remove(&object) {
             assert!(sem.waiters.is_empty() && sem.granted.is_empty() && sem.permits >= sem.initial,
                 "dispatch semaphore released while in use");
@@ -364,13 +430,107 @@ pub(crate) fn with_queue(env: &mut Environment, queue: MutVoidPtr, work: impl Fn
     assert_eq!(stack.remove(i), (tid, queue));
 }
 
+struct Work {
+    group: MutVoidPtr,
+    queue: MutVoidPtr,
+    block: MutPtr<BlockLiteral>,
+    // A synchronous caller waits with its original stack frame alive.
+    finished: MutVoidPtr,
+}
+
+fn wake_worker(env: &mut Environment) {
+    // Coalesce bursts before the guest scheduler has run the first job.
+    if env.libc_state.dispatch.waking != 0 {
+        return;
+    }
+    env.libc_state.dispatch.waking = 1;
+    if let Some(tid) = env.libc_state.dispatch.workers.pop() {
+        env.resume_thread(tid);
+    } else {
+        let target = env.objc.get_known_class("NSThread", &mut env.mem);
+        let selector = env.objc.register_host_selector("_touchHLE_dispatchWorker:".into(), &mut env.mem);
+        crate::frameworks::foundation::ns_thread::detach_new_thread_inner(
+            env, selector, target, crate::objc::nil, false,
+        );
+    }
+}
+
+fn submit_worker(env: &mut Environment, work: Work) {
+    let state = &mut env.libc_state.dispatch;
+    let runnable = !state.busy_serial.contains(&work.queue)
+        && (state.global_queues.values().any(|q| *q == work.queue)
+            || !state.pending_work.iter().any(|w| w.queue == work.queue));
+    state.pending_work.push_back(work);
+    if runnable {
+        wake_worker(env);
+    }
+}
+
+pub(crate) fn worker(env: &mut Environment) {
+    use crate::objc::{id, msg_class, release};
+    env.libc_state.dispatch.waking = 0;
+    loop {
+        let state = &mut env.libc_state.dispatch;
+        let Some(index) = state.pending_work.iter().position(|w| !state.busy_serial.contains(&w.queue)) else {
+            // Reuse idle guest threads rather than allocating a stack for
+            // every block. A suspended worker consumes no scheduler ticks.
+            state.workers.push(env.current_thread);
+            env.yield_thread(ThreadBlock::Suspended(1, Box::new(ThreadBlock::NotBlocked)));
+            env.libc_state.dispatch.waking = 0;
+            continue;
+        };
+        let Work { queue, block, finished, group } = state.pending_work.remove(index).unwrap();
+        let serial = !state.global_queues.values().any(|q| *q == queue);
+        if serial {
+            state.busy_serial.insert(queue);
+        }
+        if state.pending_work.iter().any(|w| !state.busy_serial.contains(&w.queue)) {
+            wake_worker(env);
+        }
+        #[cfg(windows)]
+        if env.options.display_trace {
+            log_once!("reach33 dispatch worker executing");
+        }
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        with_queue(env, queue, |env| invoke_block_synchronously(env, block));
+        if finished.is_null() {
+            release_objc_block(env, block);
+        }
+        if !group.is_null() {
+            dispatch_group_leave(env, group);
+        }
+        release(env, pool);
+        if serial {
+            env.libc_state.dispatch.busy_serial.remove(&queue);
+        }
+        dispatch_release(env, queue);
+        if !finished.is_null() {
+            dispatch_semaphore_signal(env, finished);
+        }
+    }
+}
+
+fn copy_work(env: &mut Environment, queue: MutVoidPtr, block: MutPtr<BlockLiteral>) -> Work {
+    dispatch_retain(env, queue);
+    let block = copy_objc_block(env, block);
+    Work { queue, block, finished: MutVoidPtr::null(), group: MutVoidPtr::null() }
+}
+
+fn submit(env: &mut Environment, work: Work) {
+    if work.queue == env.libc_state.dispatch.main_queue {
+        schedule(env, 0, work);
+    } else {
+        submit_worker(env, work);
+    }
+}
+
 fn dispatch_async(env: &mut Environment, queue: MutVoidPtr, block: MutPtr<BlockLiteral>) {
-    // A full GCD implementation needs to copy stack blocks and schedule them
-    // on a queue. Until that machinery exists, invoking before this function
-    // returns is the safest lifetime-correct fallback: captured stack data is
-    // still valid, and callers still get the work performed.
-    log_once!("TODO: dispatch_async executes its block synchronously");
-    with_queue(env, queue, |env| invoke_block_synchronously(env, block));
+    #[cfg(windows)]
+    if env.options.display_trace && queue == env.libc_state.dispatch.main_queue {
+        log_once!("reach33 deferred main dispatch_async");
+    }
+    let work = copy_work(env, queue, block);
+    submit(env, work);
 }
 
 fn dispatch_sync(env: &mut Environment, queue: MutVoidPtr, block: MutPtr<BlockLiteral>) {
@@ -385,25 +545,45 @@ fn dispatch_sync(env: &mut Environment, queue: MutVoidPtr, block: MutPtr<BlockLi
         "dispatch_sync to the currently executing serial queue would deadlock"
     );
 
-    // The bounded dispatch implementation executes queue work cooperatively
-    // on the calling guest thread. A synchronous block therefore needs no
-    // copy: its stack captures remain valid until this function returns.
+    let state = &env.libc_state.dispatch;
+    let main = queue == state.main_queue;
+    let serial = !main && !state.global_queues.values().any(|q| *q == queue);
+    if (main && env.current_thread != 0)
+        || (serial && (state.busy_serial.contains(&queue)
+            || state.pending_work.iter().any(|w| w.queue == queue)))
+    {
+        let finished = dispatch_semaphore_create(env, 0);
+        dispatch_retain(env, queue);
+        submit(env, Work { queue, block, finished, group: MutVoidPtr::null() });
+        dispatch_semaphore_wait(env, finished, FOREVER);
+        dispatch_release(env, finished);
+        return;
+    }
+    // An idle serial queue can borrow the caller, but it stays exclusive
+    // across guest yields and submissions made by the block itself.
+    if serial {
+        env.libc_state.dispatch.busy_serial.insert(queue);
+    }
     with_queue(env, queue, |env| invoke_block_synchronously(env, block));
+    if serial {
+        let state = &mut env.libc_state.dispatch;
+        state.busy_serial.remove(&queue);
+        if state.pending_work.iter().any(|w| w.queue == queue) {
+            wake_worker(env);
+        }
+    }
 }
 
 fn dispatch_group_async(
     env: &mut Environment,
-    _group: MutVoidPtr,
+    group: MutVoidPtr,
     queue: MutVoidPtr,
     block: MutPtr<BlockLiteral>,
 ) {
-    // Running the block before returning also gives the minimal group
-    // semantics needed by callers: its work is complete by the time a later
-    // group wait or notification can observe it. This deliberately mirrors
-    // dispatch_async's lifetime-safe fallback until real queue scheduling is
-    // implemented.
-    log_once!("TODO: dispatch_group_async executes its block synchronously");
-    with_queue(env, queue, |env| invoke_block_synchronously(env, block));
+    dispatch_group_enter(env, group);
+    let mut work = copy_work(env, queue, block);
+    work.group = group;
+    submit(env, work);
 }
 
 fn dispatch_once(env: &mut Environment, predicate: MutPtr<i32>, block: MutPtr<BlockLiteral>) {
@@ -442,27 +622,93 @@ const FOREVER: u64 = u64::MAX;
 fn dispatch_after(env: &mut Environment, when: u64, queue: MutVoidPtr, block: MutPtr<BlockLiteral>) {
     if when == FOREVER { return; }
     assert!(when <= i64::MAX as u64, "unsupported dispatch wall clock");
-    dispatch_retain(env, queue);
-    let owned = copy_objc_block(env, block);
+    let work = copy_work(env, queue, block);
+    if queue == env.libc_state.dispatch.main_queue {
+        schedule(env, when, work);
+    } else {
+        schedule_background(env, when, work);
+    }
+}
+
+// Background deadlines cannot rely on the main run loop: the main
+// thread may itself be waiting for one of these jobs to signal it.
+fn schedule_background(env: &mut Environment, when: u64, work: Work) {
+    if when <= super::mach::time::mach_absolute_time(env) {
+        submit_worker(env, work);
+        return;
+    }
+    let state = &mut env.libc_state.dispatch;
+    let at = state.background_deadlines.partition_point(|entry| entry.0 <= when);
+    state.background_deadlines.insert(at, (when, work));
+    if at != 0 {
+        return;
+    }
+    let signal = state.deadline_signal;
+    if signal.is_null() {
+        let signal = dispatch_semaphore_create(env, 0);
+        env.libc_state.dispatch.deadline_signal = signal;
+        let target = env.objc.get_known_class("NSThread", &mut env.mem);
+        let selector = env.objc.register_host_selector("_touchHLE_dispatchDeadlines:".into(), &mut env.mem);
+        crate::frameworks::foundation::ns_thread::detach_new_thread_inner(
+            env, selector, target, crate::objc::nil, false,
+        );
+    } else {
+        dispatch_semaphore_signal(env, signal);
+    }
+}
+
+pub(crate) fn dispatch_deadlines(env: &mut Environment) {
+    let signal = env.libc_state.dispatch.deadline_signal;
+    loop {
+        let now = super::mach::time::mach_absolute_time(env);
+        let pending = &mut env.libc_state.dispatch.background_deadlines;
+        let next = pending.first().map_or(FOREVER, |entry| entry.0);
+        if next <= now {
+            let (_, work) = pending.remove(0);
+            submit_worker(env, work);
+        } else {
+            dispatch_semaphore_wait(env, signal, next);
+        }
+    }
+}
+
+fn schedule(env: &mut Environment, when: u64, work: Work) {
+    // A past deadline means enqueue now. It cannot overtake earlier work.
+    let when = when.max(super::mach::time::mach_absolute_time(env));
     let pending = &mut env.libc_state.dispatch.delayed;
     // Insert after equal deadlines to preserve submission order.
     let at = pending.partition_point(|entry| entry.0 <= when);
-    pending.insert(at, (when, queue, owned));
+    pending.insert(at, (when, work));
 }
 
-/// Like the existing queue fallback, non-main queues currently execute
-/// cooperatively. Never invoke inline or let callbacks extend this batch.
-pub(crate) fn run_due_blocks(env: &mut Environment) {
-    if env.libc_state.dispatch.delayed.is_empty() { return; }
+pub(crate) fn has_pending_blocks(env: &Environment) -> bool {
+    let state = &env.libc_state.dispatch;
+    env.current_thread == 0 && !state.draining && !state.delayed.is_empty()
+}
+
+/// Drain a snapshot of main work. Nested callbacks cannot extend this batch.
+pub(crate) fn run_due_blocks(env: &mut Environment) -> bool {
+    if !has_pending_blocks(env) { return false; }
     let now = super::mach::time::mach_absolute_time(env);
     let pending = &mut env.libc_state.dispatch.delayed;
     let count = pending.partition_point(|entry| entry.0 <= now);
     let ready: Vec<_> = pending.drain(..count).collect();
-    for (_, queue, block) in ready {
+    env.libc_state.dispatch.draining = true;
+    for (_, work) in ready {
+        let Work { queue, block, finished, group } = work;
         with_queue(env, queue, |env| invoke_block_synchronously(env, block));
-        release_objc_block(env, block);
+        if finished.is_null() {
+            release_objc_block(env, block);
+        } else {
+            dispatch_semaphore_signal(env, finished);
+        }
+        if !group.is_null() {
+            dispatch_group_leave(env, group);
+        }
         dispatch_release(env, queue);
     }
+    env.libc_state.dispatch.draining = false;
+    count != 0
 }
 
 fn dispatch_time(env: &mut Environment, when: u64, delta: i64) -> u64 {
@@ -577,6 +823,10 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(dispatch_semaphore_signal(_)),
     export_c_func!(dispatch_queue_create(_, _)),
     export_c_func!(dispatch_group_create()),
+    export_c_func!(dispatch_group_enter(_)),
+    export_c_func!(dispatch_group_leave(_)),
+    export_c_func!(dispatch_group_notify(_, _, _)),
+    export_c_func!(dispatch_group_wait(_, _)),
     export_c_func!(dispatch_get_global_queue(_, _)),
     export_c_func!(dispatch_get_current_queue()),
     export_c_func!(dispatch_retain(_)),
@@ -1053,7 +1303,7 @@ mod tests {
                 let marker = env.mem.alloc_and_write(0u8).cast();
                 env.objc.set_block_marker(index, marker);
             }
-            let queue = new_queue_object(env, false);
+            let queue = get_main_queue(env);
             let code = env.mem.alloc(16).cast::<u32>();
             for (i, word) in [0xe5901014u32, 0xe5902018, 0xe5812000, 0xe12fff1e].into_iter().enumerate() {
                 env.mem.write(code + i as u32, word);

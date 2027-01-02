@@ -551,6 +551,10 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
                 current_rotation,
             )),
         );
+        #[cfg(windows)]
+        if trace && env.options.test_es2 {
+            crate::frameworks::opengles::trace_window_pair(gles.as_mut(), present_frame_args.0, false);
+        }
         if trace {
             assert_compositor_gl_clean(gles.as_mut(), &env.framework_state.opengles, "screen-draw", nil);
         }

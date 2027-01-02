@@ -183,18 +183,12 @@ pub fn try_decode_pvrtc(
         width.try_into().unwrap(),
         height.try_into().unwrap(),
     );
-    #[cfg(windows)]
-    let pixels = if crate::phase1::probe("pvrtcrgb") {
-        let mut pixels = pixels;
-        let changed = opaque_rgb_pvrtc(internalformat, &mut pixels);
-        if level == 0 {
-            log!("pvrtc28 {internalformat:x} {width}x{height} alpha_changes={changed}");
-        }
-        pixels
-    } else {
-        pixels
-    };
+    let mut pixels = pixels;
+    opaque_rgb_pvrtc(internalformat, &mut pixels);
     unsafe {
+        let mut unpack = 0;
+        gles.GetIntegerv(gles11::UNPACK_ALIGNMENT, &mut unpack);
+        if unpack == 8 { gles.PixelStorei(gles11::UNPACK_ALIGNMENT, 4); }
         gles.TexImage2D(
             target,
             level,
@@ -205,7 +199,8 @@ pub fn try_decode_pvrtc(
             gles11::RGBA,
             gles11::UNSIGNED_BYTE,
             pixels.as_ptr() as *const _,
-        )
+        );
+        if unpack == 8 { gles.PixelStorei(gles11::UNPACK_ALIGNMENT, unpack); }
     };
     true
 }
@@ -280,7 +275,6 @@ impl PalettedTextureFormat {
     }
 }
 
-#[cfg(any(windows, test))]
 fn opaque_rgb_pvrtc(format: GLenum, pixels: &mut [u32]) -> usize {
     if !matches!(format, gles11::COMPRESSED_RGB_PVRTC_4BPPV1_IMG | gles11::COMPRESSED_RGB_PVRTC_2BPPV1_IMG) {
         return 0;

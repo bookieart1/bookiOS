@@ -38,10 +38,17 @@ use crate::Environment;
 
 #[derive(Default)]
 pub struct State {
+    sample_only: bool,
     started_animations: Vec<id>,
     finished_animations: Vec<(id, id, bool, bool, Option<String>)>,
 }
 impl State {
+    // An interrupted implicit transition needs the current pixels. It is
+    // not a composition pass and has no queue to dispatch delegate events.
+    pub(super) fn sample(env: &mut Environment, layer: id) -> CALayerHostObject {
+        Self { sample_only: true, ..Self::default() }.create_presentation_layer(env, layer)
+    }
+
     pub fn create_presentation_layer(
         &mut self,
         env: &mut Environment,
@@ -72,10 +79,12 @@ impl State {
             // TODO: Convert to local time
             let current_time = CACurrentMediaTime(env);
             let begin_time: CFTimeInterval = msg![env; animation beginTime];
+            let trace = env.options.display_trace;
             let start_time = get_animation_start_time(env, animation);
 
             if current_time >= begin_time {
-                if start_time.is_none() {
+                if trace && self.sample_only && start_time.is_none() { log_once!("reach33 sample avoided early start"); }
+                if !self.sample_only && start_time.is_none() {
                     // Animation started but isn't marked as such
                     start_time.replace(current_time);
                     self.started_animations.push(animation);
@@ -84,7 +93,7 @@ impl State {
                 continue;
             }
 
-            let effective_begin_time = start_time.unwrap_or(begin_time);
+            let effective_begin_time = start_time.unwrap_or(current_time.max(begin_time));
 
             if let Some(key) = key {
                 log_dbg!(
@@ -111,7 +120,8 @@ impl State {
             if current_repeat >= effective_repeat_count {
                 // Animations kept after completion only stop once.
                 let stopped = get_animation_stopped(env, animation);
-                if !*stopped {
+                if trace && self.sample_only && !*stopped { log_once!("reach33 sample avoided lost completion"); }
+                if !self.sample_only && !*stopped {
                     *stopped = true;
                     let removed_on_completion: bool = msg![env; animation isRemovedOnCompletion];
                     self.finished_animations.push((
@@ -145,6 +155,10 @@ impl State {
             retain(env, *layer);
             retain(env, *animation);
         }
+        // The first delegate may remove the rest of the batch.
+        for &animation in &self.started_animations {
+            retain(env, animation);
+        }
         for animation in self.started_animations {
             let delegate = msg![env; animation delegate];
             // The protocol marks animationDidStart: as optional
@@ -155,6 +169,7 @@ impl State {
             {
                 () = msg![env; delegate animationDidStart: animation];
             }
+            release(env, animation);
         }
 
         for (layer, animation, finished, removed_on_completion, key) in self.finished_animations {
@@ -173,8 +188,12 @@ impl State {
             super::ca_animation::retire_completion(env, animation);
             if removed_on_completion {
                 if let Some(key) = key {
-                    let key = from_rust_string(env, key);
-                    () = msg![env; layer removeAnimationForKey: key];
+                    // A stop callback may already have installed its successor.
+                    if env.objc.borrow::<CALayerHostObject>(layer).animations.get(&key) == Some(&animation) {
+                        let key = from_rust_string(env, key);
+                        () = msg![env; layer removeAnimationForKey: key];
+                        release(env, key);
+                    }
                 } else {
                     remove_anonymous_animation(env, layer, animation);
                 }
@@ -822,6 +841,50 @@ fn set_scale(presentation: &mut CALayerHostObject, key_path: &str, scale: f32) {
 mod tests {
     use super::*;
     use crate::objc::{msg_class, release};
+
+    #[test]
+    fn phase33_animation_finish_preserves_new_owner_of_key() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let layer: id = msg_class![env; CALayer new];
+        let key = crate::frameworks::foundation::ns_string::get_static_str(env, "opacity");
+        let anim: id = msg_class![env; CABasicAnimation animationWithKeyPath:key];
+        () = msg![env; layer addAnimation:anim forKey:key];
+        let old: id = msg![env; layer animationForKey:key];
+        retain(env, old);
+        let mut pass = State::default();
+        pass.finished_animations.push((layer, old, true, true, Some("opacity".into())));
+        () = msg![env; layer addAnimation:anim forKey:key];
+        let new: id = msg![env; layer animationForKey:key];
+        assert_ne!(new, old);
+        pass.update_started_and_finished_animations(env);
+        let current: id = msg![env; layer animationForKey:key];
+        assert_eq!(current, new);
+        release(env, old);
+        () = msg![env; layer removeAllAnimations];
+        release(env, layer);
+        release(env, pool);
+    }
+
+    #[test]
+    fn phase33_animation_reassignment_balances_ownership() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let anim: id = msg_class![env; CABasicAnimation new];
+        let target: id = msg_class![env; NSObject new];
+        let before: u32 = msg![env; target retainCount];
+        () = msg![env; anim setDelegate:target];
+        () = msg![env; anim setDelegate:target];
+        () = msg![env; anim setDelegate:nil];
+        () = msg![env; anim setByValue:target];
+        release(env, anim);
+        let after: u32 = msg![env; target retainCount];
+        assert_eq!(before, after);
+        release(env, target);
+    }
 
     #[test]
     fn transform_components_round_trip() {

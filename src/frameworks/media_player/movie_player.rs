@@ -39,6 +39,7 @@ type MPMovieSourceType = NSInteger;
 const MPMovieSourceTypeUnknown: MPMovieSourceType = 0;
 
 type MPMoviePlaybackState = NSInteger;
+const STATE_CHANGED: &str = "MPMoviePlayerPlaybackStateDidChangeNotification";
 const MPMoviePlaybackStateStopped: MPMoviePlaybackState = 0;
 type MPMovieRepeatMode = NSInteger;
 const MPMovieRepeatModeNone: MPMovieRepeatMode = 0;
@@ -66,6 +67,7 @@ const MPMoviePlayerPlaybackDidFinishReasonUserInfoKey: &str =
 
 /// `NSNotificationName` values and other constants.
 pub const CONSTANTS: ConstantExports = &[
+    ("_MPMoviePlayerPlaybackStateDidChangeNotification", HostConstant::NSString(STATE_CHANGED)),
     (
         "_MPMediaPlaybackIsPreparedToPlayDidChangeNotification",
         HostConstant::NSString(MPMediaPlaybackIsPreparedToPlayDidChangeNotification),
@@ -109,6 +111,8 @@ struct MPMoviePlayerControllerHostObject {
     requested_inline_start: bool,
     initial_position: Option<NSTimeInterval>,
     playback_position: NSTimeInterval,
+    paused_remaining: Option<Duration>,
+    generation: u64,
     repeat_mode: MPMovieRepeatMode,
     // UIView *, made when first asked for
     view: id,
@@ -165,6 +169,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         requested_inline_start: false,
         initial_position: None,
         playback_position: 0.0,
+        paused_remaining: None,
+        generation: 0,
         repeat_mode: MPMovieRepeatModeNone,
         view: nil,
         background_view: nil,
@@ -330,7 +336,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (MPMoviePlaybackState)playbackState {
-    MPMoviePlaybackStateStopped // TODO
+    if State::get(env).active_player != Some(this) { MPMoviePlaybackStateStopped }
+    else if env.objc.borrow::<MPMoviePlayerControllerHostObject>(this).paused_remaining.is_some() { 2 }
+    else { 1 }
 }
 
 // Apparently an undocumented, private API, but Spore Origins uses it.
@@ -365,16 +373,25 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())play {
-    if State::get(env).active_player == Some(this) { return; }
-    log!("TODO: [(MPMoviePlayerController*){:?} play]", this);
-    if let Some(old) = env.framework_state.media_player.movie_player.active_player {
+    if State::get(env).active_player == Some(this) {
+        let host = env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this);
+        if let Some(remaining) = host.paused_remaining.take() {
+            host.generation = host.generation.wrapping_add(1);
+            State::get(env).pending_notifications.push_back(
+                (MPMoviePlayerPlaybackDidFinishNotification, this, Instant::now() + remaining));
+            queue_state_change(env, this);
+        }
+        return;
+    }
+    if let Some(old) = State::get(env).active_player {
         let _: () = msg![env; old stop];
     }
-    assert!(env.framework_state.media_player.movie_player.active_player.is_none());
+    if State::get(env).active_player.is_some() { return; }
     // Movie player is retained by the runtime until it is stopped
     retain(env, this);
     env.framework_state.media_player.movie_player.active_player = Some(this);
     let host = env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this);
+    host.generation = host.generation.wrapping_add(1);
     if let Some(start) = host.initial_position {
         host.playback_position = start;
     }
@@ -412,28 +429,50 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     }
     State::get(env).pending_notifications.push_back(notif);
+    queue_state_change(env, this);
 }
 
 - (())pause {
-    log!("TODO: [(MPMoviePlayerController*){:?} pause]", this);
+    if State::get(env).active_player != Some(this) { return; }
+    let host = env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this);
+    if host.paused_remaining.is_some() { return; }
+    let mut remaining = Duration::ZERO;
+    State::get(env).pending_notifications.retain(|&(name, player, deadline)| {
+        if player == this && name == MPMoviePlayerPlaybackDidFinishNotification {
+            remaining = deadline.saturating_duration_since(Instant::now());
+            return false;
+        }
+        true
+    });
+    let host = env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this);
+    host.paused_remaining = Some(remaining);
+    host.generation = host.generation.wrapping_add(1);
+    queue_state_change(env, this);
 }
 
 - (())stop {
     let host = env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this);
     host.prepared = false;
     host.requested_inline_start = false;
-    log!("TODO: [(MPMoviePlayerController*){:?} stop]", this);
+    host.paused_remaining = None;
+    host.generation = host.generation.wrapping_add(1);
     // Stopping an older controller must not tear down a newer active player.
     // Historical clients commonly keep controllers alive across transitions
     // and send a redundant late stop to the inactive one.
     State::get(env)
         .pending_notifications
         .retain(|&(_, object, _)| object != this);
-    if State::get(env).active_player == Some(this) {
+    let active = State::get(env).active_player == Some(this);
+    let controls = std::mem::replace(
+        &mut env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this).finished_controls, nil);
+    if active {
         State::get(env).active_player = None;
-        let controls = std::mem::replace(&mut env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this).finished_controls, nil);
+        queue_state_change(env, this);
         close_playback_window(env, this);
-        release(env, controls);
+    }
+    // A completed player can still own detached skip controls.
+    release(env, controls);
+    if active {
         release(env, this);
     }
 }
@@ -511,6 +550,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 /// For use by `NSRunLoop` via [super::handle_players]: check movie players'
 /// status, send notifications if necessary.
+fn queue_state_change(env: &mut Environment, player: id) {
+    let pending = &mut State::get(env).pending_notifications;
+    pending.retain(|&(name, obj, _)| name != STATE_CHANGED || obj != player);
+    pending.push_back((STATE_CHANGED, player, Instant::now()));
+}
+
 pub(super) fn handle_players(env: &mut Environment) {
     let mut notifs_to_run = Vec::new();
     let pending_notifs = &mut State::get(env).pending_notifications;
@@ -519,22 +564,38 @@ pub(super) fn handle_players(env: &mut Environment) {
         let (name_str, object, time) = pending_notifs[i];
         if Instant::now() >= time {
             notifs_to_run.push((name_str, object));
-            pending_notifs.swap_remove_back(i);
+            pending_notifs.remove(i);
         } else {
             i += 1;
         }
     }
+    // Deliver state changes before a simultaneous finish, so a pause or
+    // replacement from the observer can cancel that pending completion.
+    notifs_to_run.sort_by_key(|(name, _)| *name == MPMoviePlayerPlaybackDidFinishNotification);
     // A callback can dispose another controller due in this same batch.
     for &(_, object) in &notifs_to_run {
         retain(env, object);
     }
-    for (name_str, object) in notifs_to_run {
+    let ready: Vec<_> = notifs_to_run.into_iter().map(|(name, obj)| {
+        (name, obj, env.objc.borrow::<MPMoviePlayerControllerHostObject>(obj).generation)
+    }).collect();
+    for (name_str, object, generation) in ready {
+        if (name_str == MPMoviePlayerPlaybackDidFinishNotification || name_str == STATE_CHANGED)
+            && env.objc.borrow::<MPMoviePlayerControllerHostObject>(object).generation != generation {
+            release(env, object);
+            continue;
+        }
 
         // A movie presented through a controller has a finite modal
         // lifetime. Tear it down before guest observers start another intro.
         // Inline players and controllers dismissed early are independent.
         if name_str == MPMoviePlayerPlaybackDidFinishNotification &&
             State::get(env).active_player == Some(object) {
+            // Retire this playback before observers can start a replacement.
+            // The ready batch still holds its own reference through callbacks.
+            State::get(env).active_player = None;
+            env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(object).requested_inline_start = false;
+            release(env, object);
             // Restore focus before callbacks, but keep the old hierarchy
             // alive while observers remove their unowned skip controls.
             // A callback may start a new player, even on the same controller.
@@ -560,7 +621,8 @@ pub(super) fn handle_players(env: &mut Environment) {
                 let parent: id = msg![env; owner parentViewController];
                 let current: id = msg![env; parent modalViewController];
                 if parent != nil && current == owner
-                    && State::get(env).active_player == Some(object)
+                    && State::get(env).active_player.is_none()
+                    && env.objc.borrow::<MPMoviePlayerControllerHostObject>(object).generation == generation
                     && !env.objc.borrow::<MPMoviePlayerControllerHostObject>(object).fullscreen {
                     () = msg![env; parent dismissMoviePlayerViewControllerAnimated];
                 }
@@ -570,6 +632,11 @@ pub(super) fn handle_players(env: &mut Environment) {
                 let center: id = msg_class![env; NSNotificationCenter defaultCenter];
                 () = msg![env; center postNotificationName:name object:object];
             }
+        }
+        if name_str == MPMoviePlayerPlaybackDidFinishNotification {
+            let state_name = ns_string::get_static_str(env, STATE_CHANGED);
+            let center: id = msg_class![env; NSNotificationCenter defaultCenter];
+            () = msg![env; center postNotificationName:state_name object:object];
         }
         let name = ns_string::get_static_str(env, name_str);
         let center: id = msg_class![env; NSNotificationCenter defaultCenter];
@@ -593,6 +660,40 @@ pub(super) fn handle_players(env: &mut Environment) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase33_movie_pause_resume_finish_and_replay() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let player: id = msg_class![env; MPMoviePlayerController alloc];
+        for _ in 0..2 {
+            () = msg![env; player play];
+            let playing: NSInteger = msg![env; player playbackState];
+            assert_eq!(playing, 1);
+            () = msg![env; player pause];
+            () = msg![env; player pause];
+            handle_players(env);
+            let paused: NSInteger = msg![env; player playbackState];
+            assert_eq!(paused, 2);
+            assert!(State::get(env).pending_notifications.is_empty());
+            () = msg![env; player play];
+            handle_players(env);
+            let pending = &mut State::get(env).pending_notifications;
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].0, MPMoviePlayerPlaybackDidFinishNotification);
+            pending[0].2 = Instant::now();
+            handle_players(env);
+            let stopped: NSInteger = msg![env; player playbackState];
+            assert_eq!(stopped, 0);
+            assert!(State::get(env).active_player.is_none());
+        }
+        release(env, player);
+        release(env, pool);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 
     #[test]
     fn movie_orientation_and_explicit_fullscreen_completion() {
@@ -707,8 +808,11 @@ mod tests {
         () = msg![env; p play];
         assert_eq!(State::get(env).pending_notifications, pending);
         () = msg![env; p stop];
-        assert!(State::get(env).pending_notifications.is_empty());
+        let pending = &State::get(env).pending_notifications;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, STATE_CHANGED);
         release(env, p);
+        assert!(State::get(env).pending_notifications.is_empty());
         release(env, pool);
     }
 

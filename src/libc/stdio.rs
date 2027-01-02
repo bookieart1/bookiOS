@@ -408,6 +408,37 @@ fn fgets(
     str
 }
 
+// As in mbstowcs, LC_CTYPE currently supports only the single-byte C
+// locale. Count guest wide characters, never bytes of the output buffer.
+fn fgetws(
+    env: &mut Environment,
+    dst: MutPtr<super::wchar::wchar_t>,
+    size: i32,
+    stream: MutPtr<FILE>,
+) -> MutPtr<super::wchar::wchar_t> {
+    if size <= 0 {
+        set_errno(env, EINVAL);
+        return Ptr::null();
+    }
+    let mut used = 0;
+    while used < (size - 1) as GuestUSize {
+        let c = fgetc(env, stream);
+        if c == EOF {
+            if used == 0 || get_errno(env) != 0 || feof(env, stream) == 0 {
+                return Ptr::null();
+            }
+            break;
+        }
+        env.mem.write(dst + used, c);
+        used += 1;
+        if c == i32::from(b'\n') {
+            break;
+        }
+    }
+    env.mem.write(dst + used, 0);
+    dst
+}
+
 fn fputs(env: &mut Environment, str: ConstPtr<u8>, stream: MutPtr<FILE>) -> i32 {
     // TODO: handle errno properly
     set_errno(env, 0);
@@ -887,6 +918,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(__srget(_)),
     export_c_func!(ungetc(_, _)),
     export_c_func!(fgets(_, _, _)),
+    export_c_func!(fgetws(_, _, _)),
     export_c_func!(fputs(_, _)),
     export_c_func!(fputc(_, _)),
     export_c_func!(putc(_, _)),

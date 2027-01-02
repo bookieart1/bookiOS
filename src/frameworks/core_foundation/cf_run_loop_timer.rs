@@ -40,7 +40,7 @@ unsafe impl SafeRead for CFRunLoopTimerContext {}
 fn CFRunLoopTimerCreate(
     env: &mut Environment,
     allocator: CFAllocatorRef,
-    _fire_date: CFAbsoluteTime, // TODO
+    fire_date: CFAbsoluteTime,
     interval: CFTimeInterval,
     flags: CFOptionFlags,
     order: CFIndex,
@@ -51,20 +51,19 @@ fn CFRunLoopTimerCreate(
     assert_eq!(flags, 0);
     assert_eq!(order, 0);
 
+    let mut cleanup = GuestFunction::null_ptr();
     let info: MutVoidPtr = if !context_ptr.is_null() {
         let context = env.mem.read(context_ptr);
         let version = context.version;
         assert_eq!(version, 0);
 
-        // TODO: handle non-NULL callbacks
-        let retain_callback = context.release_callback;
-        assert!(retain_callback.to_ptr().is_null());
-        let release_callback = context.release_callback;
-        assert!(release_callback.to_ptr().is_null());
-        let copy_desc_callback = context.copy_desc_callback;
-        assert!(copy_desc_callback.to_ptr().is_null());
-
-        context.info
+        cleanup = context.release_callback;
+        let retain = context.retain_callback;
+        if retain.to_ptr().is_null() {
+            context.info
+        } else {
+            retain.call_from_host(env, (context.info,))
+        }
     } else {
         MutVoidPtr::null()
     };
@@ -72,12 +71,14 @@ fn CFRunLoopTimerCreate(
     let target: id = msg_class![env; _touchHLE_CFTimerTarget alloc];
     let target: id = msg![env; target initWithCallout:callout info:info];
 
+    env.objc.borrow_mut::<CFTimerTargetHostObject>(target).cleanup = cleanup;
     let selector = env.objc.lookup_selector("timerFireMethod:").unwrap();
 
     // The CF Create rule gives the caller its own reference, independent of
     // the run loop and any autorelease pool active during construction.
     let class = env.objc.get_known_class("NSTimer", &mut env.mem);
     let timer = ns_timer::new_timer(env, class, interval, target, selector, nil, interval > 0.0);
+    CFRunLoopTimerSetNextFireDate(env, timer, fire_date);
     crate::objc::release(env, target); // The timer retained its callback adapter.
     timer
 }
@@ -103,10 +104,9 @@ fn CFRunLoopTimerSetNextFireDate(
     if !CFRunLoopTimerIsValid(env, timer) {
         return;
     }
-    let date: id = msg_class![env; NSDate alloc];
-    let date: id = msg![env; date initWithTimeIntervalSinceReferenceDate:when];
-    () = msg![env; timer setFireDate:date];
-    crate::objc::release(env, date);
+    let now = std::time::SystemTime::now()
+        .duration_since(super::time::apple_epoch()).unwrap_or_default().as_secs_f64();
+    ns_timer::set_delay(env, timer, when - now);
 }
 
 fn CFRunLoopTimerInvalidate(env: &mut Environment, timer: CFRunLoopTimerRef) {
@@ -127,6 +127,7 @@ pub const FUNCTIONS: FunctionExports = &[
 
 /// Belongs to _touchHLE_CFTimerTarget
 struct CFTimerTargetHostObject {
+    cleanup: GuestFunction,
     callout: GuestFunction,
     info: MutVoidPtr,
 }
@@ -142,6 +143,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::new(CFTimerTargetHostObject {
+        cleanup: GuestFunction::null_ptr(),
         callout: GuestFunction::null_ptr(),
         info: MutVoidPtr::null()
     });
@@ -155,10 +157,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     this
 }
 
+- (())dealloc {
+    let host = env.objc.borrow::<CFTimerTargetHostObject>(this);
+    let (cleanup, info) = (host.cleanup, host.info);
+    if !cleanup.to_ptr().is_null() {
+        let _: () = cleanup.call_from_host(env, (info,));
+    }
+    env.objc.dealloc_object(this, &mut env.mem)
+}
+
 - (())timerFireMethod:(id)timer { // NSTimer *
     let &CFTimerTargetHostObject {
         callout,
-        info
+        info,
+        ..
     } = env.objc.borrow(this);
     () = callout.call_from_host(env, (timer, info));
 }
@@ -173,6 +185,19 @@ mod tests {
     use crate::frameworks::core_foundation::CFRelease;
     use crate::frameworks::foundation::{ns_run_loop, ns_string};
     use crate::objc::release;
+
+    #[test]
+    fn phase33_first_fire_date_is_independent_of_repeat_period() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let now = std::time::SystemTime::now()
+            .duration_since(super::super::time::apple_epoch()).unwrap().as_secs_f64();
+        let timer = CFRunLoopTimerCreate(env, kCFAllocatorDefault, now + 120., 0.1,
+            0, 0, GuestFunction::null_ptr(), MutPtr::null());
+        let next = ns_timer::test_deadline(env, timer).unwrap();
+        assert!(next > std::time::Instant::now() + std::time::Duration::from_secs(110));
+        CFRunLoopTimerInvalidate(env, timer);
+        CFRelease(env, timer);
+    }
 
     #[test]
     fn phase28_cf_reschedule_preserves_interval_and_cannot_revive_invalid_timer() {

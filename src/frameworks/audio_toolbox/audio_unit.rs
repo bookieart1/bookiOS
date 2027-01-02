@@ -142,7 +142,7 @@ fn AudioUnitRemoveRenderNotify(
     0
 }
 
-fn AudioUnitInitialize(env: &mut Environment, in_unit: AudioUnit) -> OSStatus {
+pub(super) fn AudioUnitInitialize(env: &mut Environment, in_unit: AudioUnit) -> OSStatus {
     let Some(kind) = audio_components::State::get(&mut env.framework_state)
         .audio_component_instances
         .get(&in_unit)
@@ -157,7 +157,8 @@ fn AudioUnitInitialize(env: &mut Environment, in_unit: AudioUnit) -> OSStatus {
     0 // success
 }
 
-fn AudioUnitUninitialize(env: &mut Environment, in_unit: AudioUnit) -> OSStatus {
+pub(super) fn AudioUnitUninitialize(env: &mut Environment, in_unit: AudioUnit) -> OSStatus {
+    if rendering(env, in_unit) { return CANNOT_DO_IN_CURRENT_CONTEXT; }
     let Some(kind) = audio_components::State::get(&mut env.framework_state)
         .audio_component_instances
         .get(&in_unit)
@@ -169,6 +170,8 @@ fn AudioUnitUninitialize(env: &mut Environment, in_unit: AudioUnit) -> OSStatus 
         return 0;
     }
     let run_loop = CFRunLoopGetMain(env);
+    let status = AudioOutputUnitStop(env, in_unit);
+    if status != 0 { return status; }
     match ns_run_loop::remove_audio_unit(env, run_loop, in_unit) {
         Ok(_) => 0,
         Err(_) => paramErr, // TODO: handle different errors
@@ -211,7 +214,7 @@ fn stream_format_for_element(
     }
 }
 
-fn AudioUnitSetProperty(
+pub(super) fn AudioUnitSetProperty(
     env: &mut Environment,
     in_unit: AudioUnit,
     in_id: AudioUnitPropertyID,
@@ -220,6 +223,22 @@ fn AudioUnitSetProperty(
     in_data: ConstVoidPtr,
     in_data_size: u32,
 ) -> OSStatus {
+    if env.options.display_trace {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        if COUNT.fetch_add(1, Ordering::Relaxed) < 24 {
+            log!("unit-set {in_unit:?} property={in_id} scope={in_scope} bus={in_element} size={in_data_size}");
+        }
+    }
+    // The current slice owns a snapshot of the source and its bus count.
+    // Guest callbacks can reenter here. Keep topology stable until they
+    // return, including direct connections made outside AUGraph.
+    if matches!(in_id, kAudioUnitProperty_MakeConnection | kAudioUnitProperty_ElementCount
+        | kAudioUnitProperty_MaximumFramesPerSlice)
+        && rendering(env, in_unit)
+    {
+        return CANNOT_DO_IN_CURRENT_CONTEXT;
+    }
     if in_id == kAudioUnitProperty_MakeConnection {
         if !matches!(in_scope, kAudioUnitScope_Global | kAudioUnitScope_Input)
             || in_data_size != guest_size_of::<AudioUnitConnection>()
@@ -260,6 +279,15 @@ fn AudioUnitSetProperty(
 
     let result;
     match in_id {
+        kAudioUnitProperty_MaximumFramesPerSlice => {
+            if in_scope != kAudioUnitScope_Global { return kAudioUnitErr_InvalidScope; }
+            if in_element != OUTPUT_ELEMENT || in_data.is_null()
+                || in_data_size != guest_size_of::<u32>() { return paramErr; }
+            let frames = env.mem.read(in_data.cast::<u32>());
+            if frames == 0 { return paramErr; }
+            host_object.maximum_frames_per_slice = frames;
+            result = 0;
+        }
         kAudioUnitProperty_ClassInfo if in_scope != kAudioUnitScope_Global => {
             result = kAudioUnitErr_InvalidScope;
             log_dbg!(
@@ -313,7 +341,7 @@ fn AudioUnitSetProperty(
                     host_object.mixer_callbacks.resize(count as usize, None);
                     host_object
                         .mixer_parameters
-                        .resize(count as usize, [0., 0., 1., 0., 1.]);
+                        .resize(count as usize, [0., 0., 1., 0., 1., 1.]);
                     host_object
                         .mixer_input_stream_formats
                         .resize(count as usize, None);
@@ -341,11 +369,23 @@ fn AudioUnitSetProperty(
             };
             log!("TODO: Ignoring AudioUnitSetProperty({:?}, kAudioUnitProperty_StreamFormat, {:?}, {:?}, ...) for microphone input, which isn't supported", in_unit, in_scope, in_element);
         }
-        kAudioUnitProperty_StreamFormat => {
-            if in_data_size != guest_size_of::<AudioStreamBasicDescription>() {
-                return paramErr;
+        kAudioUnitProperty_SampleRate | kAudioUnitProperty_StreamFormat => {
+            if in_data.is_null() { return paramErr; }
+            let stream_format = if in_id == kAudioUnitProperty_SampleRate {
+                if in_data_size != guest_size_of::<f64>() { return paramErr; }
+                let rate = env.mem.read(in_data.cast::<f64>());
+                if !rate.is_finite() || rate <= 0.0 { return paramErr; }
+                let Some(mut fmt) = stream_format_for_element(host_object, in_scope, in_element)
+                    else { return paramErr };
+                fmt.sample_rate = rate;
+                fmt
+            } else {
+                if in_data_size != guest_size_of::<AudioStreamBasicDescription>() { return paramErr; }
+                env.mem.read(in_data.cast::<AudioStreamBasicDescription>())
+            };
+            if env.options.display_trace {
+                log!("unit-format {:?} scope={in_scope} bus={in_element} {:?}", host_object.kind, stream_format);
             }
-            let stream_format = env.mem.read(in_data.cast::<AudioStreamBasicDescription>());
             log_if_broken_audio_format(&stream_format);
             result = match (host_object.kind, in_scope, in_element) {
                 (_, kAudioUnitScope_Global, OUTPUT_ELEMENT) => {
@@ -426,6 +466,13 @@ fn AudioUnitGetProperty(
     out_data: MutVoidPtr,
     io_data_size: MutPtr<u32>,
 ) -> OSStatus {
+    if env.options.display_trace {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        if COUNT.fetch_add(1, Ordering::Relaxed) < 24 {
+            log!("unit-get {in_unit:?} property={in_id} scope={in_scope} bus={in_element}");
+        }
+    }
     let Some(host_object) = audio_components::State::get(&mut env.framework_state)
         .audio_component_instances
         .get_mut(&in_unit)
@@ -464,19 +511,20 @@ fn AudioUnitGetProperty(
             env.mem.write(io_data_size, guest_size_of::<u32>());
         }
         kAudioUnitProperty_MaximumFramesPerSlice => {
-            if in_element != OUTPUT_ELEMENT {
+            if in_scope != kAudioUnitScope_Global { return kAudioUnitErr_InvalidScope; }
+            if in_element != OUTPUT_ELEMENT || io_data_size.is_null() || out_data.is_null()
+                || env.mem.read(io_data_size) < guest_size_of::<u32>() {
                 return paramErr;
             }
-            assert_eq!(env.mem.read(io_data_size), guest_size_of::<u32>());
             let max_frames: u32 = host_object.maximum_frames_per_slice;
             env.mem.write(out_data.cast(), max_frames);
             env.mem.write(io_data_size.cast(), guest_size_of::<u32>());
         }
         kAudioUnitProperty_StreamFormat => {
-            assert_eq!(
-                env.mem.read(io_data_size),
-                guest_size_of::<AudioStreamBasicDescription>()
-            );
+            if io_data_size.is_null() || out_data.is_null()
+                || env.mem.read(io_data_size) < guest_size_of::<AudioStreamBasicDescription>() {
+                return paramErr;
+            }
             let Some(stream_format) = stream_format_for_element(host_object, in_scope, in_element)
             else {
                 return paramErr;
@@ -488,7 +536,8 @@ fn AudioUnitGetProperty(
             );
         }
         kAudioUnitProperty_SampleRate => {
-            assert_eq!(env.mem.read(io_data_size), guest_size_of::<f64>());
+            if io_data_size.is_null() || out_data.is_null()
+                || env.mem.read(io_data_size) < guest_size_of::<f64>() { return paramErr; }
             let Some(stream_format) = stream_format_for_element(host_object, in_scope, in_element)
             else {
                 return paramErr;
@@ -502,15 +551,21 @@ fn AudioUnitGetProperty(
     0 // success
 }
 
-fn AudioOutputUnitStart(env: &mut Environment, ci: AudioUnit) -> OSStatus {
-    if audio_components::State::get(&mut env.framework_state)
-        .audio_component_instances
-        .get(&ci)
-        .map(|host| host.kind)
-        != Some(audio_components::AudioComponentKind::Output)
-    {
-        return paramErr;
-    }
+// A guest callback may try to dispose its own graph while render_audio_unit
+// still owns the output source and temporary buffers.
+pub(super) fn rendering(env: &mut Environment, unit: AudioUnit) -> bool {
+    audio_components::State::get(&mut env.framework_state).audio_component_instances.iter()
+        .any(|(&key, host)| host.is_running_handler && (key == unit || host.connected_source == Some(unit)))
+}
+
+pub(super) const CANNOT_DO_IN_CURRENT_CONTEXT: OSStatus = -10863;
+
+pub(super) fn AudioOutputUnitStart(env: &mut Environment, ci: AudioUnit) -> OSStatus {
+    let Some(host) = audio_components::State::get(&mut env.framework_state)
+        .audio_component_instances.get(&ci) else { return paramErr };
+    if host.kind != audio_components::AudioComponentKind::Output { return paramErr; }
+    if host.started { return 0; }
+    audio_session::begin_output(env);
     let context = env
         .framework_state
         .audio_toolbox
@@ -531,18 +586,19 @@ fn AudioOutputUnitStart(env: &mut Environment, ci: AudioUnit) -> OSStatus {
     audio_unit_state.al_source = Some(source);
     audio_unit_state.last_render_time = Some(Instant::now());
     audio_unit_state.started = true;
+    if env.options.display_trace {
+        log!("unit-start {:?} callback={} connected={:?}", ci,
+            audio_unit_state.render_callback.is_some(), audio_unit_state.connected_source);
+    }
 
     let result = 0; // Success
     log_dbg!("AudioOutputUnitStart({:?}) -> {:?}", ci, result);
     result
 }
 
-fn AudioOutputUnitStop(env: &mut Environment, ci: AudioUnit) -> OSStatus {
+pub(super) fn AudioOutputUnitStop(env: &mut Environment, ci: AudioUnit) -> OSStatus {
+    if rendering(env, ci) { return CANNOT_DO_IN_CURRENT_CONTEXT; }
     let at_state = &mut env.framework_state.audio_toolbox;
-    let context = at_state
-        .al_context
-        .make_al_context_current(env.openal_manager.as_mut());
-
     let audio_components_state = &mut at_state.audio_components;
 
     let result = if let Some(audio_unit_state) = audio_components_state
@@ -553,6 +609,7 @@ fn AudioOutputUnitStop(env: &mut Environment, ci: AudioUnit) -> OSStatus {
         audio_unit_state.last_render_time = None;
 
         if let Some(al_source) = audio_unit_state.al_source {
+            let context = at_state.al_context.make_al_context_current(env.openal_manager.as_mut());
             unsafe {
                 context.DeleteSources(1, &al_source);
                 assert_eq!(context.GetError(), 0);
@@ -626,7 +683,7 @@ fn parameter(
         .get_mut(&unit)?;
     match (host.kind, scope, id, bus) {
         (audio_components::AudioComponentKind::Output, 0, 14, 0) => Some(&mut host.volume),
-        (audio_components::AudioComponentKind::Mixer3D, 1, 0 | 3 | 4, _) => host
+        (audio_components::AudioComponentKind::Mixer3D, 1, 0 | 3 | 4 | 5, _) => host
             .mixer_parameters
             .get_mut(bus as usize)?
             .get_mut(id as usize),
@@ -642,6 +699,13 @@ fn AudioUnitSetParameter(
     value: f32,
     offset: u32,
 ) -> OSStatus {
+    if env.options.display_trace {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        if COUNT.fetch_add(1, Ordering::Relaxed) < 24 {
+            log!("unit-param {unit:?} id={id} scope={scope} bus={bus} value={value} offset={offset}");
+        }
+    }
     if !value.is_finite() || offset != 0 {
         return paramErr;
     }
@@ -651,6 +715,7 @@ fn AudioUnitSetParameter(
     if id == 4 && !(0.5..=2.0).contains(&value) {
         return paramErr;
     }
+    if id == 5 && value != 0.0 && value != 1.0 { return paramErr; }
     *slot = value;
     0
 }
@@ -672,25 +737,109 @@ fn AudioUnitGetParameter(
     0
 }
 
-// The guest may wait for a voice to finish before returning to the
-// main loop. Service a due connected mixer on a cooperative yield without
-// re-entering a running handler or dispatching unrelated UIKit events.
-pub(crate) fn service_yielding_mixer(env: &mut Environment) {
-    if env.current_thread != 0 { return; }
+// Short polling sleeps can otherwise starve output before the first
+// run-loop iteration. Never run a direct callback inside a guest mutex.
+fn due_output(state: &audio_components::State, useconds: u32, period: Option<f64>) -> Option<AudioUnit> {
+    let units = &state.audio_component_instances;
+    if units.values().any(|u| u.is_running_handler) { return None; }
+    units.iter().filter_map(|(&unit, u)| {
+        if !u.started || u.kind != audio_components::AudioComponentKind::Output {
+            return None;
+        }
+        let last = u.last_render_time?;
+        let interval = if u.render_callback.is_some() { period.unwrap_or(0.020) } else { 0.020 };
+        if last.elapsed().as_secs_f64() < interval { return None; }
+        let mixer = useconds == 0 && u.render_callback.is_none()
+            && u.connected_source.and_then(|key| units.get(&key))
+                .is_some_and(|source| source.kind == audio_components::AudioComponentKind::Mixer3D);
+        (mixer || (period.is_some() && u.render_callback.is_some())).then_some((last, unit))
+    }).min_by_key(|(time, _)| *time).map(|(_, unit)| unit)
+}
+
+pub(crate) fn polling_interval(env: &mut Environment) -> Option<std::time::Duration> {
+    if env.current_thread != 0 { return None; }
     let units = &audio_components::State::get(&mut env.framework_state).audio_component_instances;
-    if units.values().any(|u| u.is_running_handler) { return; }
-    let due = units.iter().find_map(|(&unit, u)| {
-        let source = units.get(&u.connected_source?)?;
-        (u.started && u.render_callback.is_none()
-            && source.kind == audio_components::AudioComponentKind::Mixer3D
-            && u.last_render_time?.elapsed().as_millis() >= 20).then_some(unit)
-    });
-    if let Some(unit) = due {
+    if units.values().any(|u| u.is_running_handler)
+        || !units.values().any(|u| u.started && u.render_callback.is_some())
+        || env.mutex_state.owns_any(0) {
+        return None;
+    }
+    audio_session::output_period(env).map(std::time::Duration::from_secs_f64)
+}
+
+pub(crate) fn service_yielding_output(env: &mut Environment, useconds: u32) {
+    if env.current_thread != 0 { return; }
+    let period = audio_session::output_period(env);
+    let state = audio_components::State::get(&mut env.framework_state);
+    if env.options.display_trace && state.audio_component_instances.values().any(|u| u.started) {
+        let locked = env.mutex_state.owns_any(0);
+        let rendering = state.audio_component_instances.values().any(|u| u.is_running_handler);
+        static TRACE: std::sync::Once = std::sync::Once::new();
+        TRACE.call_once(|| { log!("polling output sleep={useconds}us locked={locked} rendering={rendering}"); });
+    }
+    if let Some(unit) = due_output(state, useconds, period) {
+        if state.audio_component_instances[&unit].render_callback.is_some()
+            && env.mutex_state.owns_any(0) {
+            return;
+        }
+        if env.options.display_trace {
+            static TRACE: std::sync::Once = std::sync::Once::new();
+            TRACE.call_once(|| { log!("AudioUnit cooperative render during usleep({useconds})"); });
+        }
         render_audio_unit(env, unit);
     }
 }
 
+#[test]
+fn phase33_yielding_audio_lifetime() {
+    let mut state = audio_components::State::default();
+    let key = AudioUnit::from_bits(123);
+    state.audio_component_instances.insert(key, audio_components::AudioComponentInstanceHostObject {
+        kind: audio_components::AudioComponentKind::Output,
+        started: true,
+        last_render_time: Some(Instant::now() - std::time::Duration::from_secs(1)),
+        render_callback: Some(AURenderCallbackStruct {
+            input_proc: crate::abi::GuestFunction::from_addr_with_thumb_bit(123),
+            input_proc_ref_con: crate::mem::ConstVoidPtr::null(),
+        }),
+        ..Default::default()
+    });
+    assert_eq!(due_output(&state, 1000, None), None);
+    assert_eq!(due_output(&state, 1000, Some(0.012)), Some(key));
+    state.audio_component_instances.get_mut(&key).unwrap().is_running_handler = true;
+    assert_eq!(due_output(&state, 0, Some(0.012)), None);
+    let out = state.audio_component_instances.get_mut(&key).unwrap();
+    out.is_running_handler = false;
+    out.started = false;
+    assert_eq!(due_output(&state, 1000, Some(0.012)), None);
+}
+
 pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
+    // At most four slices after a delayed pump. Re-read state after every
+    // callback, and retain fractional time across normal run-loop passes.
+    for _ in 0..4 {
+        let unit = &env.framework_state.audio_toolbox.audio_components.audio_component_instances;
+        let Some(u) = unit.get(&audio_unit) else { return };
+        if !u.started || u.is_running_handler { return; }
+        let period = audio_session::output_period(env).filter(|_| u.render_callback.is_some());
+        let Some(seconds) = period else {
+            return render_slice(env, audio_unit, None);
+        };
+        let Some(last) = u.last_render_time else { return };
+        let rate = render_sample_rate(u.input_stream_format.as_ref(),
+            u.output_stream_format.as_ref(), &u.global_stream_format,
+            env.framework_state.audio_toolbox.audio_session.current_hardware_sample_rate);
+        let seconds = if rate.is_finite() && rate >= 1.0 {
+            seconds.min(f64::from(u.maximum_frames_per_slice.clamp(1, 2048)) / rate)
+        } else { seconds };
+        let dt = std::time::Duration::from_secs_f64(seconds);
+        if last.elapsed() < dt { return; }
+        let next = if last.elapsed() > dt * 4 { Instant::now() - dt * 3 } else { last + dt };
+        render_slice(env, audio_unit, Some((seconds, next)));
+    }
+}
+
+fn render_slice(env: &mut Environment, audio_unit: AudioUnit, fixed: Option<(f64, Instant)>) {
     if env.bundle.bundle_identifier().starts_with("com.ea.simcity") {
         // If enabled, we have some random crashes inside AURenderCallback ;(
         log_dbg!("Applying game-specific hack for SimCity: skipping rendering of audio units");
@@ -801,7 +950,24 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
     if crate::phase1::bounce_audio() && elapsed_time.as_secs_f64() * sample_rate > 2048.0 {
         crate::phase1::render_stat(2, 1);
     }
-    let number_frames = ((elapsed_time.as_secs_f64() * sample_rate) as u32).min(2048);
+    let requested = fixed.map_or_else(
+        || (elapsed_time.as_secs_f64() * sample_rate) as u32,
+        |(seconds, _)| ((seconds * sample_rate).round() as u32).max(1),
+    );
+    let number_frames = slice_frames(requested, output_snapshot.maximum_frames_per_slice,
+        effective.maximum_frames_per_slice);
+    if env.options.display_trace && number_frames < requested.min(2048) { log_once!("reach33 bounded oversized slice"); }
+    if fixed.is_some() && env.options.display_trace {
+        static TRACE: std::sync::Once = std::sync::Once::new();
+        TRACE.call_once(|| { log!("direct output rate={sample_rate} frames={number_frames}"); });
+    }
+    // Preserve up to three more slices when the client buffer is smaller
+    // than one pump interval. Never accumulate unbounded debt after a stall.
+    let mut next_time = fixed.map_or(now, |(_, next)| next);
+    if number_frames < requested && sample_rate.is_finite() && sample_rate >= 1.0 {
+        let debt = (requested - number_frames).min(3 * number_frames);
+        next_time -= std::time::Duration::from_secs_f64(f64::from(debt) / sample_rate);
+    }
 
     let bytes_per_channel = stream_format.bits_per_channel / 8;
     let actual_bytes_per_frame = stream_format.channels_per_frame * bytes_per_channel;
@@ -908,6 +1074,10 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
             else {
                 break;
             };
+            // k3DMixerParam_Enable gates the source, not just the volume.
+            // A disabled bus must not advance the guest's sample cursor.
+            let Some(&params) = host.mixer_parameters.get(bus as usize) else { break };
+            if params[5] == 0.0 { continue; }
             let Some(Some(cb)) = host.mixer_callbacks.get(bus as usize).copied() else {
                 continue;
             };
@@ -922,7 +1092,6 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
             {
                 continue;
             }
-            let params = host.mixer_parameters[bus as usize];
             let limit = host.maximum_frames_per_slice.clamp(1, 2048);
             let host = audio_components::State::get(&mut env.framework_state)
                 .audio_component_instances.get_mut(&source).unwrap();
@@ -973,6 +1142,7 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
                 data.resize(consumed as usize * 4, 0);
                 if consumed < needed && !audio_components::State::get(&mut env.framework_state)
                     .audio_component_instances.get(&source)
+                    .filter(|h| h.mixer_parameters.get(bus as usize).is_some_and(|p| p[5] != 0.0))
                     .and_then(|h| h.mixer_callbacks.get(bus as usize))
                     .is_some_and(|entry| entry.is_some_and(|v| {
                         let context = v.input_proc_ref_con;
@@ -1099,9 +1269,13 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
         .unwrap();
     // Reborrow as mutable to update the last render time
 
-    audio_unit_host_object.last_render_time = Some(now);
+    audio_unit_host_object.last_render_time = Some(next_time);
     audio_unit_host_object.frames_rendered += u64::from(number_frames);
     audio_unit_host_object.is_running_handler = false;
+}
+
+fn slice_frames(requested: u32, output: u32, source: u32) -> u32 {
+    requested.min(output.min(source).clamp(1, 2048))
 }
 
 fn render_sample_rate(
@@ -1154,6 +1328,40 @@ mod tests {
     }
 
     #[test]
+    fn phase33_both_callback_limits_apply() {
+        assert_eq!(slice_frames(1800, 1024, 4096), 1024);
+        assert_eq!(slice_frames(1800, 1024, 128), 128);
+        assert_eq!(slice_frames(70, 1024, 128), 70);
+        assert_eq!(slice_frames(5000, 4096, 4096), 2048);
+    }
+
+    #[test]
+    fn phase33_rate_is_per_bus_and_preserves_format() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let unit = AudioUnit::from_bits(123);
+        let host = audio_components::AudioComponentInstanceHostObject {
+            kind: audio_components::AudioComponentKind::Mixer3D, ..Default::default()
+        };
+        let before = stream_format_for_element(&host, 2, 0).unwrap();
+        let input = stream_format_for_element(&host, 1, 0).unwrap();
+        audio_components::State::get(&mut env.framework_state).audio_component_instances.insert(unit,host);
+        for rate in [24000.0f64, f64::NAN, 0.0] {
+            let ptr = env.mem.alloc_and_write(rate).cast_const().cast();
+            assert_eq!(AudioUnitSetProperty(env,unit,2,2,0,ptr,8), if rate == 24000.0 {0} else {paramErr});
+        }
+        let size = env.mem.alloc_and_write(4u32);
+        let out = env.mem.alloc_and_write(19f64);
+        assert_eq!(AudioUnitGetProperty(env,unit,2,2,0,out.cast(),size),paramErr);
+        assert_eq!(env.mem.read(out),19.0);
+        env.mem.write(size,8);
+        assert_eq!(AudioUnitGetProperty(env,unit,2,2,0,out.cast(),size),0);
+        assert_eq!(env.mem.read(out),24000.0);
+        let host = &audio_components::State::get(&mut env.framework_state).audio_component_instances[&unit];
+        assert_eq!(stream_format_for_element(host,1,0),Some(input));
+        assert_eq!(stream_format_for_element(host,2,0),Some(AudioStreamBasicDescription { sample_rate:24000.0,..before }));
+    }
+
+    #[test]
     fn phase2_output_running_reports_lifecycle_and_validates_capacity() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let unit = AudioUnit::from_bits(0x1234);
@@ -1196,6 +1404,43 @@ mod tests {
     }
 
     #[test]
+    fn phase33_render_keeps_source_and_bus_count_stable() {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        let output = AudioUnit::from_bits(0x100);
+        let source = AudioUnit::from_bits(0x200);
+        let other = AudioUnit::from_bits(0x300);
+        let units = &mut audio_components::State::get(&mut env.framework_state).audio_component_instances;
+        units.insert(output, audio_components::AudioComponentInstanceHostObject {
+            connected_source: Some(source),
+            ..Default::default()
+        });
+        for key in [source, other] {
+            units.insert(key, audio_components::AudioComponentInstanceHostObject {
+                kind: audio_components::AudioComponentKind::Mixer3D,
+                ..Default::default()
+            });
+        }
+        let connection = env.mem.alloc_and_write(AudioUnitConnection {
+            source_audio_unit: other, source_output_number: 0, dest_input_number: 0,
+        });
+        let two = env.mem.alloc_and_write(2u32).cast_const().cast_void();
+        let one = env.mem.alloc_and_write(1u32).cast_const().cast_void();
+        let count = kAudioUnitProperty_ElementCount;
+        assert_eq!(AudioUnitSetProperty(&mut env, source, count, 1, 0, two, 4), 0);
+        for active in [true, false] {
+            audio_components::State::get(&mut env.framework_state).audio_component_instances
+                .get_mut(&output).unwrap().is_running_handler = active;
+            let expected = if active { CANNOT_DO_IN_CURRENT_CONTEXT } else { 0 };
+            assert_eq!(AudioUnitSetProperty(&mut env, source, count, 1, 0, one, 4), expected);
+            assert_eq!(AudioUnitSetProperty(&mut env, output, kAudioUnitProperty_MakeConnection,
+                1, 0, connection.cast_const().cast_void(), 12), expected);
+            let units = &audio_components::State::get(&mut env.framework_state).audio_component_instances;
+            assert_eq!(units[&source].mixer_parameters.len(), if active { 2 } else { 1 });
+            assert_eq!(units[&output].connected_source, Some(if active { source } else { other }));
+        }
+    }
+
+    #[test]
     fn connected_mixer_handles_independent_voices() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let sink = AudioUnit::from_bits(0x100);
@@ -1234,6 +1479,14 @@ mod tests {
         );
         assert_eq!(AudioUnitSetParameter(&mut env, source, 4, 1, 0, 1.25, 0), 0);
         assert_eq!(AudioUnitSetParameter(&mut env, source, 4, 1, 0, 0.0, 0), paramErr);
+        assert_eq!(parameter(&mut env, source, 4, 1, 0).copied(), Some(1.25));
+        let count = env.mem.alloc_and_write(2u32).cast_const().cast();
+        assert_eq!(AudioUnitSetProperty(&mut env, source, 11, 1, 0, count, 4), 0);
+        assert_eq!(AudioUnitSetParameter(&mut env, source, 5, 1, 0, 0.0, 0), 0);
+        assert_eq!(parameter(&mut env, source, 5, 1, 0).copied(), Some(0.0));
+        assert_eq!(parameter(&mut env, source, 5, 1, 1).copied(), Some(1.0));
+        assert_eq!(AudioUnitSetParameter(&mut env, source, 5, 1, 0, 1.0, 0), 0);
+        assert_eq!(parameter(&mut env, source, 5, 1, 0).copied(), Some(1.0));
         assert_eq!(parameter(&mut env, source, 4, 1, 0).copied(), Some(1.25));
         let mut mix = [0.; 2];
         mix_mono(&mut mix, &0.25f32.to_le_bytes(), 0., 0.);

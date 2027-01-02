@@ -1474,11 +1474,15 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // The destination may have lost its last child during removal, or a
     // platform-owned view may be absent. Append above the existing children
-    // in that case. Use the same effective index for the backing layer.
+    // in that case. Resolve layer position relative to the preceding view.
     let index = (index as usize).min(subviews.len());
     subviews.insert(index, view);
 
-    () = msg![env; this_layer insertSublayer:subview_layer atIndex:(index as u32)];
+    let previous = subviews[..index].last().copied()
+        .map(|view| env.objc.borrow::<UIViewHostObject>(view).layer);
+    let slot = crate::frameworks::core_animation::ca_layer::view_insertion_slot(
+        env, this_layer, previous, index);
+    () = msg![env; this_layer insertSublayer:subview_layer atIndex:slot];
     () = msg![env; this setNeedsLayout];
     () = msg![env; view setNeedsLayout];
     if changed {
@@ -1535,12 +1539,27 @@ pub const CLASSES: ClassExports = objc_classes! {
     let insertion_idx = sibling_idx + 1;
     subviews.insert(insertion_idx, view);
 
-    // Keep the CALayer order exactly parallel with UIView's subview order.
-    () = msg![env; this_layer insertSublayer:subview_layer atIndex:(insertion_idx as u32)];
+    let previous = subviews[..insertion_idx].last().copied()
+        .map(|view| env.objc.borrow::<UIViewHostObject>(view).layer);
+    let slot = crate::frameworks::core_animation::ca_layer::view_insertion_slot(
+        env, this_layer, previous, insertion_idx);
+    () = msg![env; this_layer insertSublayer:subview_layer atIndex:slot];
     () = msg![env; this setNeedsLayout];
     () = msg![env; view setNeedsLayout];
     if changed {
         notify_move(env, view);
+    }
+}
+
+- (())exchangeSubviewAtIndex:(NSInteger)i withSubviewAtIndex:(NSInteger)j {
+    let host = env.objc.borrow::<UIViewHostObject>(this);
+    let (i, j) = (i as usize, j as usize);
+    if i == j || i >= host.subviews.len() || j >= host.subviews.len() { return; }
+    let parent = host.layer;
+    let a = env.objc.borrow::<UIViewHostObject>(host.subviews[i]).layer;
+    let b = env.objc.borrow::<UIViewHostObject>(host.subviews[j]).layer;
+    if crate::frameworks::core_animation::ca_layer::swap_children(env, parent, a, b) {
+        env.objc.borrow_mut::<UIViewHostObject>(this).subviews.swap(i, j);
     }
 }
 
@@ -1827,7 +1846,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setContentMode:(NSInteger)content_mode { // should be UIViewContentMode
     assert!((0..=13).contains(&content_mode), "invalid UIViewContentMode {content_mode}");
-    if env.bundle.bundle_identifier() == "com.majesticsoftware.blot" {
+    if env.bundle.bundle_identifier_optional() == Some("com.majesticsoftware.blot") {
         let frame: CGRect = msg![env; this frame];
         let bounds: CGRect = msg![env; this bounds];
         log!(
@@ -2606,6 +2625,42 @@ fn phase28_view_move_notifies_once_after_each_change_and_handles_removal() {
 
 
 #[test]
+fn phase33_mixed_layers_hit_front_view() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let stack = env.mem.alloc(0x10000);
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+    let pool: id = msg_class![env; NSAutoreleasePool new];
+    let parent: id = msg_class![env; UIView new];
+    let back: id = msg_class![env; UIView new];
+    let front: id = msg_class![env; UIView new];
+    for v in [parent, back, front] {
+        let frame = CGRect { origin: CGPoint { x: 0., y: 0. }, size: CGSize { width: 80., height: 80. } };
+        () = msg![env; v setFrame:frame];
+    }
+    let root: id = msg![env; parent layer];
+    let decoration: id = msg_class![env; CALayer new];
+    () = msg![env; root addSublayer:decoration];
+    () = msg![env; parent addSubview:back];
+    let point = CGPoint { x: 20., y: 20. };
+    for above in [true, false] {
+        if above {
+            () = msg![env; parent insertSubview:front aboveSubview:back];
+        } else {
+            () = msg![env; parent insertSubview:front atIndex:1i32];
+        }
+        let hit: id = msg![env; parent hitTest:point withEvent:nil];
+        assert_eq!(hit, front);
+        let visible: id = msg![env; root sublayers];
+        let last: id = msg![env; visible lastObject];
+        let target: id = msg![env; hit layer];
+        assert_eq!(last, target);
+    }
+    for v in [decoration, back, front, parent, pool] { release(env, v); }
+    env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+    env.mem.free(stack);
+}
+
+#[test]
 fn phase263_insert_above_missing_child_and_reorder() {
     let env = &mut Environment::new_fake_for_test_with_thread();
     let stack = env.mem.alloc(0x10000);
@@ -2622,6 +2677,13 @@ fn phase263_insert_above_missing_child_and_reorder() {
     let actual: id = msg![env; layer superlayer];
     let expected: id = msg![env; parent layer];
     assert_eq!(actual, expected);
+    () = msg![env; parent exchangeSubviewAtIndex:0i32 withSubviewAtIndex:1i32];
+    assert_eq!(env.objc.borrow::<UIViewHostObject>(parent).subviews, [child, other]);
+    let layers: id = msg![env; expected sublayers];
+    let first: id = msg![env; layers objectAtIndex:0u32];
+    assert_eq!(first, layer);
+    let owner: id = msg![env; child superview];
+    assert_eq!(owner, parent);
     release(env, other);
     release(env, child);
     release(env, parent);

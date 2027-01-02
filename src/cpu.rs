@@ -43,7 +43,14 @@ fn touchHLE_cpu_read_impl<T: SafeRead + Default>(
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mem = unsafe { &mut *mem.cast::<Mem>() };
         let ptr: ConstPtr<T> = Ptr::from_bits(addr);
-        mem.read(ptr)
+        let value = mem.read(ptr);
+        if let Some(slot) = mem.cf_version_read_probe {
+            if addr == slot && std::mem::size_of::<T>() >= 4 {
+                mem.cf_version_read_probe = None;
+                echo_no_panic!("Guest read CoreFoundation version slot ({} bytes)", std::mem::size_of::<T>());
+            }
+        }
+        value
     }));
     unsafe {
         error.write(res.is_err());

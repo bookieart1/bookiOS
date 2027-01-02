@@ -37,6 +37,7 @@ use std::collections::{HashMap, VecDeque};
 
 #[derive(Default)]
 pub struct State {
+    next_queue_id: u64,
     audio_queues: HashMap<AudioQueueRef, AudioQueueHostObject>,
 }
 impl State {
@@ -58,6 +59,7 @@ impl State {
 }
 
 struct AudioQueueHostObject {
+    queue_id: u64,
     format: AudioStreamBasicDescription,
     callback_proc: AudioQueueOutputCallback,
     callback_user_data: MutVoidPtr,
@@ -73,8 +75,8 @@ struct AudioQueueHostObject {
     is_running: AudioQueueIsRunning,
     al_source: Option<ALuint>,
     al_unused_buffers: Vec<ALuint>,
-    aq_is_running_proc: Option<AudioQueuePropertyListenerProc>,
-    aq_is_running_user_data: Option<MutVoidPtr>,
+    running_listeners: Vec<(u64, AudioQueuePropertyListenerProc, MutVoidPtr)>,
+    listener_id: u64,
     is_running_handler: bool,
     dispose_when_stopped: bool,
     /// Frames in the buffers OpenAL has finished playing since the queue was
@@ -213,7 +215,10 @@ pub fn AudioQueueNewOutput(
         }
     }
 
+    let state = State::get(&mut env.framework_state);
+    state.next_queue_id += 1;
     let host_object = AudioQueueHostObject {
+        queue_id: state.next_queue_id,
         format,
         callback_proc: in_callback_proc,
         callback_user_data: in_user_data,
@@ -224,8 +229,8 @@ pub fn AudioQueueNewOutput(
         is_running: AudioQueueIsRunning::Stopped,
         al_source: None,
         al_unused_buffers: Vec::new(),
-        aq_is_running_proc: None,
-        aq_is_running_user_data: None,
+        running_listeners: Vec::new(),
+        listener_id: 0,
         is_running_handler: false,
         on_drain: None,
         dispose_when_stopped: false,
@@ -449,8 +454,13 @@ fn AudioQueueAddPropertyListener(
             .get_mut(&in_aq)
             .unwrap();
 
-        host_object.aq_is_running_proc = Some(in_proc);
-        host_object.aq_is_running_user_data = Some(in_user_data);
+        if in_proc.to_ptr().is_null() { return -50; }
+        if !host_object.running_listeners.iter().any(|&(_, f, p)|
+            f.to_ptr() == in_proc.to_ptr() && p == in_user_data)
+        {
+            host_object.listener_id += 1;
+            host_object.running_listeners.push((host_object.listener_id, in_proc, in_user_data));
+        }
     } else {
         log!(
             "TODO: AudioQueueAddPropertyListener({:?}, {}, {:?}, {:?})",
@@ -477,8 +487,8 @@ fn AudioQueueRemovePropertyListener(
             .get_mut(&in_aq)
             .unwrap();
 
-        host_object.aq_is_running_proc = None;
-        host_object.aq_is_running_user_data = None;
+        host_object.running_listeners.retain(|&(_, f, p)|
+            f.to_ptr() != in_proc.to_ptr() || p != in_user_data);
     } else {
         log!(
             "TODO: AudioQueueRemovePropertyListener({:?}, {}, {:?}, {:?})",
@@ -1492,6 +1502,7 @@ pub(crate) fn handle_with_callback(
         return;
     }
 
+    let queue_id = host_object.queue_id;
     host_object.is_running_handler = true;
 
     let mut buffers_to_reuse = Vec::new();
@@ -1522,7 +1533,8 @@ pub(crate) fn handle_with_callback(
 
         if !State::get(&mut env.framework_state)
             .audio_queues
-            .contains_key(&in_aq)
+            .get(&in_aq)
+            .is_some_and(|queue| queue.queue_id == queue_id)
         {
             return;
         }
@@ -1563,11 +1575,13 @@ pub(crate) fn handle_with_callback(
             let completion = queue.on_drain.take();
             let data = queue.callback_user_data;
             finish_stopping_audio_queue(env, in_aq);
+            if !State::get(&mut env.framework_state).audio_queues
+                .get(&in_aq).is_some_and(|q| q.queue_id == queue_id) { return; }
             if let Some(callback) = completion {
                 if let Some(queue) = State::get(&mut env.framework_state).audio_queues.get_mut(&in_aq) {
                     queue.is_running_handler = false;
                     // The callback may synchronously dispose this queue or start another.
-                    callback(env, data, in_aq);
+                    if !queue.started { callback(env, data, in_aq); }
                 }
                 return;
             }
@@ -1629,10 +1643,15 @@ fn notify_aq_is_running(env: &mut Environment, in_aq: AudioQueueRef) {
         .get_mut(&in_aq)
         .unwrap();
 
-    if let (Some(in_proc), Some(in_user_data)) = (
-        host_object.aq_is_running_proc,
-        host_object.aq_is_running_user_data,
-    ) {
+    let id = host_object.queue_id;
+    let running = host_object.is_running;
+    // An earlier callback can unregister a sibling, replace it with the same
+    // arguments, stop playback or dispose the entire queue.
+    for (token, in_proc, in_user_data) in host_object.running_listeners.clone() {
+        let Some(queue) = State::get(&mut env.framework_state).audio_queues.get(&in_aq)
+            else { return; };
+        if queue.queue_id != id || queue.is_running != running { return; }
+        if !queue.running_listeners.iter().any(|entry| entry.0 == token) { continue; }
         <GuestFunction as CallFromHost<(), (MutVoidPtr, Ptr<OpaqueAudioQueue, true>, u32)>>::
         call_from_host(
             &in_proc, env, (in_user_data, in_aq, kAudioQueueProperty_IsRunning)
@@ -1717,22 +1736,25 @@ fn finish_stopping_audio_queue(env: &mut Environment, in_aq: AudioQueueRef) {
     // the OpenAL queue stopping.
     AudioQueueReset(env, in_aq);
 
-    let (is_running_handler, dispose_when_stopped) = {
+    let (id, changed, is_running_handler, dispose_when_stopped) = {
         let host_object = State::get(&mut env.framework_state)
             .audio_queues
             .get_mut(&in_aq)
             .unwrap();
+        let changed = host_object.is_running != AudioQueueIsRunning::Stopped;
         host_object.is_running = AudioQueueIsRunning::Stopped;
         host_object.started = false;
         (
+            host_object.queue_id, changed,
             host_object.is_running_handler,
             host_object.dispose_when_stopped,
         )
     };
 
-    notify_aq_is_running(env, in_aq);
+    if changed { notify_aq_is_running(env, in_aq); }
 
-    if dispose_when_stopped {
+    if dispose_when_stopped && State::get(&mut env.framework_state).audio_queues
+        .get(&in_aq).is_some_and(|q| q.queue_id == id) {
         if is_running_handler {
             log_dbg!(
                 "Completing deferred AudioQueueDispose for queue {:?}.",

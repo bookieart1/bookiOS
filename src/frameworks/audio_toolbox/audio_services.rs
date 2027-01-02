@@ -6,12 +6,18 @@
 //! `AudioServices.h` (Audio Services)
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use crate::audio::openal as al;
 use crate::audio::openal::al_types::*;
 use crate::audio::openal::{OpenAL, OpenALManager};
 
 use super::audio_queue::decode_buffer;
+use crate::abi::{CallFromHost, GuestFunction};
+use crate::frameworks::core_foundation::cf_run_loop::CFRunLoopGetMain;
+use crate::frameworks::foundation::ns_run_loop::{NSDefaultRunLoopMode, NSRunLoopCommonModes};
+use crate::frameworks::uikit::ui_application::UITrackingRunLoopMode;
+use crate::objc::{id, nil};
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::frameworks::carbon_core::OSStatus;
 use crate::frameworks::core_audio_types::{fourcc, AudioStreamBasicDescription};
@@ -35,7 +41,27 @@ struct SystemSoundData {
     al_buffer: ALuint,
 }
 
+struct Completion {
+    run_loop: id,
+    mode: String,
+    callback: GuestFunction,
+    context: MutVoidPtr,
+    pending: bool,
+    vibration_end: Option<Instant>,
+}
+
+impl Completion {
+    fn active(&self, run_loop: id, tracking: bool, private: Option<&String>) -> bool {
+        self.pending && self.run_loop == run_loop && match private {
+            Some(name) => name == &self.mode,
+            None => self.mode == NSRunLoopCommonModes
+                || self.mode == if tracking { UITrackingRunLoopMode } else { NSDefaultRunLoopMode },
+        }
+    }
+}
+
 pub struct State {
+    completions: HashMap<SystemSoundID, Completion>,
     sounds: HashMap<SystemSoundID, SystemSoundData>,
     data_top: SystemSoundID,
 }
@@ -43,6 +69,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            completions: Default::default(),
             sounds: Default::default(),
             data_top: INITIAL_SYSTEM_SOUND_ID,
         }
@@ -139,6 +166,96 @@ fn AudioServicesGetProperty(
     }
 }
 
+fn AudioServicesAddSystemSoundCompletion(
+    env: &mut Environment,
+    sound: SystemSoundID,
+    run_loop: id,
+    mode: id,
+    callback: GuestFunction,
+    context: MutVoidPtr,
+) -> OSStatus {
+    if callback.addr_with_thumb_bit() == 0
+        || (sound != kSystemSoundID_Vibrate
+            && !env.framework_state.audio_toolbox.audio_services.sounds.contains_key(&sound))
+    {
+        return kAudioServicesSystemSoundUnspecifiedError;
+    }
+    #[cfg(windows)]
+    if env.options.display_trace && sound == kSystemSoundID_Vibrate {
+        log_once!("reach33 vibration completion registered");
+    }
+    let run_loop = if run_loop == nil { CFRunLoopGetMain(env) } else { run_loop };
+    let mode = if mode == nil {
+        NSDefaultRunLoopMode.to_owned()
+    } else {
+        crate::frameworks::foundation::ns_string::to_rust_string(env, mode).into_owned()
+    };
+    env.framework_state.audio_toolbox.audio_services.completions.insert(sound, Completion {
+        run_loop, mode, callback, context, pending: false, vibration_end: None,
+    });
+    0
+}
+
+fn AudioServicesRemoveSystemSoundCompletion(env: &mut Environment, sound: SystemSoundID) {
+    env.framework_state.audio_toolbox.audio_services.completions.remove(&sound);
+}
+
+pub(crate) fn has_pending(env: &Environment, run_loop: id, tracking: bool, name: Option<&String>) -> bool {
+    env.framework_state.audio_toolbox.audio_services.completions.values()
+        .any(|c| c.active(run_loop, tracking, name))
+}
+
+pub(crate) fn deliver(env: &mut Environment, run_loop: id, tracking: bool, name: Option<&String>) -> bool {
+    if !has_pending(env, run_loop, tracking, name) {
+        return false;
+    }
+    // Never hold the OpenAL guard across guest execution. A completion may
+    // remove itself, dispose another sound, replay, or run a nested loop.
+    let state = &mut env.framework_state.audio_toolbox.audio_services;
+    let pulse = state.completions.get_mut(&kSystemSoundID_Vibrate).filter(|c| {
+        c.active(run_loop, tracking, name)
+            && c.vibration_end.is_some_and(|end| Instant::now() >= end)
+    });
+    let ready = if let Some(c) = pulse {
+        c.pending = false;
+        c.vibration_end = None;
+        #[cfg(windows)]
+        if env.options.display_trace {
+            log_once!("reach33 vibration completion delivered");
+        }
+        Some((kSystemSoundID_Vibrate, c.callback, c.context))
+    } else if state.completions.iter().any(|(&sound, c)| {
+        sound != kSystemSoundID_Vibrate && c.active(run_loop, tracking, name)
+    }) {
+        let (state, context) = State::get_with_context(&mut env.framework_state, &mut env.openal_manager);
+        state.completions.iter_mut().find_map(|(&sound, c)| {
+            if !c.active(run_loop, tracking, name) {
+                return None;
+            }
+            let source = state.sounds.get(&sound)?.al_source;
+            let mut status = 0;
+            unsafe {
+                context.GetSourcei(source, al::AL_SOURCE_STATE, &mut status);
+                if context.GetError() != 0 || status != al::AL_STOPPED {
+                    return None;
+                }
+            }
+            c.pending = false;
+            Some((sound, c.callback, c.context))
+        })
+    } else {
+        None
+    };
+    if let Some((sound, callback, context)) = ready {
+        <GuestFunction as CallFromHost<(), (SystemSoundID, MutVoidPtr)>>::call_from_host(
+            &callback, env, (sound, context),
+        );
+        true
+    } else {
+        false
+    }
+}
+
 fn AudioServicesPlaySystemSound(env: &mut Environment, sys_sound_id: SystemSoundID) {
     #[cfg(any(windows, target_os = "ios"))]
     {
@@ -153,7 +270,13 @@ fn AudioServicesPlaySystemSound(env: &mut Environment, sys_sound_id: SystemSound
         return;
     }
     if sys_sound_id == kSystemSoundID_Vibrate {
-        log!("TODO: vibration (AudioServicesPlaySystemSound)");
+        // Model a short pulse on hosts without a vibration backend. This
+        // interval is approximate. Replaying restarts the pending pulse.
+        let state = &mut env.framework_state.audio_toolbox.audio_services;
+        if let Some(c) = state.completions.get_mut(&sys_sound_id) {
+            c.pending = true;
+            c.vibration_end = Some(Instant::now() + Duration::from_millis(400));
+        }
     } else {
         let (state, context) =
             State::get_with_context(&mut env.framework_state, &mut env.openal_manager);
@@ -167,14 +290,10 @@ fn AudioServicesPlaySystemSound(env: &mut Environment, sys_sound_id: SystemSound
                 let al_source = *al_source;
                 context.SourcePlay(al_source);
                 assert!(context.GetError() == 0);
-                let mut al_state: i32 = 0;
-                context.GetSourcei(al_source, al::AL_SOURCE_STATE, &mut al_state as *mut i32);
-                assert!(context.GetError() == 0);
-                assert!(
-                    al_state == al::AL_PLAYING,
-                    "Expected AL_PLAYING after SourcePlay, got {:#x}",
-                    al_state
-                );
+            }
+            // Very short buffers can already be stopped when SourcePlay returns.
+            if let Some(completion) = state.completions.get_mut(&sys_sound_id) {
+                completion.pending = true;
             }
         } else {
             panic!(
@@ -190,6 +309,7 @@ fn AudioServicesDisposeSystemSoundID(
     env: &mut Environment,
     sys_sound_id: SystemSoundID,
 ) -> OSStatus {
+    AudioServicesRemoveSystemSoundCompletion(env, sys_sound_id);
     let (state, context) =
         State::get_with_context(&mut env.framework_state, &mut env.openal_manager);
 
@@ -213,6 +333,8 @@ fn AudioServicesDisposeSystemSoundID(
 }
 
 pub const FUNCTIONS: FunctionExports = &[
+    export_c_func!(AudioServicesAddSystemSoundCompletion(_, _, _, _, _)),
+    export_c_func!(AudioServicesRemoveSystemSoundCompletion(_)),
     export_c_func!(AudioServicesCreateSystemSoundID(_, _)),
     export_c_func!(AudioServicesGetProperty(_, _, _, _, _)),
     export_c_func!(AudioServicesPlaySystemSound(_)),

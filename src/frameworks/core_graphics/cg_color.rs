@@ -173,6 +173,12 @@ fn CGColorGetColorSpace(env: &mut Environment, color: CGColorRef) -> CGColorSpac
     get_static_color_space(env, color_space_name)
 }
 
+fn CGColorGetNumberOfComponents(env: &mut Environment, color: CGColorRef) -> crate::mem::GuestUSize {
+    if color.is_null() { return 0; }
+    let space = CGColorGetColorSpace(env, color);
+    super::cg_color_space::CGColorSpaceGetNumberOfComponents(env, space) + 1
+}
+
 fn CGColorGetComponents(env: &mut Environment, color: CGColorRef) -> ConstPtr<CGFloat> {
     env.objc
         .borrow::<CGColorHostObject>(color)
@@ -188,6 +194,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGColorCreateGenericRGB(_, _, _, _)),
     export_c_func!(CGColorEqualToColor(_, _)),
     export_c_func!(CGColorGetColorSpace(_)),
+    export_c_func!(CGColorGetNumberOfComponents(_)),
     export_c_func!(CGColorGetComponents(_)),
 ];
 
@@ -287,6 +294,7 @@ mod tests {
     fn component_getter_returns_stable_guest_rgba_storage() {
         let mut env = Environment::new_fake_for_test_with_thread();
         let color = from_rgba(&mut env, (0.125, 0.25, 0.5, 0.75));
+        assert_eq!(CGColorGetNumberOfComponents(&mut env, color), 4);
         let first = CGColorGetComponents(&mut env, color);
         let second = CGColorGetComponents(&mut env, color);
         assert_eq!(first, second);

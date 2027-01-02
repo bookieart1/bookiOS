@@ -24,7 +24,41 @@ use std::ffi::CStr;
 pub struct GLES1NativeContext {
     gl_ctx: GLContext,
     is_loaded: bool,
+    programmable: bool,
     pending_error: Option<GLenum>,
+}
+impl GLES1NativeContext {
+    pub(crate) fn programmable(window: &mut Window) -> Result<Box<dyn GLESContext>, String> {
+        let gl_ctx = window.create_gl_context(GLVersion::GLES20)?;
+        for entry in ["glCreateShader", "glCreateProgram", "glBindFramebuffer",
+                      "glFramebufferTexture2D", "glRenderbufferStorage", "glGetActiveUniform"] {
+            if window.gl_get_proc_address(entry).is_null() {
+                return Err(format!("ES2 context lacks {entry}"));
+            }
+        }
+        Ok(Box::new(Self { gl_ctx, is_loaded: false, programmable: true, pending_error: None }))
+    }
+
+    fn load(&self, mut get: impl FnMut(&'static str) -> *const std::ffi::c_void) {
+        if !self.programmable {
+            gles11::load_with(get);
+            return;
+        }
+        touchHLE_gl_bindings::gles20::load_with(&mut get);
+        // Shared GLES wrapper uses the OES names for methods promoted to
+        // core in 2.0. Only alias matching signatures, never arbitrary extensions.
+        gles11::load_with(|s| match s {
+            "glBlendEquationOES" | "glGenerateMipmapOES" |
+            "glGenFramebuffersOES" | "glGenRenderbuffersOES" |
+            "glIsFramebufferOES" | "glIsRenderbufferOES" |
+            "glBindFramebufferOES" | "glBindRenderbufferOES" |
+            "glRenderbufferStorageOES" | "glFramebufferRenderbufferOES" |
+            "glFramebufferTexture2DOES" | "glCheckFramebufferStatusOES" |
+            "glGetFramebufferAttachmentParameterivOES" | "glGetRenderbufferParameterivOES" |
+            "glDeleteFramebuffersOES" | "glDeleteRenderbuffersOES" => get(s.trim_end_matches("OES")),
+            _ => get(s),
+        });
+    }
 }
 impl GLESContext for GLES1NativeContext {
     fn description() -> &'static str {
@@ -35,6 +69,7 @@ impl GLESContext for GLES1NativeContext {
         Ok(Self {
             gl_ctx: window.create_gl_context(GLVersion::GLES11)?,
             is_loaded: false,
+            programmable: false,
             pending_error: None,
         })
     }
@@ -52,7 +87,7 @@ impl GLESContext for GLES1NativeContext {
         unsafe {
             window.make_gl_context_current(&self.gl_ctx);
         }
-        gles11::load_with(|s| window.gl_get_proc_address(s));
+        self.load(|s| window.gl_get_proc_address(s));
         self.is_loaded = true;
         Box::new(GLES1Native {
             pending_error: &mut self.pending_error,
@@ -71,7 +106,7 @@ impl GLESContext for GLES1NativeContext {
         }
 
         make_current_fn(&self.gl_ctx);
-        gles11::load_with(loader_fn);
+        self.load(loader_fn);
         self.is_loaded = true;
         Box::new(GLES1Native {
             pending_error: &mut self.pending_error,
@@ -897,6 +932,11 @@ impl GLES for GLES1Native<'_> {
     }
     unsafe fn GetBufferParameteriv(&mut self, target: GLenum, pname: GLenum, params: *mut GLint) {
         gles11::GetBufferParameteriv(target, pname, params)
+    }
+    unsafe fn CurrentMapPointer(&mut self, target: GLenum) -> *mut GLvoid {
+        let mut ptr = std::ptr::null_mut();
+        gles11::GetBufferPointervOES(target, 0x88bd, &mut ptr);
+        ptr
     }
     unsafe fn MapBufferOES(&mut self, target: GLenum, access: GLenum) -> *mut GLvoid {
         gles11::MapBufferOES(target, access)

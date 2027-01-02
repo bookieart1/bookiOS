@@ -62,6 +62,10 @@ impl TryFrom<i32> for MutexType {
 pub const PTHREAD_MUTEX_DEFAULT: MutexType = MutexType::PTHREAD_MUTEX_NORMAL;
 
 impl MutexState {
+    pub(crate) fn owns_any(&self, thread: ThreadId) -> bool {
+        self.mutexes.values().any(|m| m.locked.is_some_and(|(owner, _)| owner == thread))
+    }
+
     /// Initializes a mutex and returns a handle to it. Similar to
     /// `pthread_mutex_init`, but for host code.
     pub fn init_mutex(&mut self, mutex_type: MutexType) -> MutexId {

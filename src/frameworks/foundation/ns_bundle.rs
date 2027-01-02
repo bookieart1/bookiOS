@@ -308,6 +308,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, preferred_localizations)
 }
 
+- (Class)classNamed:(id)name {
+    if name == nil || env.framework_state.foundation.ns_bundle.main_bundle != Some(this) {
+        return nil;
+    }
+    // Global runtime lookup alone would also return framework classes.
+    let requested = ns_string::to_rust_string(env, name);
+    let Some(class) = env.objc.all_classes().find_map(|(key, value)|
+        (key.as_str() == requested.as_ref()).then_some(*value)) else { return nil };
+    let Some(list) = env.bins.first().and_then(|bin| bin.get_section("__objc_classlist"))
+        else { return nil };
+    let base: crate::mem::ConstPtr<Class> = crate::mem::Ptr::from_bits(list.addr);
+    if (0..list.size / 4).any(|i| env.mem.read(base + i) == class) { class } else { nil }
+}
+
 - (id)initWithPath:(id)path { // NSString*
     if path == nil {
         release(env, this);

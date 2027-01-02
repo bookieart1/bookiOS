@@ -223,6 +223,7 @@ fn write_return_to_host_routine(mem: &mut Mem, svc: u32) -> GuestFunction {
     ptr
 }
 pub struct Dyld {
+    pub(crate) test_es2: bool,
     pub(crate) weak_class_refs: bool,
     /// List of host functions that have been "linked" and had SVCs assigned.
     ///
@@ -237,6 +238,15 @@ pub struct Dyld {
 }
 
 impl Dyld {
+    // Lazy stubs, address-taken imports and runtime lookup must see the
+    // same feature set. Preserve ordinary host exports first.
+    fn host_function(&self, symbol: &str) -> Option<&'static (&'static str, HostFunction)> {
+        search_host_dylibs(|dylib| dylib.function_exports, symbol).or_else(|| {
+            if !self.test_es2 { return None; }
+            crate::frameworks::opengles::PROBE.iter().find(|entry| entry.0 == symbol)
+        })
+    }
+
     /// We reserve this SVC ID for invoking the lazy linker.
     pub const SVC_LAZY_LINK: u32 = 0;
     /// We reserve this SVC ID for the exit routine for spawned threads.
@@ -258,6 +268,7 @@ impl Dyld {
 
     pub fn new() -> Dyld {
         Dyld {
+            test_es2: false,
             weak_class_refs: false,
             linked_host_functions: Vec::new(),
             return_to_host_routine: None,
@@ -394,7 +405,7 @@ impl Dyld {
                 ","
             };
             let symbol = symbol.as_ref().unwrap();
-            if let Some(&(_, _)) = search_host_dylibs(|dylib| dylib.function_exports, symbol) {
+            if let Some(&(_, _)) = self.host_function(symbol) {
                 writeln!(
                     file,
                     "        {{ \"symbol\": \"{symbol}\", \"linked_to\": \"host\"}}{comma}"
@@ -575,7 +586,7 @@ impl Dyld {
                 // Often used for C++ RTTI
                 Ptr::from_bits(external_addr)
             } else if let Some((symbol, _)) =
-                search_host_dylibs(|dylib| dylib.function_exports, name)
+                self.host_function(name)
             {
                 // We want the same symbol name to always point to the same
                 // function.
@@ -662,7 +673,7 @@ impl Dyld {
                 }
             }
 
-            if let Some((symbol, _)) = search_host_dylibs(|dylib| dylib.function_exports, symbol) {
+            if let Some((symbol, _)) = self.host_function(symbol) {
                 // We want the same symbol name to always point to the same
                 // function. It could point to a specific stub entry, but it's
                 // easier to just create a new function and point all the stub
@@ -877,7 +888,8 @@ impl Dyld {
             return None;
         }
 
-        if let Some(&(symbol, f)) = search_host_dylibs(|dylib| dylib.function_exports, symbol) {
+        let linked = self.host_function(symbol);
+        if let Some(&(symbol, f)) = linked {
             // Allocate an SVC ID for this host function
             let idx: u32 = self.linked_host_functions.len().try_into().unwrap();
             let mut svc = idx + Self::SVC_LINKED_FUNCTIONS_BASE;
@@ -955,7 +967,7 @@ impl Dyld {
         mem: &mut Mem,
         symbol: &str,
     ) -> Result<GuestFunction, ()> {
-        let &(symbol, f) = search_host_dylibs(|dylib| dylib.function_exports, symbol).ok_or(())?;
+        let &(symbol, f) = self.host_function(symbol).ok_or(())?;
         if let Some(&cached_fn) = self.non_lazy_host_functions.get(symbol) {
             return Ok(cached_fn);
         }

@@ -110,12 +110,11 @@ macro_rules! impl_HostIMP {
 
             fn types_string(&self) -> String {
                 // TODO: VERY INCOMPLETE! Include each type's offsets
-                String::from_iter(&[
-                    type_char(TypeId::of::<R>()),
-                    type_char(TypeId::of::<id>()),
-                    type_char(TypeId::of::<SEL>()),
-                    $(type_char(TypeId::of::<$P>()),)*
-                ])
+                let mut encoding = String::new();
+                append_type::<R>(&mut encoding);
+                encoding.push_str("@:");
+                $(append_type::<$P>(&mut encoding);)*
+                encoding
             }
             fn returns_object(&self) -> bool { TypeId::of::<R>() == TypeId::of::<id>() }
         }
@@ -134,13 +133,12 @@ macro_rules! impl_HostIMP {
 
             fn types_string(&self) -> String {
                 // TODO: VERY INCOMPLETE! Include each type's offsets
-                String::from_iter(&[
-                    type_char(TypeId::of::<R>()),
-                    type_char(TypeId::of::<id>()),
-                    type_char(TypeId::of::<SEL>()),
-                    $(type_char(TypeId::of::<$P>()),)*
-                    '?', // TODO: Varargs
-                ])
+                let mut encoding = String::new();
+                append_type::<R>(&mut encoding);
+                encoding.push_str("@:");
+                $(append_type::<$P>(&mut encoding);)*
+                encoding.push('?');
+                encoding
             }
             fn returns_object(&self) -> bool { TypeId::of::<R>() == TypeId::of::<id>() }
         }
@@ -457,6 +455,17 @@ impl ObjC {
             .insert((class, sel), guest_function);
         guest_function
     }
+}
+
+// Built-in setters need the same 32-bit argument shapes as guest methods.
+fn append_type<T: 'static>(out: &mut String) {
+    use crate::frameworks::core_graphics::{CGPoint, CGSize, CGRect, cg_affine_transform::CGAffineTransform};
+    let ty = TypeId::of::<T>();
+    if ty == TypeId::of::<CGPoint>() { out.push_str("{CGPoint=ff}"); }
+    else if ty == TypeId::of::<CGSize>() { out.push_str("{CGSize=ff}"); }
+    else if ty == TypeId::of::<CGRect>() { out.push_str("{CGRect={CGPoint=ff}{CGSize=ff}}"); }
+    else if ty == TypeId::of::<CGAffineTransform>() { out.push_str("{CGAffineTransform=ffffff}"); }
+    else { out.push(type_char(ty)); }
 }
 
 fn type_char(type_id: TypeId) -> char {

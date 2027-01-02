@@ -116,7 +116,7 @@ fn malloc(env: &mut Environment, size: GuestUSize) -> MutVoidPtr {
 }
 
 fn malloc_size(env: &mut Environment, ptr: ConstVoidPtr) -> GuestUSize {
-    env.mem.malloc_size(ptr)
+    super::malloc::registered_size(env, ptr)
 }
 
 fn calloc(env: &mut Environment, count: GuestUSize, size: GuestUSize) -> MutVoidPtr {
@@ -598,6 +598,28 @@ fn exit(env: &mut Environment, exit_code: i32) {
     echo!("App called exit({}), returning to app picker.", exit_code);
     crate::window::set_picker_return_reason(crate::window::PickerReturnReason::GuestExit);
     env.return_to_app_picker = true;
+}
+
+// Immediate guest termination. No atexit callbacks, UIKit termination
+// messages or guest stdio flush. The graphical host must survive.
+fn _exit(env: &mut Environment, status: i32) {
+    exit(env, status)
+}
+
+fn _Exit(env: &mut Environment, status: i32) {
+    exit(env, status)
+}
+
+#[test]
+fn phase33_immediate_guest_exit_returns_control_to_picker() {
+    for terminate in [_exit as fn(&mut Environment, i32), _Exit] {
+        let mut env = Environment::new_fake_for_test_with_thread();
+        assert!(!env.options.headless);
+        terminate(&mut env, 7);
+        assert!(env.return_to_app_picker);
+        assert!(matches!(crate::window::take_picker_return_reason(),
+            crate::window::PickerReturnReason::GuestExit));
+    }
 }
 
 /// Darwin's assertion endpoint. Assertions remain terminal; this bounded
@@ -1203,6 +1225,8 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(setenv(_, _, _)),
     export_c_func!(unsetenv(_)),
     export_c_func!(exit(_)),
+    export_c_func!(_exit(_)),
+    export_c_func!(_Exit(_)),
     export_c_func!(__assert_rtn(_, _, _, _)),
     export_c_func!(bsearch(_, _, _, _, _)),
     export_c_func!(strtof(_, _)),

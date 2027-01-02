@@ -58,6 +58,7 @@ pub struct UITableViewHostObject {
     row_height: CGFloat,
     section_row_counts: Vec<NSInteger>,
     allows_selection: bool,
+    editing_selection: bool,
     editing: bool,
     visible_cells: Vec<id>,
     /// Cells retained by the table after leaving the visible hierarchy.
@@ -84,6 +85,7 @@ impl Default for UITableViewHostObject {
             row_height: 44.0,
             section_row_counts: Vec::new(),
             allows_selection: true,
+            editing_selection: false,
             editing: false,
             visible_cells: Vec::new(),
             reusable_cells: Vec::new(),
@@ -218,6 +220,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())setSectionFooterHeight:(CGFloat)height {
     todo_objc_setter!(this, height);
+}
+- (())setAllowsSelectionDuringEditing:(bool)allows {
+    env.objc.borrow_mut::<UITableViewHostObject>(this).editing_selection = allows;
+}
+- (bool)allowsSelectionDuringEditing {
+    env.objc.borrow::<UITableViewHostObject>(this).editing_selection
 }
 - (())setAllowsSelection:(bool)allows {
     env.objc.borrow_mut::<UITableViewHostObject>(this).allows_selection = allows;
@@ -694,7 +702,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let (allows_selection, was_dragging, offset, counts, row_height) = {
         let host = env.objc.borrow::<UITableViewHostObject>(this);
         (
-            host.allows_selection,
+            if host.editing { host.editing_selection } else { host.allows_selection },
             host.superclass.dragging,
             host.superclass.content_offset,
             host.section_row_counts.clone(),
@@ -979,6 +987,11 @@ mod tests {
         let table: id = msg_class![env; UITableView new];
         let cell: id = msg_class![env; UITableViewCell new];
         env.objc.borrow_mut::<UITableViewHostObject>(table).visible_cells.push(cell);
+        let during: bool = msg![env; table allowsSelectionDuringEditing];
+        assert!(!during);
+        () = msg![env; table setAllowsSelectionDuringEditing:true];
+        let during: bool = msg![env; table allowsSelectionDuringEditing];
+        assert!(during);
         let initial: bool = msg![env; table isEditing];
         assert!(!initial);
         () = msg![env; table setEditing:true];

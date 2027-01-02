@@ -11,7 +11,7 @@ use crate::frameworks::foundation::ns_string::{get_static_str, to_rust_string};
 use crate::frameworks::foundation::NSInteger;
 use crate::frameworks::uikit::ui_font::UITextAlignmentCenter;
 use crate::frameworks::uikit::ui_view::ui_control::{
-    UIControlEventTouchUpInside, UIControlStateNormal,
+    dispatch_control_action, UIControlEventTouchUpInside, UIControlEvents, UIControlStateNormal,
 };
 use crate::objc::{
     id, impl_HostObject_with_superclass, msg, msg_class, msg_super, nil, objc_classes, release,
@@ -42,6 +42,7 @@ pub struct UIBarButtonItemHostObject {
     /// Internal UILabel within custom_view, exposed for sizing queries.
     pub label: id,
     pub width: CGFloat,
+    forwarded: UIControlEvents,
 }
 
 impl_HostObject_with_superclass!(UIBarButtonItemHostObject);
@@ -57,6 +58,7 @@ impl Default for UIBarButtonItemHostObject {
             custom_view: nil,
             label: nil,
             width: 0.0,
+            forwarded: 0,
         }
     }
 }
@@ -84,12 +86,7 @@ fn make_label(env: &mut crate::Environment, title: id) -> id {
     label
 }
 
-fn make_custom_view(
-    env: &mut crate::Environment,
-    label: id,
-    target: id,
-    action: Option<SEL>,
-) -> id {
+fn make_custom_view(env: &mut crate::Environment, label: id) -> id {
     let init_frame = CGRect {
         origin: CGPoint { x: 0.0, y: 0.0 },
         size: CGSize {
@@ -102,12 +99,26 @@ fn make_custom_view(
     if label != nil {
         () = msg![env; control addSubview:label];
     }
-    if target != nil {
-        if let Some(action) = action {
-            () = msg![env; control addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
-        }
-    }
     control
+}
+
+// Register one weak connection to the item. Resolve its current action at tap
+// time, including changes made after a nib has finished reconnecting outlets.
+fn connect(env: &mut crate::Environment, item: id, events: UIControlEvents) {
+    let host = env.objc.borrow::<UIBarButtonItemHostObject>(item);
+    let control = host.custom_view;
+    let old = host.forwarded;
+    if old == events || control == nil {
+        return;
+    }
+    let selector = env.objc.register_host_selector("_touchHLE_bar:event:".into(), &mut env.mem);
+    if old != 0 {
+        () = msg![env; control removeTarget:item action:selector forControlEvents:old];
+    }
+    if events != 0 {
+        () = msg![env; control addTarget:item action:selector forControlEvents:events];
+    }
+    env.objc.borrow_mut::<UIBarButtonItemHostObject>(item).forwarded = events;
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -155,14 +166,14 @@ pub const CLASSES: ClassExports = objc_classes! {
         let label = make_label(env, title);
         // A decoded item may have a title but no target/action connection.
         // UIKit still creates the item; it does not require a fabricated SEL.
-        (label, make_custom_view(env, label, nil, None))
+        (label, make_custom_view(env, label))
     } else {
         (nil, nil)
     };
     if title != nil {
         retain(env, title);
     }
-    if custom_view != nil {
+    if decoded_custom != nil {
         retain(env, custom_view);
     }
     let host = env.objc.borrow_mut::<UIBarButtonItemHostObject>(this);
@@ -171,6 +182,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     host.custom_view = custom_view;
     host.label = label;
     host.width = width;
+    if label != nil {
+        release(env, label);
+        connect(env, this, UIControlEventTouchUpInside);
+    }
     this
 }
 
@@ -208,14 +223,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     );
 
     let label = make_label(env, title);
-    let custom_view = make_custom_view(env, label, target, Some(action));
+    let custom_view = make_custom_view(env, label);
 
     {
         let host = env.objc.borrow_mut::<UIBarButtonItemHostObject>(this);
         host.superclass.title = title;
         host.style = style;
         host.target = target;
-        host.action = Some(action);
+        host.action = (!action.is_null()).then_some(action);
         host.custom_view = custom_view;
         host.label = label;
     }
@@ -223,10 +238,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     if title != nil {
         retain(env, title);
     }
-    if target != nil {
-        retain(env, target);
-    }
-    retain(env, custom_view);
+    release(env, label);
+    connect(env, this, UIControlEventTouchUpInside);
 
     msg_super![env; this init]
 }
@@ -257,28 +270,19 @@ pub const CLASSES: ClassExports = objc_classes! {
     let custom_view: id = msg_class![env; UIButton alloc];
     let custom_view: id = msg![env; custom_view initWithFrame:frame];
     () = msg![env; custom_view setImage:image forState:UIControlStateNormal];
-    if target != nil {
-        () = msg![env; custom_view addTarget:target
-                                      action:action
-                            forControlEvents:UIControlEventTouchUpInside];
-    }
-
     {
         let host = env.objc.borrow_mut::<UIBarButtonItemHostObject>(this);
         host.superclass.image = image;
         host.style = style;
         host.target = target;
-        host.action = Some(action);
+        host.action = (!action.is_null()).then_some(action);
         host.custom_view = custom_view;
     }
 
     if image != nil {
         retain(env, image);
     }
-    if target != nil {
-        retain(env, target);
-    }
-    retain(env, custom_view);
+    connect(env, this, UIControlEventTouchUpInside);
 
     msg_super![env; this init]
 }
@@ -308,10 +312,20 @@ pub const CLASSES: ClassExports = objc_classes! {
             (title, label, UIBarButtonItemStylePlain)
         }
 
-        UIBarButtonSystemItemRefresh => {
-            // Only the internal view needs a caption. Keep the guest's
-            // system item untitled. The label works without a symbol font.
-            let caption = get_static_str(env, "Refresh");
+        2..=4 => {
+            let title = get_static_str(env, ["Edit", "Save", "Add"][(system_item - 2) as usize]);
+            let style = if system_item == 3 { UIBarButtonItemStyleDone } else { UIBarButtonItemStylePlain };
+            (if system_item == 4 { nil } else { title }, make_label(env, title), style)
+        }
+        7..=23 => {
+            // Keep system icon items untitled. Until symbol artwork is available
+            // render a visible English fallback as for Refresh.
+            let captions = [
+                "Compose", "Reply", "Action", "Organize", "Bookmarks", "Search",
+                "Refresh", "Stop", "Camera", "Trash", "Play", "Pause", "Rewind",
+                "Fast Forward", "Undo", "Redo", "Page Curl",
+            ];
+            let caption = get_static_str(env, captions[(system_item - 7) as usize]);
             (nil, make_label(env, caption), UIBarButtonItemStylePlain)
         }
 
@@ -326,7 +340,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         ),
     };
 
-    let custom_view = make_custom_view(env, label, target, Some(action));
+    let custom_view = make_custom_view(env, label);
 
     {
         let host = env.objc.borrow_mut::<UIBarButtonItemHostObject>(this);
@@ -334,7 +348,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         host.style = style;
         host.system_item = Some(system_item);
         host.target = target;
-        host.action = Some(action);
+        host.action = (!action.is_null()).then_some(action);
         host.custom_view = custom_view;
         host.label = label;
     }
@@ -342,15 +356,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     if title != nil {
         retain(env, title);
     }
-    if target != nil {
-        retain(env, target);
-    }
-    if system_item == UIBarButtonSystemItemRefresh {
-        // The allocated control belongs to this item. The control itself
-        // retains the label via addSubview:.
+    if label != nil {
         release(env, label);
-    } else {
-        retain(env, custom_view);
+        connect(env, this, UIControlEventTouchUpInside);
     }
 
     msg_super![env; this init]
@@ -398,10 +406,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())setTarget:(id)target {
-    let old_target = env.objc.borrow::<UIBarButtonItemHostObject>(this).target;
-    retain(env, target);
+    // Historical assign property. The item must not own its controller.
     env.objc.borrow_mut::<UIBarButtonItemHostObject>(this).target = target;
-    release(env, old_target);
 }
 
 - (CGFloat)width {
@@ -431,20 +437,21 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (SEL)action {
-    match env.objc.borrow::<UIBarButtonItemHostObject>(this).action {
-        Some(sel) => sel,
-        None => {
-            log!("Warning: UIBarButtonItem has no action set!");
-            env.objc.register_host_selector(
-                "undefinedSelector".to_owned(),
-                &mut env.mem,
-            )
-        }
-    }
+    env.objc.borrow::<UIBarButtonItemHostObject>(this).action.unwrap_or(SEL::null())
 }
 
 - (())setAction:(SEL)action {
-    env.objc.borrow_mut::<UIBarButtonItemHostObject>(this).action = Some(action);
+    env.objc.borrow_mut::<UIBarButtonItemHostObject>(this).action = (!action.is_null()).then_some(action);
+}
+
+- (())_touchHLE_bar:(id)control event:(id)event {
+    let host = env.objc.borrow::<UIBarButtonItemHostObject>(this);
+    if host.superclass.enabled {
+        if let Some(action) = host.action {
+            let target = host.target;
+            dispatch_control_action(env, control, this, action, target, event);
+        }
+    }
 }
 
 - (())addTarget:(id)target
@@ -460,12 +467,13 @@ forControlEvents:(crate::frameworks::foundation::NSUInteger)events {
         let control_class = env.objc.get_known_class("UIControl", &mut env.mem);
         let is_control: bool = msg![env; custom_view isKindOfClass:control_class];
         if is_control {
-            () = msg![env; custom_view addTarget:target action:action forControlEvents:events];
+            connect(env, this, events);
         }
     }
 }
 
 - (())dealloc {
+    connect(env, this, 0);
     let UIBarButtonItemHostObject {
         superclass,
         style: _,
@@ -475,6 +483,7 @@ forControlEvents:(crate::frameworks::foundation::NSUInteger)events {
         custom_view,
         label,
         width: _,
+        forwarded: _,
     } = std::mem::take(env.objc.borrow_mut(this));
 
     log_dbg!(
@@ -484,7 +493,6 @@ forControlEvents:(crate::frameworks::foundation::NSUInteger)events {
 
     release(env, superclass.title);
     release(env, superclass.image);
-    release(env, target);
     release(env, custom_view);
     msg_super![env; this dealloc]
 }

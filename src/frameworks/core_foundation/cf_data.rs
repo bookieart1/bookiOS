@@ -73,6 +73,12 @@ fn CFDataCreateMutable(env: &mut Environment, allocator: CFAllocatorRef, capacit
     msg![env; data initWithCapacity:(capacity as NSUInteger)]
 }
 
+fn CFDataAppendBytes(env: &mut Environment, data: CFDataRef, bytes: ConstPtr<u8>, count: CFIndex) {
+    if count > 0 {
+        () = msg![env; data appendBytes:bytes length:(count as NSUInteger)];
+    }
+}
+
 fn CFDataSetLength(env: &mut Environment, data: CFDataRef, length: CFIndex) {
     if let Ok(length) = NSUInteger::try_from(length) {
         () = msg![env; data setLength:length];
@@ -99,8 +105,19 @@ fn mutable_data_length_and_pointer_share_storage() {
     crate::objc::release(env, data);
 }
 
+// Legacy CF accepts binary data as well as XML. Share Foundation's
+// decoder but transfer ownership directly, including the failure string.
+fn CFPropertyListCreateFromXMLData(env: &mut Environment, allocator: CFAllocatorRef,
+    data: CFDataRef, options: super::CFOptionFlags, error: MutPtr<id>) -> id {
+    let supported = allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default();
+    crate::frameworks::foundation::ns_property_list_serialization::parse_owned(
+        env, if supported { data } else { crate::objc::nil }, options, MutPtr::null(), error)
+}
+
 pub const FUNCTIONS: FunctionExports = &[
+    export_c_func!(CFPropertyListCreateFromXMLData(_, _, _, _)),
     export_c_func!(CFDataCreateMutable(_, _)),
+    export_c_func!(CFDataAppendBytes(_, _, _)),
     export_c_func!(CFDataSetLength(_, _)),
     export_c_func!(CFDataGetMutableBytePtr(_)),
     export_c_func!(CFDataCreate(_, _, _)),

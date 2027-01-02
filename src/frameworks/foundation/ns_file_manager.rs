@@ -409,15 +409,32 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (bool)moveItemAtPath:(id)path // NSString*
                 toPath:(id)toPath // NSString*
                  error:(MutPtr<id>)error { // NSError**
-    // TODO: call delegate
-    let path = ns_string::to_rust_string(env, path); // TODO: avoid copy
-    let toPath = ns_string::to_rust_string(env, toPath); // TODO: avoid copy
-    match env.fs.rename(GuestPath::new(&path), GuestPath::new(&toPath)) {
+    if path == nil || toPath == nil {
+        let missing = get_static_str(env, "");
+        populate_path_error(env, error, missing, NSFileReadNoSuchFileError);
+        return false;
+    }
+    let src = ns_string::to_rust_string(env, path).into_owned();
+    let dst = ns_string::to_rust_string(env, toPath).into_owned();
+    let (from, to) = (GuestPath::new(&src), GuestPath::new(&dst));
+    if !env.fs.exists(from) {
+        populate_path_error(env, error, path, NSFileReadNoSuchFileError);
+        return false;
+    }
+    // Unlike POSIX rename, FileManager must refuse an existing destination.
+    if env.fs.exists(to) || env.fs.guest_link_destination(to).is_some() {
+        populate_path_error(env, error, toPath, NSFileWriteFileExistsError);
+        return false;
+    }
+    match env.fs.rename(from, to) {
         Ok(()) => true,
-        Err(_) => {
-            if !error.is_null() {
-               todo!(); // TODO: create an NSError if requested
-            }
+        Err(err) => {
+            let code = match err {
+                FsError::DoesNotExist | FsError::NonexistentParentDir => 4,
+                FsError::AccessDenied | FsError::ReadonlyParentDir => 513,
+                _ => NSFileWriteUnknownError,
+            };
+            populate_path_error(env, error, toPath, code);
             false
         }
     }
@@ -464,12 +481,13 @@ pub const CLASSES: ClassExports = objc_classes! {
             true
         }
         Err(err) => {
-            assert!(error.is_null()); // TODO
-            log!(
-                "Warning: createDirectoryAtPath {} failed with {:?}, returning false",
-                path_str,
-                err,
-            );
+            let code = match err {
+                FsError::AlreadyExist => NSFileWriteFileExistsError,
+                FsError::DoesNotExist | FsError::NonexistentParentDir => 4,
+                FsError::AccessDenied | FsError::ReadonlyParentDir => 513,
+                _ => NSFileWriteUnknownError,
+            };
+            populate_path_error(env, error, path, code);
             false
         }
     }
@@ -668,6 +686,16 @@ includingPropertiesForKeys:(id)_keys // NSArray*, only prefetching
     true
 }
 
+- (id)stringWithFileSystemRepresentation:(ConstPtr<u8>)bytes length:(NSUInteger)length {
+    // Guest paths use UTF-8. The input is a byte span, not a C string.
+    if bytes.is_null() { return nil; }
+    let Some(data) = env.mem.get_bytes_fallible(bytes.cast(), length) else { return nil };
+    let Ok(path) = std::str::from_utf8(data) else { return nil };
+    let path = path.to_owned();
+    let value = ns_string::from_rust_string(env, path);
+    autorelease(env, value)
+}
+
 - (ConstPtr<u8>)fileSystemRepresentationWithPath:(id)path { // NSString*
     let length: NSUInteger = msg![env; path length];
     assert!(length > 0);
@@ -826,23 +854,29 @@ includingPropertiesForKeys:(id)_keys // NSArray*, only prefetching
     msg![env; this attributesOfFileSystemForPath:path error:(MutPtr::<id>::null())]
 }
 
-- (id)attributesOfFileSystemForPath:(id)_path
+- (id)attributesOfFileSystemForPath:(id)path
                               error:(MutPtr<id>)error {
-    // TODO: other attributes
-    log_once!("Warning: NSFileManager attributesOfFileSystemForPath:error: returns only NSFileSystemFreeSize attribute!");
+    if !error.is_null() {
+        env.mem.write(error, nil);
+    }
+    let path = if path == nil { get_static_str(env, "") } else { path };
+    let name = ns_string::to_rust_string(env, path);
+    if name.is_empty() || !env.fs.exists(GuestPath::new(&name)) {
+        populate_path_error(env, error, path, NSFileReadNoSuchFileError);
+        return nil;
+    }
 
-    assert!(error.is_null()); // TODO
-
-    let dict = msg_class![env; NSMutableDictionary new];
-
-    // Reporting 1 Gb of free space should be enough
-    // TODO: unify with `statfs`
-    // TODO: account for path
-    let size: u64 = 1024 * 1024 * 1024;
-    let size_num: id = msg_class![env; NSNumber numberWithUnsignedLongLong:size];
-
-    let fs_free_size_key = get_static_str(env, NSFileSystemFreeSize);
-    () = msg![env; dict setObject:size_num forKey:fs_free_size_key];
+    // Keep the virtual volume consistent with statfs and statvfs.
+    // Available blocks exclude blocks reserved for privileged users.
+    let volume = crate::libc::sys::mount::fake_statfs();
+    let dict: id = msg_class![env; NSMutableDictionary new];
+    for (key, blocks) in [(NSFileSystemFreeSize, volume.f_bavail),
+                          (NSFileSystemSize, volume.f_blocks)] {
+        let bytes = u64::from(volume.f_bsize) * blocks;
+        let value: id = msg_class![env; NSNumber numberWithUnsignedLongLong:bytes];
+        let key = get_static_str(env, key);
+        () = msg![env; dict setObject:value forKey:key];
+    }
 
     let dict_imm = msg![env; dict copy];
     release(env, dict);
@@ -993,6 +1027,28 @@ fn file_attributes_common(env: &mut Environment, guest_path: &GuestPath) -> id {
 mod tests {
     use super::*;
     use crate::mem::guest_size_of;
+
+    #[test]
+    fn phase33_filesystem_byte_span() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let manager: id = msg_class![env; NSFileManager defaultManager];
+        let p = env.mem.alloc(5).cast::<u8>();
+        env.mem.bytes_at_mut(p,5).copy_from_slice(b"/x\xc3\xa9!");
+        let bytes = p.cast_const();
+        let path: id = msg![env; manager stringWithFileSystemRepresentation:bytes length:4u32];
+        assert_eq!(ns_string::to_rust_string(env,path), "/x\u{e9}");
+        let back: ConstPtr<u8> = msg![env; manager fileSystemRepresentationWithPath:path];
+        assert_eq!(env.mem.bytes_at(back,5), b"/x\xc3\xa9\0");
+        let invalid: id = msg![env; manager stringWithFileSystemRepresentation:bytes length:3u32];
+        assert_eq!(invalid,nil);
+        env.mem.free(p.cast());
+        let _: () = msg![env; pool drain];
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = 0;
+        env.mem.free(stack);
+    }
 
     #[test]
     fn phase28_document_class_available_without_cloud_storage() {

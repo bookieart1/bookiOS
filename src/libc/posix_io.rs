@@ -892,17 +892,28 @@ pub fn close(env: &mut Environment, fd: FileDescriptor) -> i32 {
 }
 
 fn rename(env: &mut Environment, old: ConstPtr<u8>, new: ConstPtr<u8>) -> i32 {
-    // TODO: handle errno properly
-    set_errno(env, 0);
-
-    let old = env.mem.cstr_at_utf8(old).unwrap();
-    let new = env.mem.cstr_at_utf8(new).unwrap();
-    let res = match env.fs.rename(GuestPath::new(&old), GuestPath::new(&new)) {
-        Ok(_) => 0,
-        Err(_) => -1,
+    if old.is_null() || new.is_null() {
+        set_errno(env, EFAULT);
+        return -1;
+    }
+    let (Ok(old), Ok(new)) = (env.mem.cstr_at_utf8(old), env.mem.cstr_at_utf8(new)) else {
+        set_errno(env, EINVAL);
+        return -1;
     };
-    log_dbg!("rename('{}', '{}') => {}", old, new, res);
-    res
+    match env.fs.rename(GuestPath::new(old), GuestPath::new(new)) {
+        Ok(()) => 0,
+        Err(err) => {
+            let errno = match err {
+                FsError::DoesNotExist | FsError::NonexistentParentDir => ENOENT,
+                FsError::IsDirectory => EISDIR,
+                FsError::AccessDenied | FsError::ReadonlyParentDir => EACCES,
+                FsError::InvalidParentDir => ENOTDIR,
+                _ => EIO,
+            };
+            set_errno(env, errno);
+            -1
+        }
+    }
 }
 
 pub fn getcwd(env: &mut Environment, buf_ptr: MutPtr<u8>, buf_size: GuestUSize) -> MutPtr<u8> {

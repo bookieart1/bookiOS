@@ -87,7 +87,7 @@ enum SysCtlNamePath {
 // Clippy complains about the type.
 // Below values corresponds to the original iPhone.
 // Reference https://www.mail-archive.com/misc@openbsd.org/msg80988.html
-static SYSCTL_VALUES: [(SysCtlNamePath, &str, SysInfoType); 25] = [
+static SYSCTL_VALUES: [(SysCtlNamePath, &str, SysInfoType); 27] = [
     // Generic CPU, I/O
     (SysCtlNamePath::Length2(CTL_HW, HW_MACHINE), "hw.machine", SysInfoType::String(b"iPhone1,1")),
     (SysCtlNamePath::Length2(CTL_HW, HW_MODEL), "hw.model", SysInfoType::String(b"M68AP")),
@@ -96,6 +96,8 @@ static SYSCTL_VALUES: [(SysCtlNamePath, &str, SysInfoType); 25] = [
     // an int. The emulated single-core iPhone therefore reports the same value
     // as hw.ncpu.
     (SysCtlNamePath::Undefined, "hw.activecpu", SysInfoType::Int32(1)),
+    (SysCtlNamePath::Undefined, "hw.physicalcpu", SysInfoType::Int32(1)),
+    (SysCtlNamePath::Undefined, "hw.logicalcpu", SysInfoType::Int32(1)),
     // Darwin reports this maximum as a 32-bit integer. The emulated
     // single-core device has one physical CPU available.
     (SysCtlNamePath::Undefined, "hw.physicalcpu_max", SysInfoType::Int32(1)),

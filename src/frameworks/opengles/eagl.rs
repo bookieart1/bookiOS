@@ -74,15 +74,29 @@ const kEAGLRenderingAPIOpenGLES2: EAGLRenderingAPI = 2;
 #[allow(dead_code)]
 const kEAGLRenderingAPIOpenGLES3: EAGLRenderingAPI = 3;
 
+pub(super) type BufferMappings = Rc<RefCell<HashMap<GLuint, (MutPtr<GLvoid>, u32)>>>;
+
+// Contexts own their group. Members are non-owning and removed before
+// releasing any drawable that could trigger a nested guest callback.
+struct Sharegroup {
+    members: Vec<id>,
+}
+impl HostObject for Sharegroup {}
+
 pub(super) struct EAGLContextHostObject {
+    group: id,
     pub(super) gles_ctx: Option<Box<dyn GLESContext>>,
     /// Mapping of OpenGL ES renderbuffer names to `EAGLDrawable` instances
     /// (always `CAEAGLLayer*`). Retains the instance so it won't dangle.
     renderbuffer_drawable_bindings: Rc<RefCell<HashMap<GLuint, id>>>,
     fps_counter: Option<FpsCounter>,
     next_frame_due: Option<Instant>,
+    pub(super) client_arrays: HashMap<u32, super::gles_guest::probe::Client>,
+    pub(super) api: u32,
+    pub(super) guest_error: u32,
     pub(super) draw_textures: Rc<RefCell<HashMap<GLuint, DrawTexture>>>,
-    pub mapped_buffers: HashMap<GLuint, (MutPtr<GLvoid>, *mut GLvoid)>,
+    pub(super) indices: Rc<RefCell<HashMap<GLuint, Vec<u8>>>>,
+    pub(super) mapped_buffers: BufferMappings,
     /// On iOS, the framebuffer object SDL bound as current for this
     /// context's own view right after it was created. There is no true
     /// "default framebuffer" 0 on iOS the way there is on desktop GL: SDL
@@ -136,20 +150,44 @@ fn storage_gl(env: &mut Environment, receiver: id) -> Option<Box<dyn GLES + '_>>
     Some(ctx.gles_ctx.as_deref_mut()?.make_current(env.window.as_mut()?))
 }
 
+fn create_guest_context(env: &mut Environment, api: u32) -> Option<Box<dyn GLESContext>> {
+    if api != kEAGLRenderingAPIOpenGLES2 || !env.options.native_es2 {
+        return Some(create_gles1_ctx(env));
+    }
+    let result = env.on_parent_stack_in_coroutine(|window, _| {
+        crate::gles::gles1_native::GLES1NativeContext::programmable(window)
+    });
+    match result {
+        Ok(ctx) => Some(ctx),
+        Err(err) => {
+            log!("Native ES2 unavailable: {}", err);
+            None
+        }
+    }
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
+
+@implementation EAGLSharegroup: NSObject
+@end
 
 @implementation EAGLContext: NSObject
 
 + (id)alloc {
     let host_object = Box::new(EAGLContextHostObject {
+        group: nil,
         gles_ctx: None,
+        client_arrays: Default::default(),
+        api: 1,
+        guest_error: 0,
         draw_textures: Default::default(),
         renderbuffer_drawable_bindings: Rc::new(RefCell::new(HashMap::new())),
         fps_counter: None,
         next_frame_due: None,
-        mapped_buffers: HashMap::new(),
+        indices: Default::default(),
+        mapped_buffers: Default::default(),
         drawable_framebuffer: 0,
         diagnostic_present_snapshots: 0,
     });
@@ -186,21 +224,27 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initWithAPI:(EAGLRenderingAPI)api sharegroup:(id)group {
-    if api != kEAGLRenderingAPIOpenGLES1 {
-        log!(
-            "TODO: App requested EAGL initWithAPI:{} sharegroup:{:?}, returning nil as we only support API 1 for now",
-            api,
-            group
-        );
-        return nil;
-    }
-
     if group == nil {
         return msg![env; this initWithAPI:api];
     }
 
+    // The first context determines the API for its entire sharegroup.
+    // Choose a surviving context, even if the creator was released.
+    let Some(member) = env.objc.get_host_object(group)
+        .and_then(|h| h.as_any().downcast_ref::<Sharegroup>())
+        .and_then(|g| g.members.first().copied()) else {
+        release(env, this);
+        return nil;
+    };
+    let parent = env.objc.borrow::<EAGLContextHostObject>(member);
+    if parent.api != api || parent.gles_ctx.is_none() {
+        log!("EAGL refused incompatible sharegroup for API {}", api);
+        release(env, this);
+        return nil;
+    }
+
     let window = env.window.as_mut().expect("OpenGL ES is not supported in headless mode");
-    let prev_context = env.objc.borrow_mut::<EAGLContextHostObject>(group).gles_ctx.as_mut().unwrap();
+    let prev_context = env.objc.borrow_mut::<EAGLContextHostObject>(member).gles_ctx.as_mut().unwrap();
 
     // This is sort of a hack - we set the "current" context, then immediately
     // drop it. Since we know all the code between here and creating the new
@@ -211,12 +255,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     env.window.as_mut().unwrap().set_share_with_current_context(true);
 
-    let mut gles1_ins = create_gles1_ctx(env);
+    let Some(mut gles1_ins) = create_guest_context(env, api) else {
+        env.window.as_mut().unwrap().set_share_with_current_context(false);
+        release(env, this);
+        return nil;
+    };
 
     let window = env.window.as_mut().expect("OpenGL ES is not supported in headless mode");
     let drawable_framebuffer = {
         let mut gles1_ctx = gles1_ins.make_current(window);
-        log!("Driver info: {}", unsafe { gles1_ctx.driver_description() });
+        log!("Driver info: {} (guest API {})", unsafe { gles1_ctx.driver_description() }, api);
         let mut framebuffer: GLint = 0;
         if cfg!(target_os = "ios") {
             unsafe {
@@ -227,32 +275,50 @@ pub const CLASSES: ClassExports = objc_classes! {
     };
 
     let host_object = env.objc.borrow_mut::<EAGLContextHostObject>(this);
+    host_object.api = api;
     host_object.gles_ctx = Some(gles1_ins);
     host_object.drawable_framebuffer = drawable_framebuffer;
     window.note_display("shared-context-created", None);
 
     env.window.as_mut().unwrap().set_share_with_current_context(false);
 
-    env.objc.borrow_mut::<EAGLContextHostObject>(this).draw_textures = env.objc.borrow::<EAGLContextHostObject>(group).draw_textures.clone();
-    env.objc.borrow_mut::<EAGLContextHostObject>(this).renderbuffer_drawable_bindings = env.objc.borrow::<EAGLContextHostObject>(group).renderbuffer_drawable_bindings.clone();
+    env.objc.borrow_mut::<EAGLContextHostObject>(this).indices = env.objc.borrow::<EAGLContextHostObject>(member).indices.clone();
+    let mappings = env.objc.borrow::<EAGLContextHostObject>(member).mapped_buffers.clone();
+    env.objc.borrow_mut::<EAGLContextHostObject>(this).mapped_buffers = mappings;
+    env.objc.borrow_mut::<EAGLContextHostObject>(this).draw_textures = env.objc.borrow::<EAGLContextHostObject>(member).draw_textures.clone();
+    env.objc.borrow_mut::<EAGLContextHostObject>(this).renderbuffer_drawable_bindings = env.objc.borrow::<EAGLContextHostObject>(member).renderbuffer_drawable_bindings.clone();
+    retain(env, group);
+    env.objc.borrow_mut::<Sharegroup>(group).members.push(this);
+    env.objc.borrow_mut::<EAGLContextHostObject>(this).group = group;
     this
 }
 
 - (id)initWithAPI:(EAGLRenderingAPI)api {
-    if api != kEAGLRenderingAPIOpenGLES1 {
+    #[cfg(windows)]
+    let probe = api == kEAGLRenderingAPIOpenGLES2 && env.options.test_es2
+        && matches!(env.options.gles1_implementation, Some(crate::gles::GLESImplementation::GLES1OnGL2));
+    #[cfg(not(windows))]
+    let probe = false;
+    let native = api == kEAGLRenderingAPIOpenGLES2 && env.options.native_es2;
+    if api != kEAGLRenderingAPIOpenGLES1 && !probe && !native {
         log!(
-            "TODO: App requested EAGL initWithAPI:{}, returning nil as we only support API 1 for now",
+            "Unavailable EAGL API {}, returning nil",
             api
         );
+        release(env, this);
         return nil;
     }
 
-    let mut gles1_ins = create_gles1_ctx(env);
+    let Some(mut gles1_ins) = create_guest_context(env, api) else {
+        env.window.as_mut().unwrap().set_share_with_current_context(false);
+        release(env, this);
+        return nil;
+    };
 
     let window = env.window.as_mut().expect("OpenGL ES is not supported in headless mode");
     let drawable_framebuffer = {
         let mut gles1_ctx = gles1_ins.make_current(window);
-        log!("Driver info: {}", unsafe { gles1_ctx.driver_description() });
+        log!("Driver info: {} (guest API {})", unsafe { gles1_ctx.driver_description() }, api);
         let mut framebuffer: GLint = 0;
         if cfg!(target_os = "ios") {
             unsafe {
@@ -262,29 +328,37 @@ pub const CLASSES: ClassExports = objc_classes! {
         framebuffer as GLuint
     };
 
+    window.note_display("context-created", None);
+    let class = env.objc.get_known_class("EAGLSharegroup", &mut env.mem);
+    let group = env.objc.alloc_object(class, Box::new(Sharegroup { members: vec![this] }), &mut env.mem);
     let host_object = env.objc.borrow_mut::<EAGLContextHostObject>(this);
+    host_object.api = api;
     host_object.gles_ctx = Some(gles1_ins);
     host_object.drawable_framebuffer = drawable_framebuffer;
-    window.note_display("context-created", None);
+    host_object.group = group;
 
     this
 }
 
 - (EAGLRenderingAPI)API {
-    // TODO: support later API versions
-    kEAGLRenderingAPIOpenGLES1
+    env.objc.borrow::<EAGLContextHostObject>(this).api
 }
 
 - (id)sharegroup {
-    // We use object itself as the sharegroup.
-    // Check initWithAPI:sharegroup: for more info
-    this
+    env.objc.borrow::<EAGLContextHostObject>(this).group
 }
 
 - (())dealloc {
+    let group = env.objc.borrow::<EAGLContextHostObject>(this).group;
+    if group != nil {
+        env.objc.borrow_mut::<Sharegroup>(group).members.retain(|&ctx| ctx != this);
+        release(env, group);
+    }
     let host_obj = env.objc.borrow_mut::<EAGLContextHostObject>(this);
-    for &(guest_buf, _host_buf) in host_obj.mapped_buffers.values() {
-        env.mem.free(guest_buf);
+    if Rc::strong_count(&host_obj.mapped_buffers) == 1 {
+        for (_, (guest, _)) in host_obj.mapped_buffers.borrow_mut().drain() {
+            env.mem.free(guest);
+        }
     }
     if Rc::strong_count(&host_obj.renderbuffer_drawable_bindings) == 1 {
         let bindings = std::mem::take(&mut host_obj.renderbuffer_drawable_bindings);
@@ -391,6 +465,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         crate::frameworks::core_animation::ca_layer::set_launch_storage(env, old_drawable, None);
         release(env, old_drawable);
     }
+    let native = env.options.native_es2 && env.objc.borrow::<EAGLContextHostObject>(this).api == 2;
+    crate::frameworks::core_animation::ca_layer::set_es2_compositor(env, drawable, native);
     crate::frameworks::core_animation::ca_layer::set_launch_storage(env, drawable, Some((width, height)));
 
     true
@@ -434,7 +510,8 @@ pub const CLASSES: ClassExports = objc_classes! {
             crate::frameworks::core_animation::ca_eagl_layer::audit_layers(env,frame);
         }
     }
-    let fullscreen_layer = find_fullscreen_eagl_layer(env);
+    let native_shader = env.options.native_es2 && env.objc.borrow::<EAGLContextHostObject>(this).api == 2;
+
 
     // Unclear from documentation if this method requires the context to be
     // current, but it would be weird if it didn't?
@@ -447,7 +524,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         renderbuffer as _
     };
 
-    if let Some((reason, snapshot)) = diagnostic_snapshot {
+    // Avoid ES1 matrix, texture environment and client array queries on ES2.
+    if let Some((reason, snapshot)) = diagnostic_snapshot.filter(|_| !native_shader) {
         let (render_width, render_height) = unsafe { get_renderbuffer_size(gles.as_mut()) };
         let viewport: [GLint; 4] = unsafe { get_ints(gles.as_mut(), gles11::VIEWPORT) };
         let scissor: [GLint; 4] = unsafe { get_ints(gles.as_mut(), gles11::SCISSOR_BOX) };
@@ -550,6 +628,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         return false;
     };
 
+    // A layer can be used by successive contexts. The layer being
+    // presented determines the path even after switching current contexts.
+    if env.options.native_es2 {
+        crate::frameworks::core_animation::ca_layer::set_es2_compositor(env, drawable, native_shader);
+    }
+    let fullscreen_layer = find_fullscreen_eagl_layer(env);
     // We're presenting to the opaque CAEAGLLayer that covers the screen.
     // We can use the fast path where we skip composition and present directly.
     if env.options.display_trace {
@@ -883,6 +967,8 @@ unsafe fn present_renderbuffer(env: &mut Environment, _context: id) {
         ],
     );
 
+    #[cfg(windows)]
+    let programmable = env.options.test_es2 && env.objc.borrow::<EAGLContextHostObject>(current_context).api == 2;
     let gles_ctx = super::get_thread_context(
         &mut env.framework_state.opengles,
         &mut env.objc,
@@ -1116,21 +1202,33 @@ unsafe fn present_renderbuffer(env: &mut Environment, _context: id) {
     }
 
     // Draw the quad
-    present_frame(
-        gles,
-        viewport,
-        rotation_matrix,
-        virtual_cursor_visible_at,
-        home_button,
-        Some(&TextureCoordinates::normalized(
-            render_width as _,
-            render_height as _,
-            texture_width,
-            texture_height,
-            current_rotation,
-        )),
-    );
+    let mut draw_quad = || {
+        present_frame(
+            gles,
+            viewport,
+            rotation_matrix,
+            virtual_cursor_visible_at,
+            home_button,
+            Some(&TextureCoordinates::normalized(
+                render_width as _,
+                render_height as _,
+                texture_width,
+                texture_height,
+                current_rotation,
+            )),
+        );
+    };
+    #[cfg(windows)]
+    if programmable {
+        super::gles_guest::probe::with_fixed_quad(draw_quad);
+    } else {
+        draw_quad();
+    }
+    #[cfg(not(windows))]
+    draw_quad();
 
+    #[cfg(windows)]
+    if env.options.display_trace && env.options.test_es2 { super::trace_window_pair(gles, viewport, true); }
     #[cfg(all(test,windows))]
     phase1_gl::sample(gles, viewport);
     gles.ColorMask(mask[0], mask[1], mask[2], mask[3]);
@@ -1380,14 +1478,15 @@ fn phase4_readback_restores_guest_packing_and_framebuffer() {
 mod phase1_gl;
 
 // Shared texture metadata is independent of the framebuffer and viewport.
-#[derive(Default,Clone,Copy)]
+#[derive(Default)]
 pub(super) struct DrawTexture {
+    pub pvrtc: HashMap<(GLenum, GLint), (GLenum, GLsizei, GLsizei)>,
     pub size: [GLsizei;2],
     pub crop: [GLint;4],
 }
 
 impl DrawTexture {
-    fn coords(self) -> [f32;8] {
+    fn coords(&self) -> [f32;8] {
         let [x,y,w,h]=self.crop.map(|v|v as f32);
         let [tw,th]=self.size.map(|v|v.max(1) as f32);
         [x/tw,y/th,(x+w)/tw,y/th,x/tw,(y+h)/th,(x+w)/tw,(y+h)/th]
@@ -1397,7 +1496,7 @@ impl DrawTexture {
 #[test]
 fn draw_texture_negative_crop_and_default() {
     assert_eq!(DrawTexture::default().coords(), [0.;8]);
-    let t=DrawTexture{size:[128,64],crop:[32,64,64,-32]};
+    let t=DrawTexture{size:[128,64],crop:[32,64,64,-32],..Default::default()};
     assert_eq!(t.coords(),[0.25,1.,0.75,1.,0.25,0.5,0.75,0.5]);
 }
 
@@ -1441,7 +1540,7 @@ pub(super) unsafe fn draw_texture(g:&mut dyn GLES, textures:&HashMap<GLuint,Draw
         let on=get_bool(g,TEXTURE_COORD_ARRAY);
         let saved=if g.IsEnabled(TEXTURE_2D)!=FALSE {
             let t=get_int(g,TEXTURE_BINDING_2D) as GLuint;
-            let coords=Box::new(textures.get(&t).copied().unwrap_or_default().coords());
+            let coords=Box::new(textures.get(&t).map(DrawTexture::coords).unwrap_or_default());
             let old=(get_int(g,TEXTURE_COORD_ARRAY_BUFFER_BINDING),get_int(g,TEXTURE_COORD_ARRAY_SIZE),
                 get_int(g,TEXTURE_COORD_ARRAY_TYPE),get_int(g,TEXTURE_COORD_ARRAY_STRIDE),
                 get_ptr(g,TEXTURE_COORD_ARRAY_POINTER),get_floats::<16>(g,TEXTURE_MATRIX),coords);

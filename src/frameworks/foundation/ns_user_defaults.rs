@@ -29,6 +29,9 @@ use std::collections::HashMap;
 pub struct State {
     /// `NSUserDefaults*`
     standard_defaults: Option<id>,
+    // Non-owning. Live defaults in this sandbox share one application
+    // dictionary, so a later synchronize cannot erase another writer's keys.
+    live_domains: HashMap<id, id>,
 }
 impl State {
     fn get(env: &mut Environment) -> &mut State {
@@ -162,6 +165,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 // TODO: plist methods etc
 
 - (id)init {
+    if State::get(env).live_domains.contains_key(&this) {
+        return this;
+    }
     // First, init globals
     // TODO: init globals once per app run
     // TODO: Are there other default keys we need to set?
@@ -173,6 +179,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     env.objc.borrow_mut::<NSUserDefaultsHostObject>(this).global_domain_dict = dict;
 
+    if let Some(shared) = State::get(env).live_domains.values().next().copied() {
+        let dict = crate::objc::retain(env, shared);
+        if env.options.display_trace && dict != nil { log_once!("reach33 second defaults instance"); }
+        env.objc.borrow_mut::<NSUserDefaultsHostObject>(this).app_domain_dict = dict;
+        State::get(env).live_domains.insert(this, dict);
+        return this;
+    }
     // Now, load from disk and init app's own preferences.
     let plist_file_name = format!("{}.plist", env.bundle.bundle_identifier());
     let plist_file_path_buf = env.fs.home_directory()
@@ -211,12 +224,26 @@ pub const CLASSES: ClassExports = objc_classes! {
     } else {
         msg![env; dict mutableCopy]
     };
+    // Plist loading can yield. Another initializer may have finished first.
+    let dict = if let Some(shared) = State::get(env).live_domains.values().next().copied() {
+        let shared = crate::objc::retain(env, shared);
+        release(env, dict);
+        shared
+    } else {
+        dict
+    };
     env.objc.borrow_mut::<NSUserDefaultsHostObject>(this).app_domain_dict = dict;
-
+    State::get(env).live_domains.insert(this, dict);
     this
 }
 
+// iOS has only the current user. Never interpret the argument as a path.
+- (id)initWithUser:(id)_user {
+    msg![env; this init]
+}
+
 - (())dealloc {
+    State::get(env).live_domains.remove(&this);
     let app_domain_dict = env.objc.borrow::<NSUserDefaultsHostObject>(this).app_domain_dict;
     release(env, app_domain_dict);
     let global_domain_dict = env.objc.borrow::<NSUserDefaultsHostObject>(this).global_domain_dict;
@@ -300,6 +327,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     assert!(domain != nil && domain_name != nil);
     let name = to_rust_string(env, domain_name).into_owned();
     assert!(name != "NSGlobalDomain");
+    if !env.bundle.bundle_path().as_str().is_empty() && name == env.bundle.bundle_identifier() {
+        let app = env.objc.borrow::<NSUserDefaultsHostObject>(this).app_domain_dict;
+        () = msg![env; app setDictionary:domain];
+        post_did_change_notification(env, this);
+        return;
+    }
     let mutable: id = msg![env; domain mutableCopy];
     let previous = env
         .objc
@@ -315,6 +348,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())removePersistentDomainForName:(id)domain_name { // NSString *
     assert!(domain_name != nil);
     let name = to_rust_string(env, domain_name).into_owned();
+    if !env.bundle.bundle_path().as_str().is_empty() && name == env.bundle.bundle_identifier() {
+        let app = env.objc.borrow::<NSUserDefaultsHostObject>(this).app_domain_dict;
+        () = msg![env; app removeAllObjects];
+        post_did_change_notification(env, this);
+        return;
+    }
     if let Some(previous) = env
         .objc
         .borrow_mut::<NSUserDefaultsHostObject>(this)

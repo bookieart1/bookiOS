@@ -254,7 +254,7 @@ impl Bundle {
     pub fn minimum_os_version(&self) -> Option<&str> {
         self.plist
             .get("MinimumOSVersion")
-            .map(|v| v.as_string().unwrap())
+            .and_then(Value::as_string)
     }
 
     /// Minimum OS version when the metadata field is a string.
@@ -263,22 +263,15 @@ impl Bundle {
     }
 
     pub fn required_device_capabilities(&self) -> Vec<&str> {
-        self.plist
-            .get("UIRequiredDeviceCapabilities")
-            .map(|v| {
-                if let Some(dict) = v.as_dictionary() {
-                    // TODO: support undesired capabilities
-                    assert!(dict.values().all(|x| x.as_boolean().unwrap()));
-                    dict.keys().map(|o| o.as_str()).collect()
-                } else {
-                    v.as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|o| o.as_string().unwrap())
-                        .collect()
-                }
-            })
-            .unwrap_or_default()
+        match self.plist.get("UIRequiredDeviceCapabilities") {
+            // False prohibits a capability. It must not appear in the
+            // positive requirements or trigger a warning for missing ES2.
+            Some(Value::Dictionary(dict)) => dict.iter()
+                .filter_map(|(name, value)| (value.as_boolean() == Some(true)).then_some(name.as_str()))
+                .collect(),
+            Some(Value::Array(items)) => items.iter().filter_map(Value::as_string).collect(),
+            _ => Vec::new(),
+        }
     }
 
     pub fn executable_path(&self) -> GuestPathBuf {
@@ -287,17 +280,37 @@ impl Bundle {
             .join(self.plist["CFBundleExecutable"].as_string().unwrap())
     }
 
-    pub fn launch_image_path(&self) -> GuestPathBuf {
-        if let Some(base_name) = self.plist.get("UILaunchImageFile") {
-            let name = base_name.as_string().unwrap();
-            if std::path::Path::new(name).extension().is_some() {
-                self.path.join(name)
-            } else {
-                self.path.join(format!("{name}.png"))
+    /// Legacy 1x resources. Orientation suffixes describe iPad interfaces,
+    /// whose landscape direction is opposite the physical device direction.
+    pub fn launch_images(&self, family: DeviceFamily, direction: crate::window::DeviceOrientation)
+        -> Vec<(GuestPathBuf, bool)>
+    {
+        use crate::window::DeviceOrientation::*;
+        let tablet = family == DeviceFamily::iPad;
+        let device = if tablet { "~ipad" } else { "~iphone" };
+        let name = self.plist.get(&format!("UILaunchImageFile{device}"))
+            .and_then(Value::as_string)
+            .or_else(|| self.plist.get("UILaunchImageFile").and_then(Value::as_string))
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Default");
+        let (base, ext) = name.rsplit_once('.').filter(|(_, ext)| !ext.contains('/'))
+            .unwrap_or((name, "png"));
+        let mut images = Vec::new();
+        let mut add = |suffix: &str| {
+            for tag in [device, ""] {
+                images.push((self.path.join(format!("{base}{suffix}{tag}.{ext}")), !suffix.is_empty()));
             }
-        } else {
-            self.path.join("Default.png") // not guaranteed to exist!
+        };
+        if tablet {
+            match direction {
+                LandscapeLeft => { add("-LandscapeRight"); add("-Landscape"); }
+                LandscapeRight => { add("-LandscapeLeft"); add("-Landscape"); }
+                PortraitUpsideDown => { add("-PortraitUpsideDown"); add("-Portrait"); }
+                Portrait => add("-Portrait"),
+            }
         }
+        add("");
+        images
     }
 
     pub fn status_bar_hidden(&self) -> bool {
@@ -571,18 +584,18 @@ impl Bundle {
         self.orientation_list(family)
             .map(|v| {
                 v.iter()
-                    .map(|o| o.as_string().unwrap())
+                    .filter_map(Value::as_string)
                     .collect()
             })
             .unwrap_or_else(|| {
                 if let Some(v) = self
                     .plist
-                    .get("UIInterfaceOrientation") {
-                    let str = v.as_string().unwrap();
+                    .get("UIInterfaceOrientation").and_then(Value::as_string) {
+                    let str = v;
                     if str.contains(',') {
                         log!("UIInterfaceOrientation is a comma separated list of strings ({}), splitting!", str);
                     }
-                    str.split(',').collect()
+                    str.split(',').map(str::trim).collect()
                 } else {
                     vec!["UIInterfaceOrientationPortrait"]
                 }
@@ -590,23 +603,22 @@ impl Bundle {
     }
 
     pub fn device_family_array(&self) -> Vec<DeviceFamily> {
-        self.plist
-            .get("UIDeviceFamily")
-            .map(|v| {
-                v.as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|o| {
-                        DeviceFamily::try_from(match o {
-                            Value::Integer(i) => i.as_unsigned().unwrap(),
-                            Value::String(s) => s.parse().unwrap(),
-                            _ => unreachable!(),
-                        })
-                        .unwrap()
-                    })
-                    .collect()
-            })
-            .unwrap_or_else(|| vec![DeviceFamily::iPhone])
+        let Some(value) = self.plist.get("UIDeviceFamily") else {
+            return vec![DeviceFamily::iPhone];
+        };
+        let mut families = Vec::new();
+        let items = value.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(value));
+        for item in items {
+            let number = match item {
+                Value::Integer(i) => i.as_unsigned(),
+                Value::String(s) => s.trim().parse().ok(),
+                _ => None,
+            };
+            if let Some(family) = number.and_then(|n| DeviceFamily::try_from(n).ok()) {
+                if !families.contains(&family) { families.push(family); }
+            }
+        }
+        families
     }
 }
 
@@ -678,12 +690,47 @@ mod tests {
     }
 
     #[test]
+    fn phase33_family_and_capability_variants() {
+        let mut app = Bundle::new_fake_bundle();
+        app.plist.insert("UIDeviceFamily".into(), Value::Integer(2.into()));
+        assert_eq!(app.device_family_array(), [DeviceFamily::iPad]);
+        app.plist.insert("UIDeviceFamily".into(), Value::Array(vec![
+            Value::String("2".into()), Value::Integer(2.into()), Value::Integer(3.into()),
+            Value::Integer(1.into()), Value::Boolean(false)]));
+        assert_eq!(app.device_family_array(), [DeviceFamily::iPad, DeviceFamily::iPhone]);
+        app.plist.insert("UIDeviceFamily".into(), Value::Integer(3.into()));
+        assert!(app.device_family_array().is_empty());
+        let mut caps = Dictionary::new();
+        caps.insert("opengles-2".into(), Value::Boolean(false));
+        caps.insert("armv7".into(), Value::Boolean(true));
+        app.plist.insert("UIRequiredDeviceCapabilities".into(), Value::Dictionary(caps));
+        assert_eq!(app.required_device_capabilities(), ["armv7"]);
+    }
+
+    #[test]
+    fn phase33_launch_device_resources() {
+        use crate::window::DeviceOrientation::*;
+        let mut app = Bundle::new_fake_bundle();
+        app.plist.insert("UILaunchImageFile~ipad".into(), Value::String("UI/Start".into()));
+        let tablet = app.launch_images(DeviceFamily::iPad, LandscapeLeft);
+        for (i, name) in ["-LandscapeRight~ipad", "-LandscapeRight", "-Landscape~ipad",
+                          "-Landscape", "~ipad", ""].iter().enumerate() {
+            assert_eq!(tablet[i].0.as_str(), app.path.join(format!("UI/Start{name}.png")).as_str());
+            assert_eq!(tablet[i].1, i < 4);
+        }
+        let phone = app.launch_images(DeviceFamily::iPhone, LandscapeLeft);
+        assert_eq!(phone.len(), 2);
+        assert!(phone[0].0.as_str().ends_with("Default~iphone.png"));
+        assert!(!phone[0].1);
+    }
+
+    #[test]
     fn phase23_launch_image_respects_extensions() {
         let mut app = super::Bundle::new_fake_bundle();
         for (value, path) in [("Default.jpg", "Default.jpg"), ("Default.png", "Default.png"),
                               ("Opening", "Opening.png"), ("UI/Intro.PNG", "UI/Intro.PNG")] {
             app.plist.insert("UILaunchImageFile".into(), plist::Value::String(value.into()));
-            assert_eq!(app.launch_image_path().as_str(), app.path.join(path).as_str());
+            assert_eq!(app.launch_images(DeviceFamily::iPhone, crate::window::DeviceOrientation::Portrait).last().unwrap().0.as_str(), app.path.join(path).as_str());
         }
     }
 

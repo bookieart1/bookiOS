@@ -64,6 +64,27 @@ fn semaphore_wait(env: &mut Environment, semaphore: semaphore_t) -> kern_return_
     result
 }
 
+// mach_timespec_t is two adjacent 32-bit words on the guest ARM ABI.
+// The interval is relative and zero requests a nonblocking acquisition.
+fn semaphore_timedwait(env: &mut Environment, sem: semaphore_t, seconds: u32, nanos: i32) -> kern_return_t {
+    use std::time::{Duration, Instant};
+    const INVALID_ARGUMENT: i32 = 4;
+    const INVALID_VALUE: i32 = 18;
+    const TIMED_OUT: i32 = 49;
+    let Some(handle) = env.libc_state.semaphore.open_semaphores.get(&sem).cloned() else {
+        return INVALID_ARGUMENT;
+    };
+    if !(0..1_000_000_000).contains(&nanos) { return INVALID_VALUE; }
+    if env.sem_decrement(sem, false) { return KERN_SUCCESS; }
+    let interval = Duration::new(seconds.into(), nanos as u32);
+    if interval.is_zero() { return TIMED_OUT; }
+    let thread = env.current_thread;
+    handle.borrow_mut().waiting.insert(thread);
+    env.yield_thread(crate::environment::ThreadBlock::Semaphore(sem, Some(Instant::now() + interval)));
+    let expired = handle.borrow_mut().waiting.remove(&thread);
+    if expired { TIMED_OUT } else { KERN_SUCCESS }
+}
+
 fn semaphore_destroy(env: &mut Environment, task: task_t, semaphore: semaphore_t) -> kern_return_t {
     assert_eq!(task, MACH_TASK_SELF);
 
@@ -78,5 +99,6 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(semaphore_create(_, _, _, _)),
     export_c_func!(semaphore_signal(_)),
     export_c_func!(semaphore_wait(_)),
+    export_c_func!(semaphore_timedwait(_, _, _)),
     export_c_func!(semaphore_destroy(_, _)),
 ];

@@ -361,6 +361,7 @@ pub struct Mem {
     /// Diagnostic copies only; never consulted to allow or reject memory
     /// access.
     pub(crate) object_history: Option<Box<object_history::ObjectHistory>>,
+    pub(crate) cf_version_read_probe: Option<u32>,
     diagnostic_watch_addresses: [u32; 8],
     diagnostic_watch_count: usize,
     diagnostic_guest_writes: [DiagnosticGuestWrite; DIAGNOSTIC_GUEST_WRITES],
@@ -412,6 +413,7 @@ impl Mem {
             direct_blocks: Default::default(),
             zero_memory_on_free: true,
             object_history: None,
+            cf_version_read_probe: None,
             diagnostic_watch_addresses: [0; 8],
             diagnostic_watch_count: 0,
             diagnostic_guest_writes: [DiagnosticGuestWrite::default(); DIAGNOSTIC_GUEST_WRITES],

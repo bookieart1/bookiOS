@@ -74,6 +74,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 // No background execution service is provided. Return the same invalid
 // token as the exported UIBackgroundTaskInvalid, without retaining the block.
+- (())sendEvent:(id)event {
+    crate::frameworks::uikit::ui_touch::send_to_windows(env, event);
+}
+
 - (u32)beginBackgroundTaskWithExpirationHandler:(id)_handler {
     u32::MAX
 }
@@ -811,6 +815,7 @@ const UIApplicationStatusBarFrameUserInfoKey: &str = "UIApplicationStatusBarFram
 pub const UITrackingRunLoopMode: &str = "UITrackingRunLoopMode";
 
 pub const CONSTANTS: ConstantExports = &[
+    ("_UIApplicationSignificantTimeChangeNotification", HostConstant::NSString("UIApplicationSignificantTimeChangeNotification")),
     ("_UITrackingRunLoopMode", HostConstant::NSString(UITrackingRunLoopMode)),
     (
         "_UIBackgroundTaskInvalid",

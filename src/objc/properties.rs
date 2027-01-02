@@ -288,6 +288,20 @@ pub(super) fn object_setInstanceVariable(
     ivar_handle
 }
 
+// Runtime handles point to compiler metadata. Resolve the offset cell on
+// each access so inherited and non-fragile offsets match compiled access.
+fn object_slot(env: &mut Environment, obj: id, ivar: ConstPtr<ivar_t>) -> Option<MutPtr<GuestUSize>> {
+    if obj == nil || ivar.is_null() { return None; }
+    let cell = env.mem.read(ivar).offset;
+    if cell.is_null() { return None; }
+    obj.to_bits().checked_add(env.mem.read(cell)).map(MutPtr::from_bits)
+}
+
+pub(super) fn object_getIvar(env: &mut Environment, obj: id, ivar: ConstPtr<ivar_t>) -> id {
+    let Some(slot) = object_slot(env, obj, ivar) else { return nil };
+    id::from_bits(env.mem.read(slot))
+}
+
 /// Sets an object-valued instance variable using the stable runtime `Ivar`
 /// handle returned by `class_getInstanceVariable`. The historical runtime API
 /// is a direct pointer-sized store; ownership policy remains the responsibility
@@ -298,17 +312,9 @@ pub(super) fn object_setIvar(
     ivar: ConstPtr<ivar_t>,
     value: id,
 ) {
-    if obj == nil || ivar.is_null() {
-        return;
+    if let Some(slot) = object_slot(env, obj, ivar) {
+        env.mem.write(slot, value.to_bits());
     }
-
-    let offset_ptr = env.mem.read(ivar).offset;
-    if offset_ptr.is_null() {
-        return;
-    }
-    let offset = env.mem.read(offset_ptr);
-    let destination = MutPtr::<GuestUSize>::from_bits(obj.to_bits() + offset);
-    env.mem.write(destination, value.to_bits());
 }
 
 /// Returns the compiler-provided Objective-C type encoding for an ivar runtime

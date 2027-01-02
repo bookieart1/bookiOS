@@ -1582,6 +1582,43 @@ func layOutLabels(
 
 // MARK: - Views
 
+private struct PickerErrorNotice: View {
+    let message: String
+    let dismiss: () -> Void
+    @AccessibilityFocusState private var focused: Bool
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.45).ignoresSafeArea()
+            VStack(spacing: 16) {
+                Text(message.hasPrefix("Display test ") ? "Display Test" : "The Game Stopped")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityFocused($focused)
+                ScrollView {
+                    Text(message)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 280)
+                Button("OK", role: .cancel, action: dismiss)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(20)
+            .frame(maxWidth: 360)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
+            .padding(20)
+        }
+        .accessibilityAction(.escape) { dismiss() }
+        .onAppear {
+            focused = true
+            SceneTrace.shared.record("picker-inline-notice")
+        }
+    }
+}
+
 struct PickerView: View {
     @ObservedObject var model: PickerModel
 
@@ -1701,10 +1738,16 @@ struct PickerView: View {
             }) {
                 SettingsView(model: model)
             }
-            .alert((model.input.startError ?? "").hasPrefix("Display test ") ? "Display Test" : "The Game Stopped", isPresented: $model.showingStartError) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(model.input.startError ?? "")
+            // Present launch errors inside the portrait picker. A second
+            // presented controller can inherit the outgoing game's rotation.
+            .disabled(model.showingStartError)
+            .accessibilityHidden(model.showingStartError)
+            .overlay {
+                if model.showingStartError, let message = model.input.startError {
+                    PickerErrorNotice(message: message) {
+                        model.showingStartError = false
+                    }
+                }
             }
     }
 

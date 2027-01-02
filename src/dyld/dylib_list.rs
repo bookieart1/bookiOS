@@ -24,6 +24,7 @@ pub const DYLIB_LIST: &[&super::HostDylib] = &[
     &frameworks::core_graphics::DYLIB,
     &frameworks::core_bluetooth::DYLIB,
     &frameworks::core_location::DYLIB,
+    &frameworks::core_media::DYLIB,
     &frameworks::core_motion::DYLIB,
     &frameworks::core_telephony::DYLIB,
     &frameworks::foundation::DYLIB,

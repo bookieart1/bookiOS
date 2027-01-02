@@ -46,6 +46,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 /// and present it directly from the app's context. This function is used to
 /// determine when that will happen.
 pub fn find_fullscreen_eagl_layer(env: &mut Environment) -> id {
+    // The native ES2 context cannot run the ES1 direct window quad.
+    // Both compositor and presenter must agree on the same fallback.
     if env.options.force_composition {
         return nil;
     }
@@ -78,7 +80,12 @@ pub fn find_fullscreen_eagl_layer(env: &mut Environment) -> id {
         // This is stricter than it should be. In theory we should accumulate
         // the transforms and handle different anchor points etc, but real apps
         // probably only use this common case.
-        if layer_host_obj.bounds.size != screen_bounds.size
+        // Fullscreen model geometry can be the destination of an animation.
+        // Composition must sample it and dispatch completion before we can
+        // bypass the layer tree. This also applies to animated ancestors.
+        if !layer_host_obj.animations.is_empty()
+            || !layer_host_obj.anonymous_animations.is_empty()
+            || layer_host_obj.bounds.size != screen_bounds.size
             || layer_host_obj.bounds.origin != (CGPoint { x: 0.0, y: 0.0 })
             || layer_host_obj.anchor_point != (CGPoint { x: 0.5, y: 0.5 })
             || layer_host_obj.position
@@ -107,7 +114,8 @@ pub fn find_fullscreen_eagl_layer(env: &mut Environment) -> id {
         }
     }
 
-    if !env.objc.borrow::<CALayerHostObject>(layer).opaque {
+    let surface = env.objc.borrow::<CALayerHostObject>(layer);
+    if !surface.opaque || surface.needs_es2_compositor {
         return nil;
     }
 

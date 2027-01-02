@@ -59,7 +59,7 @@ pub struct AudioComponentInstanceHostObject {
     pub mixer_input_stream_formats: Vec<Option<AudioStreamBasicDescription>>,
     pub mixer_callbacks: Vec<Option<AURenderCallbackStruct>>,
     pub mixer_fraction: Vec<f64>,
-    pub mixer_parameters: Vec<[f32; 5]>,
+    pub mixer_parameters: Vec<[f32; 6]>,
     pub volume: f32,
     pub render_callback: Option<AURenderCallbackStruct>,
     pub render_notifies: Vec<AURenderCallbackStruct>,
@@ -101,7 +101,7 @@ impl Default for AudioComponentInstanceHostObject {
             mixer_input_stream_formats: vec![None],
             mixer_callbacks: vec![None],
             mixer_fraction: vec![0.0],
-            mixer_parameters: vec![[0., 0., 1., 0., 1.]],
+            mixer_parameters: vec![[0., 0., 1., 0., 1., 1.]],
             volume: 1.,
             render_callback: None,
             render_notifies: Vec::new(),
@@ -130,7 +130,7 @@ pub struct OpaqueAudioComponent {
 }
 unsafe impl SafeRead for OpaqueAudioComponent {}
 
-type AudioComponent = MutPtr<OpaqueAudioComponent>;
+pub(super) type AudioComponent = MutPtr<OpaqueAudioComponent>;
 
 pub type AURenderCallback = GuestFunction;
 
@@ -143,16 +143,17 @@ unsafe impl SafeRead for OpaqueAudioComponentInstance {}
 pub type AudioComponentInstance = MutPtr<OpaqueAudioComponentInstance>;
 
 #[repr(C, packed)]
-struct AudioComponentDescription {
-    component_type: u32,
-    component_sub_type: u32,
-    component_manufacturer: u32,
-    component_flags: u32,
-    component_flags_mask: u32,
+#[derive(Clone,Copy)]
+pub(super) struct AudioComponentDescription {
+    pub(super) component_type: u32,
+    pub(super) component_sub_type: u32,
+    pub(super) component_manufacturer: u32,
+    pub(super) component_flags: u32,
+    pub(super) component_flags_mask: u32,
 }
 unsafe impl SafeRead for AudioComponentDescription {}
 
-fn AudioComponentFindNext(
+pub(super) fn AudioComponentFindNext(
     env: &mut Environment,
     in_component: AudioComponent,
     in_desc: ConstPtr<AudioComponentDescription>,
@@ -212,7 +213,7 @@ fn AudioComponentFindNext(
     out_component
 }
 
-fn AudioComponentInstanceNew(
+pub(super) fn AudioComponentInstanceNew(
     env: &mut Environment,
     in_component: AudioComponent,
     out_instance: MutPtr<AudioComponentInstance>,
@@ -251,21 +252,37 @@ fn AudioComponentInstanceNew(
     result
 }
 
-fn AudioComponentInstanceDispose(
+pub(super) fn AudioComponentInstanceDispose(
     env: &mut Environment,
     in_instance: AudioComponentInstance,
 ) -> OSStatus {
-    let result = if in_instance.is_null()
-        || State::get(&mut env.framework_state)
-            .audio_component_instances
-            .remove(&in_instance)
-            .is_none()
-    {
-        paramErr
-    } else {
-        env.mem.free(in_instance.cast());
-        0
-    };
+    if super::audio_graph::owns(env, in_instance) {
+        return super::audio_unit::CANNOT_DO_IN_CURRENT_CONTEXT;
+    }
+    dispose_owned_unit(env, in_instance)
+}
+
+pub(super) fn dispose_owned_unit(
+    env: &mut Environment,
+    in_instance: AudioComponentInstance,
+) -> OSStatus {
+    let Some(host) = State::get(&mut env.framework_state).audio_component_instances.get(&in_instance)
+        else { return paramErr };
+    let output = host.kind == AudioComponentKind::Output;
+    if super::audio_unit::rendering(env, in_instance) {
+        return super::audio_unit::CANNOT_DO_IN_CURRENT_CONTEXT;
+    }
+    if output {
+        // A never-initialized or already uninitialized unit has no registration.
+        let _ = super::audio_unit::AudioUnitUninitialize(env, in_instance);
+    }
+    let units = &mut State::get(&mut env.framework_state).audio_component_instances;
+    units.remove(&in_instance);
+    for host in units.values_mut() {
+        if host.connected_source == Some(in_instance) { host.connected_source = None; }
+    }
+    env.mem.free(in_instance.cast());
+    let result = 0;
     log_dbg!(
         "AudioComponentInstanceDispose({:?}) -> {:?}",
         in_instance,
@@ -279,3 +296,23 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(AudioComponentInstanceNew(_, _)),
     export_c_func!(AudioComponentInstanceDispose(_)),
 ];
+
+#[test]
+fn phase33_dispose_detaches_mixer_and_respects_render_lifetime() {
+    let env = &mut Environment::new_fake_for_test_with_thread();
+    let input = env.mem.alloc(4).cast();
+    let out = env.mem.alloc(4).cast();
+    let units = &mut State::get(&mut env.framework_state).audio_component_instances;
+    units.insert(input, AudioComponentInstanceHostObject {
+        kind: AudioComponentKind::Mixer3D, ..Default::default()
+    });
+    units.insert(out, AudioComponentInstanceHostObject {
+        connected_source: Some(input), is_running_handler: true, ..Default::default()
+    });
+    assert_eq!(AudioComponentInstanceDispose(env, input), -10863);
+    assert_eq!(AudioComponentInstanceDispose(env, out), -10863);
+    State::get(&mut env.framework_state).audio_component_instances.get_mut(&out).unwrap().is_running_handler = false;
+    assert_eq!(AudioComponentInstanceDispose(env, input), 0);
+    assert!(State::get(&mut env.framework_state).audio_component_instances[&out].connected_source.is_none());
+    assert_eq!(AudioComponentInstanceDispose(env, out), 0);
+}

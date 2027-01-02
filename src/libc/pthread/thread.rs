@@ -73,6 +73,7 @@ struct ThreadHostObject {
     attr: pthread_attr_t,
     cancel_state: i32,
     cancel_type: i32,
+    name: Vec<u8>,
     cancel_pending: bool,
 }
 
@@ -286,7 +287,7 @@ pub fn pthread_create(
             attr,
             cancel_state: PTHREAD_CANCEL_ENABLE,
             cancel_type: PTHREAD_CANCEL_DEFERRED,
-            cancel_pending: false,
+            cancel_pending: false, name: Vec::new(),
         },
     );
 
@@ -332,7 +333,7 @@ pub fn pthread_for_thread_id(env: &mut Environment, thread_id: ThreadId) -> Opti
                 attr: DEFAULT_ATTR,
                 cancel_state: PTHREAD_CANCEL_ENABLE,
                 cancel_type: PTHREAD_CANCEL_DEFERRED,
-                cancel_pending: false,
+                cancel_pending: false, name: Vec::new(),
             },
         );
         log_dbg!(
@@ -351,6 +352,30 @@ pub fn pthread_for_thread_id(env: &mut Environment, thread_id: ThreadId) -> Opti
 pub fn pthread_self(env: &mut Environment) -> pthread_t {
     let current_thread = env.current_thread;
     pthread_for_thread_id(env, current_thread).unwrap()
+}
+
+// Names belong to emulated threads, never to the host scheduler thread.
+fn pthread_setname_np(env: &mut Environment, name: ConstPtr<u8>) -> i32 {
+    let value = if name.is_null() { &[][..] } else { env.mem.cstr_at(name) };
+    if value.len() >= 64 {
+        return crate::libc::errno::ERANGE;
+    }
+    let value = value.to_vec();
+    let current = pthread_self(env);
+    State::get(env).threads.get_mut(&current).unwrap().name = value;
+    0
+}
+
+fn pthread_getname_np(env: &mut Environment, thread: pthread_t, dst: MutPtr<u8>, size: GuestUSize) -> i32 {
+    let Some(obj) = env.libc_state.pthread.thread.threads.get(&thread) else {
+        return ESRCH;
+    };
+    if size == 0 { return 0; }
+    if dst.is_null() { return EINVAL; }
+    let n = obj.name.len().min(size as usize - 1);
+    env.mem.bytes_at_mut(dst, n as u32).copy_from_slice(&obj.name[..n]);
+    env.mem.write(dst + n as u32, 0);
+    0
 }
 
 fn pthread_exit(env: &mut Environment, value_ptr: MutVoidPtr) {
@@ -610,6 +635,8 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(pthread_create(_, _, _, _)),
     export_c_func!(pthread_equal(_, _)),
     export_c_func!(pthread_self()),
+    export_c_func!(pthread_setname_np(_)),
+    export_c_func!(pthread_getname_np(_, _, _)),
     export_c_func!(pthread_kill(_, _)),
     export_c_func!(pthread_join(_, _)),
     export_c_func!(pthread_exit(_)),

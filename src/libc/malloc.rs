@@ -207,12 +207,25 @@ fn malloc_zone_realloc(
     with_zone(env, zone, |mem, heap| mem.realloc_in_heap(heap, ptr, size))
 }
 
+// Global size queries search registered zones. Queries are non-mutating
+// and return zero on a miss. Keep realloc and free strict about ownership.
+pub(super) fn registered_size(env: &Environment, ptr: ConstVoidPtr) -> GuestUSize {
+    let address = ptr.to_bits();
+    env.mem.live_heap_size(address)
+        .or_else(|| env.libc_state.malloc.zone_to_heap.values()
+            .find_map(|heap| heap.live_size(address)))
+        .unwrap_or(0)
+}
+
 fn malloc_zone_size(
     env: &mut Environment,
     zone: MutPtr<malloc_zone_t>,
     ptr: ConstVoidPtr,
 ) -> GuestUSize {
-    with_zone(env, zone, |mem, heap| mem.malloc_size_in_heap(heap, ptr))
+    with_zone(env, zone, |mem, heap| match heap {
+        Some(heap) => heap.live_size(ptr.to_bits()),
+        None => mem.live_heap_size(ptr.to_bits()),
+    }.unwrap_or(0))
 }
 
 fn malloc_zone_statistics(

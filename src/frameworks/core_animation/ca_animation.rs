@@ -361,8 +361,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setDelegate:(id)delegate { // CAAnimationDelegate*
     log_dbg!("[(CAAnimation*){:?} setDelegate:{:?}]", this, delegate);
-    env.objc.borrow_mut::<CAAnimationHostObject>(this).delegate = delegate;
     retain(env, delegate);
+    let old = std::mem::replace(&mut env.objc.borrow_mut::<CAAnimationHostObject>(this).delegate, delegate);
+    if env.options.display_trace && old != nil { log_once!("reach33 delegate ownership balanced"); }
+    release(env, old);
 }
 - (id)delegate {
     env.objc.borrow::<CAAnimationHostObject>(this).delegate
@@ -370,8 +372,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setTimingFunction:(id)timingFunction { // CAMediaTimingFunction*
     log_dbg!("[(CAAnimation*){:?} setTimingFunction:{:?}]", this, timingFunction);
-    env.objc.borrow_mut::<CAAnimationHostObject>(this).timing_function = timingFunction;
     retain(env, timingFunction);
+    let old = std::mem::replace(&mut env.objc.borrow_mut::<CAAnimationHostObject>(this).timing_function, timingFunction);
+    if env.options.display_trace && old != nil { log_once!("reach33 timing ownership balanced"); }
+    release(env, old);
 }
 - (id)timingFunction {
     env.objc.borrow::<CAAnimationHostObject>(this).timing_function
@@ -559,7 +563,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setKeyPath:(id)path { // NSString*
     log_dbg!("[(CAPropertyAnimation*){:?} setKeyPath:{:?} ({:?})]", this, path, to_rust_string(env, path));
     let path_copy: id = msg![env; path copy];
-    env.objc.borrow_mut::<CAPropertyAnimationHostObject>(this).key_path = path_copy;
+    let old = std::mem::replace(&mut env.objc.borrow_mut::<CAPropertyAnimationHostObject>(this).key_path, path_copy);
+    release(env, old);
 }
 - (id)keyPath {
     env.objc.borrow::<CAPropertyAnimationHostObject>(this).key_path
@@ -606,8 +611,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setFromValue:(id)value {
     log_dbg!("[(CABasicAnimation*){:?} setFromValue:{:?}]", this, value);
-    env.objc.borrow_mut::<CABasicAnimationHostObject>(this).from_value = value;
     retain(env, value);
+    let old = std::mem::replace(&mut env.objc.borrow_mut::<CABasicAnimationHostObject>(this).from_value, value);
+    release(env, old);
 }
 - (id)fromValue {
     env.objc.borrow::<CABasicAnimationHostObject>(this).from_value
@@ -615,8 +621,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setToValue:(id)value {
     log_dbg!("[(CABasicAnimation*){:?} setToValue:{:?}]", this, value);
-    env.objc.borrow_mut::<CABasicAnimationHostObject>(this).to_value = value;
     retain(env, value);
+    let old = std::mem::replace(&mut env.objc.borrow_mut::<CABasicAnimationHostObject>(this).to_value, value);
+    release(env, old);
 }
 - (id)toValue {
     env.objc.borrow::<CABasicAnimationHostObject>(this).to_value
@@ -624,8 +631,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setByValue:(id)value {
     log_dbg!("[(CABasicAnimation*){:?} setByValue:{:?}]", this, value);
-    env.objc.borrow_mut::<CABasicAnimationHostObject>(this).by_value = value;
     retain(env, value);
+    let old = std::mem::replace(&mut env.objc.borrow_mut::<CABasicAnimationHostObject>(this).by_value, value);
+    release(env, old);
 }
 - (id)byValue {
     env.objc.borrow::<CABasicAnimationHostObject>(this).by_value
@@ -649,7 +657,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dealloc {
-    let &CABasicAnimationHostObject { from_value, to_value, .. } = env.objc.borrow(this);
+    let &CABasicAnimationHostObject { from_value, to_value, by_value, .. } = env.objc.borrow(this);
+    release(env, by_value);
     if from_value != nil {
         release(env, from_value);
     }

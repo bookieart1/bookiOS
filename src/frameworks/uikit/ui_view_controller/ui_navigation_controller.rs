@@ -37,6 +37,40 @@ pub(crate) mod tests {
     };
 
     #[test]
+    fn restored_stack_mounts_previous_screen_and_can_be_replaced() {
+        let env = &mut Environment::new_fake_for_test_with_thread();
+        let stack = env.mem.alloc(0x10000);
+        env.cpu.regs_mut()[crate::cpu::Cpu::SP] = stack.to_bits() + 0x10000;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let nav: id = msg_class![env; UINavigationController alloc];
+        let root: id = msg_class![env; PhaseSevenNavigationProbe new];
+        let detail: id = msg_class![env; PhaseSevenNavigationProbe new];
+        for controller in [nav, root, detail] {
+            let view: id = msg_class![env; UIView new];
+            () = msg![env; controller setView:view];
+            release(env, view);
+        }
+        let list: id = msg_class![env; NSMutableArray new];
+        () = msg![env; list addObject:root];
+        () = msg![env; list addObject:detail];
+        for animated in [false, true] {
+            () = msg![env; nav setViewControllers:list animated:animated];
+        }
+        let view: id = msg![env; root view];
+        let parent: id = msg![env; view superview];
+        assert_eq!(parent, nil);
+        APPEARANCE.with(|v| v.borrow_mut().clear());
+        let popped: id = msg![env; nav popViewControllerAnimated:false];
+        assert_eq!(popped, detail);
+        let parent: id = msg![env; view superview];
+        let container: id = msg![env; nav view];
+        assert_eq!(parent, container);
+        APPEARANCE.with(|v| assert_eq!(v.borrow().as_slice(), &[(root, false), (root, true)]));
+        for value in [list, detail, root, nav, pool] { release(env, value); }
+        env.mem.free(stack);
+    }
+
+    #[test]
     fn decoded_single_root_waits_for_container_then_appears_once() {
         let env = &mut Environment::new_fake_for_test_with_thread();
         let stack = env.mem.alloc(0x10000);
@@ -326,7 +360,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())pushViewController:(id)view_controller // UIViewController *
-                animated:(bool)_animated {
+                animated:(bool)animated {
     let stack = &mut env.objc.borrow_mut::<UINavigationControllerHostObject>(this).navigation_stack;
     assert!(!stack.contains(&view_controller));
     stack.push(view_controller);
@@ -340,7 +374,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host = env.objc.borrow_mut::<UINavigationControllerHostObject>(this);
     if host.defer_root && host.navigation_stack.len() == 1 { return; }
     host.defer_root = false;
-    show_top(env, this, view_controller);
+    show_top(env, this, view_controller, animated);
 }
 
 - (id)view {
@@ -348,7 +382,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host = env.objc.borrow_mut::<UINavigationControllerHostObject>(this);
     if std::mem::take(&mut host.defer_root) {
         if let Some(top) = host.navigation_stack.last().copied() {
-            show_top(env, this, top);
+            show_top(env, this, top, false);
         }
     }
     view
@@ -409,7 +443,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setViewControllers:(id)controllers // NSArray *
                 animated:(bool)animated {
-    assert!(!animated);
+    // The transition is synchronous. Forward its animation intent to the delegate and views.
 
     // Clean existing view controllers
     let self_view = env.objc.borrow::<UINavigationControllerHostObject>(this).superclass.view;
@@ -417,10 +451,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     // TODO: shall we drain in reverse order? does it matter?
     for controller in stack.drain(..) {
         let vc_view = env.objc.borrow::<super::UIViewControllerHostObject>(controller).view;
-        let vc_view_superview = msg![env; vc_view superview];
-        assert_eq!(self_view, vc_view_superview);
-        // TODO: view{Will,Did}Disappear: messages for vc?
-        () = msg![env; vc_view removeFromSuperview];
+        // A restored stack only mounts its top controller. Leave unloaded
+        // views and any views owned by a different container alone.
+        if self_view != nil && vc_view != nil {
+            let parent: id = msg![env; vc_view superview];
+            if parent == self_view {
+                () = msg![env; vc_view removeFromSuperview];
+            }
+        }
 
         super::set_navigation_controller(env, controller, nil);
         release(env, controller);
@@ -517,6 +555,18 @@ fn pop_controllers(env: &mut crate::Environment, nav: id, animated: bool, root: 
         }
         let _: id = msg![env; bar popNavigationItemAnimated:false];
     }
+    if visible {
+        // Restored stacks can have an unmounted destination. Preserve an
+        // existing hierarchy on ordinary pops and keep bar controls above it.
+        let container = env.objc.borrow::<UINavigationControllerHostObject>(nav).superclass.view;
+        let view = env.objc.borrow::<super::UIViewControllerHostObject>(destination).view;
+        if container != nil && view != nil {
+            let parent: id = msg![env; view superview];
+            if parent == nil {
+                () = msg![env; container addSubview:view];
+            }
+        }
+    }
     refresh_back_control(env, nav);
     if visible {
         () = msg![env; outgoing viewDidDisappear:animated];
@@ -544,7 +594,7 @@ fn defer_unloaded_root(env: &mut crate::Environment, nav: id) {
     host.defer_root = host.superclass.view == nil && host.navigation_stack.is_empty();
 }
 
-fn show_top(env: &mut crate::Environment, this: id, view_controller: id) {
+fn show_top(env: &mut crate::Environment, this: id, view_controller: id, animated: bool) {
     // UIKit has loaded the destination view (and therefore delivered its
     // one-time viewDidLoad) before telling the navigation delegate that the
     // controller is about to be shown. Older applications use that ordering
@@ -560,7 +610,7 @@ fn show_top(env: &mut crate::Environment, this: id, view_controller: id) {
         );
     let responds: bool = msg![env; delegate respondsToSelector:sel];
     if responds {
-        () = msg![env; delegate navigationController:this willShowViewController:view_controller animated:false];
+        () = msg![env; delegate navigationController:this willShowViewController:view_controller animated:animated];
     }
     let self_view: id = msg![env; this view];
     // A controller can position children using its own bounds in
@@ -583,10 +633,10 @@ fn show_top(env: &mut crate::Environment, this: id, view_controller: id) {
         }
     }
     // TODO: animations
-    () = msg![env; view_controller viewWillAppear:false];
+    () = msg![env; view_controller viewWillAppear:animated];
     () = msg![env; self_view addSubview:vc_view];
     refresh_back_control(env, this);
-    () = msg![env; view_controller viewDidAppear:false];
+    () = msg![env; view_controller viewDidAppear:animated];
     let sel: SEL = env
         .objc
         .register_host_selector(
@@ -595,7 +645,7 @@ fn show_top(env: &mut crate::Environment, this: id, view_controller: id) {
         );
     let responds: bool  = msg![env; delegate respondsToSelector:sel];
     if responds {
-        () = msg![env; delegate navigationController:this didShowViewController:view_controller animated:false];
+        () = msg![env; delegate navigationController:this didShowViewController:view_controller animated:animated];
     }
 }
 

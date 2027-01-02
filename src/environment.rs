@@ -260,7 +260,7 @@ pub enum ThreadBlock {
     // Thread is waiting for a mutex to unlock.
     Mutex(MutexId),
     // Thread is waiting on a semaphore.
-    Semaphore(MutPtr<sem_t>),
+    Semaphore(MutPtr<sem_t>, Option<Instant>),
     DispatchSemaphore(MutVoidPtr, Option<Instant>),
     // Thread is waiting on a condition variable
     Condition(MutPtr<pthread_cond_t>, Option<Duration>),
@@ -293,7 +293,7 @@ impl std::fmt::Display for ThreadBlock {
             }
             ThreadBlock::Mutex(ptr) => write!(f, "Blocked on mutex {ptr:?}"),
             ThreadBlock::DispatchSemaphore(ptr, _) => write!(f, "Waiting for dispatch semaphore {ptr:?}"),
-            ThreadBlock::Semaphore(ptr) => write!(f, "Blocked on semaphore {ptr:?}"),
+            ThreadBlock::Semaphore(ptr, _) => write!(f, "Blocked on semaphore {ptr:?}"),
             ThreadBlock::Condition(ptr, _) => write!(f, "Blocked on condition {ptr:?}"),
             ThreadBlock::MachMessageReceive(port) => {
                 write!(f, "Blocked receiving on Mach port {port}")
@@ -479,7 +479,7 @@ impl Environment {
                     DeviceFamily::iPhone
                 }
             }
-            _ => unreachable!(),
+            _ => return Err("No supported iPhone or iPad device family declared".into()),
         };
         log!("{:?} device family is chosen.", device_family);
         options.device_family = Some(device_family);
@@ -538,22 +538,23 @@ impl Environment {
                 log!("Warning: {}", e);
             }
 
-            let launch_image_path = bundle.launch_image_path();
-            let launch_image = if fs.is_file(&launch_image_path) {
-                let res = fs
-                    .read(launch_image_path)
-                    .map_err(|_| "Could not read launch image file".to_string())
-                    .and_then(|bytes| {
-                        image::Image::from_bytes(&bytes)
-                            .map_err(|e| format!("Could not parse launch image: {e}"))
-                    });
-                if let Err(ref e) = res {
-                    log!("Warning: {}", e);
-                };
-                res.ok()
-            } else {
-                None
-            };
+            let launch_image = bundle.launch_images(device_family, options.initial_orientation)
+                .into_iter().find_map(|(path, oriented)| {
+                    if !fs.is_file(&path) {
+                        return None;
+                    }
+                    if options.display_trace {
+                        echo!("display-trace launch resource {}", path.as_str());
+                    }
+                    let result = fs.read(path)
+                        .map_err(|_| "Could not read launch image file".to_string())
+                        .and_then(|bytes| image::Image::from_bytes(&bytes)
+                            .map_err(|e| format!("Could not parse launch image: {e}")));
+                    match result {
+                        Ok(image) => Some((image, oriented)),
+                        Err(e) => { log!("Warning: {}", e); None }
+                    }
+                });
 
             Some(Box::new(window::Window::new(
                 &format!(
@@ -687,6 +688,7 @@ impl Environment {
         }
         mem.configure_guest_write_watches(options.active_write_watches());
         let mut dyld = dyld::Dyld::new();
+        { dyld.test_es2 = options.test_es2; }
         dyld.weak_class_refs = options.weak_class_refs;
         let allow_guest_openfeint = options
             .openfeint_compatibility_profile
@@ -1488,7 +1490,7 @@ impl Environment {
         host_sem.waiting.insert(self.current_thread);
         std::mem::drop(host_sem);
         // The scheduler will decrement the semaphore value when it unblocks.
-        self.yield_thread(ThreadBlock::Semaphore(sem));
+        self.yield_thread(ThreadBlock::Semaphore(sem, None));
 
         true
     }
@@ -1687,6 +1689,28 @@ impl Environment {
                     env.dump_all_regs();
                     env.stack_trace_all();
 
+                    // Home catches delegate errors on the main coroutine. A
+                    // worker the delegate joins unwinds here instead. Never
+                    // resume that guest or report a successful save.
+                    if joined_shutdown_fault(
+                        env.quit_deadline.is_some() && !env.is_app_picker && env.window.is_some(),
+                        env.current_thread,
+                        &env.threads[0].blocked_by,
+                        e.as_ref(),
+                    ) {
+                        // A suspended main coroutine must propagate its forced
+                        // unwind through the Home handler during Environment drop.
+                        env.return_to_app_picker = true;
+                        env.threads[env.current_thread].host_context = Some(curr_host_context);
+                        window::set_picker_return_reason(window::PickerReturnReason::TerminationError);
+                        let warning = "The game crashed while closing. Its last save may be incomplete.";
+                        echo_no_panic!("{}", warning);
+                        #[cfg(target_os = "ios")]
+                        if let Ok(mut error) = window::START_ERROR.lock() {
+                            *error = Some(warning.to_string());
+                        }
+                        return true;
+                    }
                     if env.options.popup_errors {
                         let error_string = if let Some(s) = e.downcast_ref::<&str>() {
                             s
@@ -1758,7 +1782,7 @@ impl Environment {
                         ThreadBlock::Sleeping(_) => (1, 0),
                         ThreadBlock::Mutex(mutex) => (2, *mutex as u32),
                         ThreadBlock::DispatchSemaphore(pointer, _) => (10, pointer.to_bits()),
-                        ThreadBlock::Semaphore(pointer) => (3, pointer.to_bits()),
+                        ThreadBlock::Semaphore(pointer, _) => (3, pointer.to_bits()),
                         ThreadBlock::Condition(pointer, _) => (4, pointer.to_bits()),
                         ThreadBlock::MachMessageReceive(port) => (9, *port),
                         ThreadBlock::Joining(joined, _) => (5, *joined as u32),
@@ -2661,7 +2685,7 @@ impl Environment {
                             next_awakening = Some(next_awakening.map_or(end, |t| t.min(end)));
                         }
                     }
-                    ThreadBlock::Semaphore(sem) => {
+                    ThreadBlock::Semaphore(sem, deadline) => {
                         let host_sem_rc: &mut _ = self
                             .libc_state
                             .semaphore
@@ -2681,6 +2705,15 @@ impl Environment {
                             host_sem.waiting.remove(&thread_id);
                             self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
+                        }
+                        if let Some(end) = deadline {
+                            if end <= Instant::now() {
+                                // No permit was consumed. The resumed caller
+                                // removes its own waiter to detect timeout.
+                                candidate.blocked_by = ThreadBlock::NotBlocked;
+                                return thread_id;
+                            }
+                            next_awakening = Some(next_awakening.map_or(end, |t| t.min(end)));
                         }
                     }
                     ThreadBlock::Condition(cond, deadline) => {
@@ -2814,7 +2847,7 @@ impl Environment {
         let tmp_value_cstr = self.mem.alloc_and_write_cstr(tmp_dir.as_bytes());
         self.env_vars.insert(b"TMPDIR".to_vec(), tmp_value_cstr);
 
-        if self.bundle.bundle_identifier() == "com.majesticsoftware.blot" {
+        if self.bundle.bundle_identifier_optional() == Some("com.majesticsoftware.blot") {
             // Blot embeds ImageMagick and performs its effects inside the
             // emulated process. Limit it to the single guest CPU touchHLE
             // exposes; extra ImageMagick workers only add contention and can
@@ -2948,6 +2981,28 @@ impl Drop for Environment {
     }
 }
 
+fn joined_shutdown_fault(
+    closing: bool, worker: ThreadId, main: &ThreadBlock,
+    payload: &(dyn std::any::Any + Send),
+) -> bool {
+    closing && worker != 0 && matches!(main, ThreadBlock::Joining(id, _) if *id == worker)
+        && (Environment::is_null_page_access_panic(payload)
+            || payload.downcast_ref::<String>().is_some_and(|s| s == "Error during CPU execution: MemoryError")
+            || payload.downcast_ref::<&str>() == Some(&"Error during CPU execution: MemoryError"))
+}
+
+#[test]
+fn only_joined_guest_memory_faults_take_the_shutdown_path() {
+    let joining = ThreadBlock::Joining(4, mem::MutPtr::null());
+    let fault = "Error during CPU execution: MemoryError".to_string();
+    assert!(joined_shutdown_fault(true, 4, &joining, &fault));
+    assert!(joined_shutdown_fault(true, 4, &joining, &"Attempted null-page access at 0x0"));
+    assert!(!joined_shutdown_fault(false, 4, &joining, &fault));
+    assert!(!joined_shutdown_fault(true, 3, &joining, &fault));
+    assert!(!joined_shutdown_fault(true, 4, &ThreadBlock::NotBlocked, &fault));
+    assert!(!joined_shutdown_fault(true, 4, &joining, &"host invariant"));
+}
+
 #[cfg(test)]
 mod memory_fault_diagnostic_tests {
     use super::{
@@ -2996,6 +3051,16 @@ mod memory_fault_diagnostic_tests {
         words.insert(0x1008, 0xeb00_0000);
         assert!(decode_arm_indirect_literal_chain(0x1010, |a| words.get(&a).copied()).is_none());
         assert!(decode_arm_indirect_literal_chain(0, |_| None).is_none());
+    }
+
+    #[test]
+    fn phase33_picker_environment_without_an_app() {
+        let mut env = super::Environment::new_fake_for_test();
+        assert!(env.bundle.bundle_identifier_optional().is_none());
+        env.set_up_initial_env_vars();
+        assert!(env.env_vars.contains_key(&b"HOME"[..]));
+        assert!(env.env_vars.contains_key(&b"TMPDIR"[..]));
+        assert!(!env.env_vars.contains_key(&b"MAGICK_THREAD_LIMIT"[..]));
     }
 
     #[test]

@@ -77,6 +77,17 @@ struct PickerSessionSettingsTests {
         session.reset()
         precondition(session.value(for: tilt) == 1)
         precondition(session.overrides.isEmpty)
+        let es2 = PickerQuickOption(label: "OpenGL ES 2", footer: "", choices: nil, defaultValue: 1)
+        precondition(reopen().value(for: es2) == 1)
+        session.set(es2, to: 0)
+        session.set(options[0], to: 1)
+        let restored = reopen()
+        precondition(restored.launchValues([options[0], es2]) == [0, 0])
+        restored.set(es2, to: 1)
+        precondition(reopen().value(for: es2) == 1)
+        restored.set(es2, to: 0)
+        restored.reset()
+        precondition(reopen().value(for: es2) == 1)
         print("Picker session tests passed: fresh defaults, legacy metadata ignored, scale, network isolation, reset, default-on switch")
     }
 }

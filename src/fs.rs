@@ -1101,56 +1101,40 @@ impl Fs {
     }
 
     pub fn rename<P: AsRef<GuestPath> + Copy>(&mut self, from: P, to: P) -> Result<(), FsError> {
-        if self.guest_link_destination(from.as_ref()).is_some() || self.guest_link_destination(to.as_ref()).is_some() {
-            return Err(FsError::AccessDenied);
+        let (from, to) = (from.as_ref(), to.as_ref());
+        let source = self.raw_node(from).ok_or(FsError::DoesNotExist)?;
+        if resolve_path(from, Some(&self.working_directory)) == resolve_path(to, Some(&self.working_directory)) {
+            return Ok(());
         }
-        let from_node = self
-            .lookup_node(from.as_ref())
-            .ok_or(FsError::DoesNotExist)?;
-        let from_host_path = match from_node {
-            FsNode::File {
-                location: from_location,
-                writeable: from_writeable,
-            } => {
-                let FileLocation::Path(from_host_path) = from_location else {
-                    return Err(FsError::IsDirectory);
-                };
-                assert!(from_writeable); // TODO: return errno
-                                         // TODO: avoid copy?
-                from_host_path.clone()
+        let src = match source {
+            FsNode::File { location: FileLocation::Path(p), writeable: true } => p.clone(),
+            FsNode::Directory { .. } => return Err(FsError::IsDirectory),
+            _ => return Err(FsError::AccessDenied),
+        };
+        let (parent, name) = self.lookup_parent_node(to).ok_or(FsError::DoesNotExist)?;
+        let FsNode::Directory { children, writeable: Some(dir) } = parent else {
+            return Err(FsError::AccessDenied);
+        };
+        // Never pre-create the destination. A failed rename must leave the
+        // original intact and must not publish an empty replacement.
+        let dst = match children.get(&name) {
+            Some(FsNode::File { location: FileLocation::Path(p), writeable: true }) => p.clone(),
+            Some(FsNode::Directory { .. }) => return Err(FsError::IsDirectory),
+            Some(_) => return Err(FsError::AccessDenied),
+            None => {
+                if name.contains(std::path::is_separator) || name.contains(':') || name.contains('\0') {
+                    return Err(FsError::InvalidParentDir);
+                }
+                dir.join(&name)
             }
-            _ => unimplemented!(),
         };
-
-        if self.lookup_node(to.as_ref()).is_none() {
-            // In case target guest node do not exist, we need to create one
-            let mut options = GuestOpenOptions::new();
-            options.write().create().truncate();
-            self.open_with_options(to, options)?;
+        fs::rename(src, &dst).map_err(FsError::IoError)?;
+        children.insert(name, FsNode::File { location: FileLocation::Path(dst), writeable: true });
+        let (parent, name) = self.lookup_parent_node(from).ok_or(FsError::DoesNotExist)?;
+        if let FsNode::Directory { children, .. } = parent {
+            children.remove(&name);
         }
-
-        let to_node = self.lookup_node(to.as_ref()).unwrap();
-        let FsNode::File {
-            location: to_location,
-            writeable: to_writeable,
-        } = to_node
-        else {
-            return Err(FsError::IsDirectory);
-        };
-        let FileLocation::Path(to_host_path) = to_location else {
-            return Err(FsError::AccessDenied);
-        };
-        assert!(to_writeable); // TODO: return errno
-        let res = fs::rename(from_host_path, to_host_path);
-        if res.is_ok() {
-            // Remove reference to the old from node
-            let (parent_from, component) = self.lookup_parent_node(from.as_ref()).unwrap();
-            let FsNode::Directory { children, .. } = parent_from else {
-                panic!()
-            };
-            children.remove(&component).unwrap();
-        }
-        res.map_err(FsError::IoError)
+        Ok(())
     }
 
     /// Like [File::options] but for the guest filesystem.
@@ -1375,16 +1359,17 @@ impl Fs {
     /// Like [std::fs::create_dir_all] but for the guest filesystem.
     pub fn create_dir_all<P: AsRef<GuestPath>>(&mut self, path: P) -> Result<(), FsError> {
         let path = path.as_ref();
-        assert!(path.as_str().starts_with('/'));
-        // TODO: use GuestPathBuf push() once implemented
-        let mut tmp_vec = vec![""];
-        let components = resolve_path(path, None);
-        for component in components {
-            tmp_vec.push(component);
-            let res = self.create_dir(GuestPathBuf::from(tmp_vec.join("/")));
-            match res {
-                Ok(_) | Err(FsError::AlreadyExist) => {}
-                _ => return res,
+        if path.as_str().is_empty() {
+            return Err(FsError::DoesNotExist);
+        }
+        let working = self.working_directory.as_str().to_owned();
+        let mut prefix = String::new();
+        for component in resolve_path(path, Some(GuestPath::new(&working))) {
+            prefix.push('/');
+            prefix.push_str(component);
+            let current = GuestPath::new(&prefix);
+            if !self.is_dir(current) {
+                self.create_dir(current)?;
             }
         }
         Ok(())
@@ -1425,7 +1410,7 @@ impl Fs {
 
         let host_path = dir_host_path.join(&new_dir_name);
 
-        handle_open_err(std::fs::create_dir(&host_path), &host_path);
+        std::fs::create_dir(&host_path).map_err(FsError::IoError)?;
         log_dbg!(
             "Created directory at path {:?} (host path: {:?})",
             path,

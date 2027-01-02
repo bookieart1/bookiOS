@@ -17,7 +17,7 @@ use crate::frameworks::core_foundation::cf_string::{
 };
 use crate::frameworks::foundation::ns_file_manager::NSFileSize;
 use crate::frameworks::foundation::ns_string::{
-    from_rust_string, get_static_str, to_rust_string, NSASCIIStringEncoding, NSUTF8StringEncoding,
+    from_rust_string, get_static_str, to_rust_string, NSUTF8StringEncoding,
 };
 use crate::frameworks::foundation::NSUInteger;
 use crate::mem::{ConstPtr, MutPtr, Ptr};
@@ -272,7 +272,7 @@ fn CFURLCreateWithString(
 
 // CFURL.h distinguishes a null exclusion list (retain unchanged) from an
 // empty one (decode all). Preserve original spelling for excluded scalars.
-fn decode_escapes(text: &str, excluded: &str, encoding: CFStringEncoding) -> Option<String> {
+pub(crate) fn decode_escapes(text: &str, excluded: &str, encoding: CFStringEncoding) -> Option<String> {
     let mut result = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('%') {
@@ -363,9 +363,6 @@ fn CFURLCreateStringByAddingPercentEscapes(
     encoding: CFStringEncoding,
 ) -> CFStringRef {
     assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default());
-    let ns_encoding = CFStringConvertEncodingToNSStringEncoding(env, encoding);
-    assert!(ns_encoding == NSUTF8StringEncoding || ns_encoding == NSASCIIStringEncoding);
-
     let original = to_rust_string(env, original_string);
     let leave_unescaped = if characters_to_leave_unescaped.is_null() {
         String::new()
@@ -378,28 +375,35 @@ fn CFURLCreateStringByAddingPercentEscapes(
         to_rust_string(env, legal_url_characters_to_be_escaped).into_owned()
     };
 
-    // RFC 2396's unreserved and reserved URL characters. Existing percent
-    // escapes are preserved. Callers can explicitly add or remove characters
-    // from this set through the two optional arguments above.
-    const URL_SAFE: &[u8] = b"-_.!~*'();/?:@&=+$,#%";
+    let Some(escaped) = encode_escapes(&original, &leave_unescaped, &force_escaped, encoding) else {
+        return nil;
+    };
+    from_rust_string(env, escaped)
+}
+
+pub(crate) fn encode_escapes(
+    original: &str, leave: &str, force: &str, encoding: CFStringEncoding,
+) -> Option<String> {
+    use super::cf_string::kCFStringEncodingISOLatin1;
+    use std::fmt::Write;
+    const URL_SAFE: &str = "-_.!~*'();/?:@&=+$,#%";
     let mut escaped = String::with_capacity(original.len());
-    for &byte in original.as_bytes() {
-        let ch = byte as char;
-        let must_escape = byte.is_ascii() && force_escaped.contains(ch);
-        let is_safe = byte.is_ascii_alphanumeric()
-            || URL_SAFE.contains(&byte)
-            || (byte.is_ascii() && leave_unescaped.contains(ch));
-        if is_safe && !must_escape {
+    for ch in original.chars() {
+        if !force.contains(ch) && (ch.is_ascii_alphanumeric() || URL_SAFE.contains(ch) || leave.contains(ch)) {
             escaped.push(ch);
+        } else if encoding == kCFStringEncodingUTF8 {
+            for byte in ch.encode_utf8(&mut [0; 4]).bytes() {
+                write!(&mut escaped, "%{byte:02X}").unwrap();
+            }
+        } else if (encoding == kCFStringEncodingASCII && ch.is_ascii())
+            || (encoding == kCFStringEncodingISOLatin1 && (ch as u32) <= 255)
+        {
+            write!(&mut escaped, "%{:02X}", ch as u32).unwrap();
         } else {
-            use std::fmt::Write;
-            write!(&mut escaped, "%{byte:02X}").unwrap();
+            return None;
         }
     }
-
-    // The Create rule transfers ownership of this retained NSString to the
-    // caller, which is exactly what from_rust_string returns.
-    from_rust_string(env, escaped)
+    Some(escaped)
 }
 
 pub fn CFURLCopyPathExtension(env: &mut Environment, url: CFURLRef) -> CFStringRef {

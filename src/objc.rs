@@ -53,7 +53,7 @@ use classes::{
     class_getInstanceMethod, class_getInstanceSize, class_getInstanceVariable,
     class_getMethodImplementation, class_getProperty, class_getSuperclass, class_isMetaClass,
     class_replaceMethod, method_exchangeImplementations, method_getImplementation,
-    method_getTypeEncoding, method_setImplementation, objc_getClass, objc_getMetaClass,
+    method_getTypeEncoding, method_setImplementation, objc_getClass, objc_getMetaClass, objc_lookUpClass,
     property_getAttributes, property_getName, protocol_conformsToProtocol, ClassHostObject,
     FakeClass, UnimplementedClass,
 };
@@ -68,7 +68,7 @@ use methods::{method_list_t, method_t};
 use objects::{objc_object, object_getClass, object_setClass, HostObjectEntry};
 use properties::{
     ivar_getOffset, ivar_getTypeEncoding, ivar_list_t, objc_copyStruct, objc_getProperty,
-    objc_setProperty, object_getInstanceVariable, object_setInstanceVariable, object_setIvar,
+    objc_setProperty, object_getInstanceVariable, object_getIvar, object_setInstanceVariable, object_setIvar,
 };
 use selectors::{sel_getUid, sel_registerName};
 use synchronization::{objc_sync_enter, objc_sync_exit};
@@ -651,6 +651,7 @@ const FUNCTIONS: FunctionExports = &[
     export_c_func!(objc_registerClassPair(_)),
     export_c_func!(class_addIvar(_, _, _, _, _)),
     export_c_func!(objc_getClass(_)),
+    export_c_func!(objc_lookUpClass(_)),
     export_c_func!(objc_getMetaClass(_)),
     export_c_func!(objc_setAssociatedObject(_, _, _, _)),
     export_c_func!(objc_getAssociatedObject(_, _)),
@@ -667,6 +668,7 @@ const FUNCTIONS: FunctionExports = &[
     export_c_func!(object_setClass(_, _)),
     export_c_func!(object_getInstanceVariable(_, _, _)),
     export_c_func!(object_setInstanceVariable(_, _, _)),
+    export_c_func!(object_getIvar(_, _)),
     export_c_func!(object_setIvar(_, _, _)),
     export_c_func!(ivar_getTypeEncoding(_)),
     export_c_func!(ivar_getOffset(_)),
@@ -879,3 +881,6 @@ pub(crate) fn has_plain_array_storage(env: &Environment, object: id) -> bool {
             .is_some_and(|m| matches!(m.imp, IMP::Host(_)))
     })
 }
+
+#[cfg(windows)]
+pub(crate) use messages::dump_quit_calls;

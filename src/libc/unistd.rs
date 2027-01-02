@@ -42,11 +42,20 @@ fn usleep(env: &mut Environment, useconds: useconds_t) -> i32 {
     // TODO: handle errno properly
     set_errno(env, 0);
 
-    if useconds == 0 {
-        crate::frameworks::audio_toolbox::audio_unit::service_yielding_mixer(env);
+    use crate::frameworks::audio_toolbox::audio_unit;
+    let requested = Duration::from_micros(useconds.into());
+    let start = std::time::Instant::now();
+    loop {
+        audio_unit::service_yielding_output(env, useconds);
         set_errno(env, 0);
+        let remaining = requested.saturating_sub(start.elapsed());
+        if let Some(interval) = audio_unit::polling_interval(env).filter(|&t| t < remaining) {
+            env.sleep(interval);
+        } else {
+            env.sleep(remaining);
+            break;
+        }
     }
-    env.sleep(Duration::from_micros(useconds.into()));
     0 // success
 }
 

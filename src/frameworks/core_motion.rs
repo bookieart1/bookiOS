@@ -58,7 +58,12 @@ mod tests {
         release(env, manager);
     }
 }
-use crate::mem::SafeRead;
+use crate::mem::{SafeRead, MutPtr};
+use crate::abi::CallFromHost;
+use crate::libc::dispatch::{BlockLiteral, CopiedBlock, copy_block_for_later, dispose_copied_block};
+use crate::objc::{msg, retain};
+use std::time::{Instant, Duration};
+use crate::Environment;
 use crate::objc::{
     id, impl_HostObject_with_superclass, nil, objc_classes, release, ClassExports, HostObject,
     NSZonePtr,
@@ -87,7 +92,94 @@ struct CMAccelerometerDataHostObject {
 }
 impl_HostObject_with_superclass!(CMAccelerometerDataHostObject);
 
+#[derive(Default)]
+pub(super) struct State {
+    // Weak manager references. Deallocation and stop remove registrations.
+    next: u64,
+    active: Vec<(id, u64)>,
+}
+
+struct Subscription {
+    queue: id,
+    handler: Option<CopiedBlock>,
+    due: Instant,
+}
+
+fn next_sample(interval: f64) -> Instant {
+    let now = Instant::now();
+    Duration::try_from_secs_f64(interval).ok()
+        .and_then(|dt| now.checked_add(dt))
+        .unwrap_or_else(|| now + Duration::from_secs_f64(DEFAULT_UPDATE_INTERVAL))
+}
+
+fn cancel(env: &mut Environment, manager: id) {
+    env.framework_state.core_motion.active.retain(|&(owner, _)| owner != manager);
+    let host = env.objc.borrow_mut::<CMMotionManagerHostObject>(manager);
+    let subscription = host.subscription.take();
+    host.accelerometer_active = false;
+    let data = std::mem::replace(&mut host.accelerometer_data, nil);
+    if let Some(sub) = subscription {
+        if let Some(block) = sub.handler { dispose_copied_block(env, block); }
+        release(env, sub.queue);
+    }
+    release(env, data);
+}
+
+// Main scheduler, not a concurrent worker. Coalesce missed updates while a
+// queue is suspended. Never expose a mutable polling object as a sample.
+pub(crate) fn deliver(env: &mut Environment) -> Option<Instant> {
+    let mut wake = None;
+    for key @ (manager, _) in env.framework_state.core_motion.active.clone() {
+        if !env.framework_state.core_motion.active.contains(&key) { continue; }
+        let host = env.objc.borrow::<CMMotionManagerHostObject>(manager);
+        let Some(sub) = &host.subscription else { continue };
+        if sub.handler.is_none() { continue; }
+        if sub.due > Instant::now() {
+            wake = Some(sub.due.min(wake.unwrap_or(sub.due)));
+            continue;
+        }
+        let queue = sub.queue;
+        retain(env, manager);
+        retain(env, queue);
+        let suspended: bool = msg![env; queue isSuspended];
+        if !suspended && env.framework_state.core_motion.active.contains(&key) {
+            let host = env.objc.borrow_mut::<CMMotionManagerHostObject>(manager);
+            let interval = host.accelerometer_update_interval;
+            let sub = host.subscription.as_mut().unwrap();
+            let Some(handler) = sub.handler.take() else {
+                release(env, queue);
+                release(env, manager);
+                continue;
+            };
+            sub.due = next_sample(interval);
+            wake = Some(sub.due.min(wake.unwrap_or(sub.due)));
+            let (x,y,z,timestamp) = sample_acceleration(env);
+            let class = env.objc.get_known_class("CMAccelerometerData", &mut env.mem);
+            let sample = env.objc.alloc_object(class, Box::new(CMAccelerometerDataHostObject {
+                superclass: CMLogItemHostObject { timestamp },
+                acceleration: CMAcceleration { x,y,z },
+            }), &mut env.mem);
+            let block = handler.block();
+            let invoke = env.mem.read(block).invoke;
+            crate::frameworks::foundation::ns_operation::with_current_queue(env, queue, |env| {
+                () = invoke.call_from_host(env, (block.cast_void(), sample, nil));
+            });
+            release(env, sample);
+            // A callback can stop and restart the same manager.
+            if env.framework_state.core_motion.active.contains(&key) {
+                env.objc.borrow_mut::<CMMotionManagerHostObject>(manager).subscription.as_mut().unwrap().handler = Some(handler);
+            } else {
+                dispose_copied_block(env, handler);
+            }
+        }
+        release(env, queue);
+        release(env, manager);
+    }
+    wake
+}
+
 struct CMMotionManagerHostObject {
+    subscription: Option<Subscription>,
     accelerometer_active: bool,
     accelerometer_update_interval: NSTimeInterval,
     /// Strong reference to the latest polling sample while active.
@@ -99,6 +191,7 @@ struct CMMotionManagerHostObject {
 impl Default for CMMotionManagerHostObject {
     fn default() -> Self {
         Self {
+            subscription: None,
             accelerometer_active: false,
             accelerometer_update_interval: DEFAULT_UPDATE_INTERVAL,
             accelerometer_data: nil,
@@ -272,13 +365,24 @@ const CLASSES: ClassExports = objc_classes! {
     host.accelerometer_data = data;
 }
 
+- (())startAccelerometerUpdatesToQueue:(id)queue withHandler:(MutPtr<BlockLiteral>)block {
+    if queue == nil || block.is_null() { return; }
+    retain(env, queue);
+    let handler = copy_block_for_later(env, block);
+    cancel(env, this);
+    () = msg![env; this startAccelerometerUpdates];
+    let host = env.objc.borrow_mut::<CMMotionManagerHostObject>(this);
+    host.subscription = Some(Subscription {
+        queue, handler: Some(handler),
+        due: next_sample(host.accelerometer_update_interval),
+    });
+    let state = &mut env.framework_state.core_motion;
+    state.next += 1;
+    state.active.push((this, state.next));
+}
+
 - (())stopAccelerometerUpdates {
-    let data = {
-        let host = env.objc.borrow_mut::<CMMotionManagerHostObject>(this);
-        host.accelerometer_active = false;
-        std::mem::replace(&mut host.accelerometer_data, nil)
-    };
-    release(env, data);
+    cancel(env, this);
 }
 
 - (bool)isAccelerometerActive {
@@ -325,11 +429,7 @@ const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dealloc {
-    let data = env
-        .objc
-        .borrow::<CMMotionManagerHostObject>(this)
-        .accelerometer_data;
-    release(env, data);
+    cancel(env, this);
     env.objc.dealloc_object(this, &mut env.mem);
 }
 

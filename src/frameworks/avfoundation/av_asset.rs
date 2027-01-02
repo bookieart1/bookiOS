@@ -38,6 +38,7 @@ impl HostObject for AVPlayerItemHostObject {}
 
 struct AVPlayerHostObject {
     item: id,
+    requested_rate: f32,
 }
 impl HostObject for AVPlayerHostObject {}
 
@@ -99,7 +100,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 @implementation AVPlayer: NSObject
 
 + (id)allocWithZone:(NSZonePtr)_zone {
-    env.objc.alloc_object(this, Box::new(AVPlayerHostObject { item: nil }), &mut env.mem)
+    env.objc.alloc_object(this, Box::new(AVPlayerHostObject { item: nil, requested_rate: 0.0 }), &mut env.mem)
 }
 
 + (id)playerWithPlayerItem:(id)item {
@@ -113,6 +114,28 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<AVPlayerHostObject>(this).item = item;
     env.diagnostic_media_event("player-init", this, item, 0);
     this
+}
+
+// A play request while the item is still loading can be withdrawn.
+ // Keep this independent of item readiness and the media clock.
+- (())play {
+    () = msg![env; this setRate:1.0f32];
+}
+
+- (())pause {
+    () = msg![env; this setRate:0.0f32];
+}
+
+- (())setRate:(f32)rate {
+    if !rate.is_finite() { return; }
+    let host = env.objc.borrow_mut::<AVPlayerHostObject>(this);
+    host.requested_rate = rate;
+    let item = host.item;
+    env.diagnostic_media_event("player-request-rate", this, item, rate.to_bits());
+}
+
+- (f32)rate {
+    env.objc.borrow::<AVPlayerHostObject>(this).requested_rate
 }
 
 - (id)currentItem {
@@ -260,6 +283,15 @@ mod tests {
         let item: id = msg![env; item initWithAsset:asset];
         let before: NSUInteger = msg![env; item retainCount];
         let player: id = msg_class![env; AVPlayer playerWithPlayerItem:item];
+        () = msg![env; player play];
+        let rate: f32 = msg![env; player rate];
+        assert_eq!(rate, 1.0);
+        () = msg![env; player pause];
+        () = msg![env; player pause];
+        let paused: f32 = msg![env; player rate];
+        assert_eq!(paused, 0.0);
+        let status: AVPlayerItemStatus = msg![env; item status];
+        assert_eq!(status, AVPLAYER_ITEM_STATUS_UNKNOWN);
         let current: id = msg![env; player currentItem];
         assert_eq!(current, item);
         let _: () = msg![env; player replaceCurrentItemWithPlayerItem:item];

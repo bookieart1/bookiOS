@@ -21,9 +21,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
 
-// TODO: should extend UINavigationController, which extends
-//       UIViewController.
-@implementation UIImagePickerController: UIViewController
+// Inherit the navigation stack, bar and non-owning delegate even when
+// no media source is available on the host.
+@implementation UIImagePickerController: UINavigationController
 
 + (bool)isSourceTypeAvailable:(UIImagePickerControllerSourceType)_type {
     // iDared does not expose a host camera or photo-library service. The
@@ -48,10 +48,6 @@ pub const CLASSES: ClassExports = objc_classes! {
         .ui_image_picker_controller
         .source_types
         .insert(this, source_type);
-}
-
-- (())setDelegate:(id)_delegate {
-    // TODO
 }
 
 - (())dealloc {
@@ -93,6 +89,20 @@ mod dev_239_tests {
             msg_class![env; UIImagePickerController isSourceTypeAvailable:2];
         assert!(!available);
 
+        let nav: id = msg_class![env; UINavigationController class];
+        let inherits: bool = msg![env; picker isKindOfClass:nav];
+        assert!(inherits);
+        let bar: id = msg![env; picker navigationBar];
+        assert_ne!(bar, crate::objc::nil);
+        let same: id = msg![env; picker navigationBar];
+        assert_eq!(bar, same);
+        let delegate: id = msg_class![env; NSObject new];
+        () = msg![env; picker setDelegate:delegate];
+        let assigned: id = msg![env; picker delegate];
+        assert_eq!(assigned, delegate);
+        let empty = crate::objc::nil;
+        () = msg![env; picker setDelegate:empty];
+        release(env, delegate);
         release(env, picker);
         assert!(env
             .framework_state
